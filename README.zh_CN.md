@@ -220,6 +220,27 @@ docker compose up -d
 docker compose logs -f new-api
 ```
 
+### 构建本仓库的 Docker 镜像
+
+推送到 `main` 后，[Publish Docker image (GHCR)](./.github/workflows/docker-ghcr.yml) 会构建并发布 Linux amd64 / arm64 镜像，也可在 GitHub 的 **Actions → Publish Docker image (GHCR) → Run workflow** 手动选择分支运行。流程使用内置 `GITHUB_TOKEN`，无需配置 Docker Hub 密钥；仓库或组织需要允许 Actions 写入 Packages。
+
+镜像地址为 `ghcr.io/<仓库所有者>/<仓库名>`（全部小写），本仓库为 `ghcr.io/relay-cn/new-api`。默认分支发布 `latest`，每次构建还发布 `sha-<完整提交 SHA>`，运行摘要提供按 digest 固定版本的拉取命令。首次发布后，如需免登录拉取，在 GitHub Packages 中将包可见性设为 Public；私有包需先登录 GHCR。
+
+Dockerfile 会从同一份源码先构建前端，再将前端嵌入 Go 程序。更新现有部署时，备份数据，并在与 `docker-compose.yml` 相同的目录创建 `docker-compose.override.yml`，仅覆盖镜像地址，保留原有数据卷、数据库和环境配置：
+
+```yaml
+services:
+  new-api:
+    image: ghcr.io/relay-cn/new-api:latest
+```
+
+```bash
+docker compose pull new-api
+docker compose up -d --no-deps new-api
+```
+
+生产部署可将 `latest` 替换为运行摘要中的 `sha-...` 或 digest，以固定版本和便于回退。仅在本地提交代码不会触发远端构建，须先将提交推送到 GitHub。
+
 ### 存储与配置
 
 | 组件 | 可选方案 |
