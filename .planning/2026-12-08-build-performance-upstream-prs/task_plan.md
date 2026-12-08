@@ -4,7 +4,7 @@
 继续优化构建及可测量的热点，筛选上游可接受的错误修复和功能；只报告有实测依据的性能提升。
 
 ## Next Step
-完成隔离构建的最终核验；只提交本轮文件并 push，核对远端与镜像构建状态。
+代码已提交推送，GHCR 双架构镜像发布成功；等待用户在服务器拉取并重建容器。
 
 ## Current Phase
 Phase 5
@@ -32,9 +32,9 @@ Phase 5
 - **Status:** complete
 
 ### Phase 5: Delivery
-- [ ] 审查 diff 并提交本轮修改
-- [ ] 交付实测提升、PR 接受/暂缓理由和剩余风险
-- **Status:** in_progress
+- [x] 审查 diff 并提交本轮修改，push 后核对镜像发布成功
+- [x] 记录实测提升、PR 接受/暂缓理由和剩余风险
+- **Status:** complete
 
 ## Decisions Made
 | Decision | Rationale |
