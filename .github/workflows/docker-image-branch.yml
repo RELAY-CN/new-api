@@ -105,8 +105,8 @@ jobs:
             calciumion/new-api:${{ needs.prepare.outputs.tag_prefix }}-${{ matrix.arch }}
             calciumion/new-api:${{ needs.prepare.outputs.version }}-${{ matrix.arch }}
           labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha
-          cache-to: type=gha,mode=max
+          cache-from: type=gha,scope=docker-branch-${{ matrix.arch }}
+          cache-to: type=gha,mode=max,scope=docker-branch-${{ matrix.arch }}
           provenance: mode=max
           sbom: true
 

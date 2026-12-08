@@ -1,12 +1,17 @@
 package relay
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -21,6 +26,76 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChatViaResponsesStreamsBeforeUpstreamCompletes(t *testing.T) {
+	oldTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = oldTimeout })
+	finish := make(chan struct{})
+	captured := make(chan []byte, 1)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+		captured <- body
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
+		w.(http.Flusher).Flush()
+		select {
+		case <-finish:
+			fmt.Fprint(w, "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":3,\"output_tokens\":2,\"total_tokens\":5}}}\n\n")
+		case <-r.Context().Done():
+		}
+	}))
+	defer upstream.Close()
+	result := make(chan *dto.Usage, 1)
+	stream := true
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		c, _ := gin.CreateTestContext(w)
+		c.Request = r
+		info := &relaycommon.RelayInfo{
+			RelayMode: relayconstant.RelayModeChatCompletions, RelayFormat: relaytypes.RelayFormatOpenAI,
+			OriginModelName: "gpt-test", IsStream: true, DisablePing: true,
+			ChannelMeta: &relaycommon.ChannelMeta{ChannelType: constant.ChannelTypeOpenAI, ChannelBaseUrl: upstream.URL, ApiKey: "test-key", UpstreamModelName: "gpt-test"},
+		}
+		adaptor := &openaichannel.Adaptor{}
+		adaptor.Init(info)
+		usage, apiErr := textRequestViaResponses(c, info, adaptor, &dto.GeneralOpenAIRequest{Model: "gpt-test", Stream: &stream, Messages: []dto.Message{{Role: "user", Content: "hi"}}})
+		assert.Nil(t, apiErr)
+		result <- usage
+	}))
+	defer gateway.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, gateway.URL+"/v1/chat/completions", nil)
+	require.NoError(t, err)
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+	assert.Contains(t, resp.Header.Get("Content-Type"), "text/event-stream")
+	scanner := bufio.NewScanner(resp.Body)
+	sawText := false
+	for scanner.Scan() {
+		if strings.Contains(scanner.Text(), `"content":"hello"`) {
+			sawText = true
+			break
+		}
+	}
+	require.NoError(t, scanner.Err())
+	require.True(t, sawText, "下游必须在上游完成前收到有效增量")
+	var sent dto.OpenAIResponsesRequest
+	require.NoError(t, common.Unmarshal(<-captured, &sent))
+	require.NotNil(t, sent.Stream)
+	assert.True(t, *sent.Stream)
+	close(finish)
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	usage := <-result
+	require.NotNil(t, usage)
+	assert.Equal(t, 5, usage.TotalTokens)
+}
 
 func TestPrepareResponsesRequestRetainsConvertedAdaptor(t *testing.T) {
 	type capturedRequest struct {

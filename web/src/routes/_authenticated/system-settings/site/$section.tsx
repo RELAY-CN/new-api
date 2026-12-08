@@ -19,15 +19,14 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { SiteSettings } from '@/features/system-settings/site'
-import {
-  SITE_DEFAULT_SECTION,
-  SITE_SECTION_IDS,
-} from '@/features/system-settings/site/section-registry.tsx'
 
 export const Route = createFileRoute(
   '/_authenticated/system-settings/site/$section'
 )({
-  beforeLoad: ({ params }) => {
+  beforeLoad: async ({ params }) => {
+    // 注册表包含页面组件，仅在访问当前设置路由时加载。
+    const { SITE_DEFAULT_SECTION, SITE_SECTION_IDS } =
+      await import('@/features/system-settings/site/section-registry.tsx')
     const validSections = SITE_SECTION_IDS as unknown as string[]
     if (!validSections.includes(params.section)) {
       throw redirect({
