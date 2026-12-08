@@ -9,7 +9,13 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	hostreasoning "github.com/QuantumNous/new-api/setting/reasoning"
 	"github.com/gin-gonic/gin"
+	"github.com/samber/hot"
 )
+
+// 以完整配置为键，修改立即生效；条数和单项大小共同限制常驻内存。
+const maxCachedModelMappingBytes = 64 << 10
+
+var modelMappingCache = hot.NewHotCache[string, map[string]string](hot.LRU, 128).Build()
 
 func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.Request) error {
 	if info.ChannelMeta == nil {
@@ -19,10 +25,15 @@ func ModelMappedHelper(c *gin.Context, info *relaycommon.RelayInfo, request dto.
 	// map model name
 	modelMapping := c.GetString("model_mapping")
 	if modelMapping != "" && modelMapping != "{}" {
-		modelMap := make(map[string]string)
-		err := rootcommon.Unmarshal([]byte(modelMapping), &modelMap)
-		if err != nil {
-			return fmt.Errorf("unmarshal_model_mapping_failed")
+		modelMap, found := modelMappingCache.MustGet(modelMapping)
+		if !found {
+			if err := rootcommon.UnmarshalJsonStr(modelMapping, &modelMap); err != nil {
+				return fmt.Errorf("unmarshal_model_mapping_failed")
+			}
+			if len(modelMapping) <= maxCachedModelMappingBytes {
+				// 缓存中的 map 只读，各次转发的链遍历状态仍独立。
+				modelMappingCache.Set(modelMapping, modelMap)
+			}
 		}
 
 		// 支持链式模型重定向，最终使用链尾的模型

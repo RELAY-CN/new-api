@@ -53,7 +53,7 @@ func PostSetup(c *gin.Context) {
 	// Check if root user already exists
 	rootExists := model.RootUserExists()
 
-	var req SetupRequest
+	req := SetupRequest{SelfUseModeEnabled: true}
 	err := c.ShouldBindJSON(&req)
 	if err != nil {
 		common.ApiErrorT(c, "Invalid parameters")

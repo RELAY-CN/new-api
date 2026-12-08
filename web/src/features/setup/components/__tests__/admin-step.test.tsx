@@ -23,6 +23,7 @@ import { expect, it } from 'vitest'
 
 import { Form } from '@/components/ui/form'
 
+import { buildSetupPayload } from '../../api'
 import type { SetupFormValues } from '../../types'
 import { AdminStep } from '../admin-step'
 
@@ -32,7 +33,6 @@ function AdminStepFixture() {
       username: '',
       password: '',
       confirmPassword: '',
-      usageMode: 'external',
     },
   })
 
@@ -53,4 +53,21 @@ it('a mismatched administrator password confirmation is announced on the confirm
   expect(screen.getByLabelText('Confirm password')).toHaveAccessibleDescription(
     expect.stringContaining('Passwords do not match')
   )
+})
+
+it('initializes in personal mode with or without an existing administrator', () => {
+  const values = {
+    username: 'admin',
+    password: 'Forest7!Lake',
+    confirmPassword: 'Forest7!Lake',
+  }
+  expect(buildSetupPayload(values, false)).toEqual({
+    ...values,
+    SelfUseModeEnabled: true,
+    DemoSiteEnabled: false,
+  })
+  expect(buildSetupPayload(values, true)).toEqual({
+    SelfUseModeEnabled: true,
+    DemoSiteEnabled: false,
+  })
 })

@@ -3,17 +3,85 @@ package relayconvert
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestConvertRequestClaudeStructuredOutput(t *testing.T) {
+	const schema = `{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer","minimum":0}},"required":["z","a"],"additionalProperties":false}`
+	for _, protocol := range []string{"chat", "responses"} {
+		for _, tc := range []struct {
+			name, format          string
+			wantSchema, wantError bool
+		}{
+			{"schema", `{"type":"json_schema","name":"answer","schema":` + schema + `}`, true, false},
+			{"text", `{"type":"text"}`, false, false},
+			{"null", `null`, false, false},
+			{"missing_type", `{}`, false, true},
+			{"json_object", `{"type":"json_object"}`, false, true},
+			{"unknown", `{"type":"unknown"}`, false, true},
+			{"missing_schema", `{"type":"json_schema"}`, false, true},
+			{"null_schema", `{"type":"json_schema","schema":null}`, false, true},
+			{"array_schema", `{"type":"json_schema","schema":[]}`, false, true},
+		} {
+			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
+				for _, stream := range []bool{false, true} {
+					var req dto.Request
+					if protocol == "chat" {
+						wireFormat := tc.format
+						var format struct {
+							Type string `json:"type"`
+						}
+						require.NoError(t, kitutil.Unmarshal([]byte(tc.format), &format))
+						if format.Type == "json_schema" {
+							wireFormat = fmt.Sprintf(`{"type":"json_schema","json_schema":%s}`, tc.format)
+						}
+						var chat dto.GeneralOpenAIRequest
+						require.NoError(t, kitutil.Unmarshal([]byte(fmt.Sprintf(`{"model":"claude-opus-4-6","max_tokens":4096,"stream":%t,"reasoning_effort":"high","messages":[{"role":"user","content":"hello"}],"response_format":%s}`, stream, wireFormat)), &chat))
+						req = &chat
+					} else {
+						req = &dto.OpenAIResponsesRequest{Model: "claude-opus-4-6", MaxOutputTokens: lo.ToPtr(uint(4096)), Stream: &stream, Reasoning: &dto.Reasoning{Effort: "high"}, Text: json.RawMessage(fmt.Sprintf(`{"format":%s}`, tc.format)), Input: json.RawMessage(`"hello"`)}
+					}
+					result, err := ConvertRequest(context.Background(), &convmeta.Values{}, types.RelayFormatClaude, req)
+					if tc.wantError {
+						require.Error(t, err)
+						assert.True(t, reasoning.IsClientError(err))
+						continue
+					}
+					require.NoError(t, err)
+					out, ok := result.Value.(*dto.ClaudeRequest)
+					require.True(t, ok)
+					var config struct {
+						Effort string `json:"effort"`
+						Format *struct {
+							Type   string          `json:"type"`
+							Schema json.RawMessage `json:"schema"`
+						} `json:"format"`
+					}
+					require.NoError(t, kitutil.Unmarshal(out.OutputConfig, &config))
+					assert.Equal(t, "high", config.Effort)
+					if tc.wantSchema {
+						require.NotNil(t, config.Format)
+						assert.Equal(t, "json_schema", config.Format.Type)
+						assert.Equal(t, schema, string(config.Format.Schema))
+					} else {
+						assert.Nil(t, config.Format)
+					}
+				}
+			})
+		}
+	}
+}
 
 func TestClaudeMessagesToOpenAIChatPreservesAssistantTextWithToolCalls(t *testing.T) {
 	text := "I will look that up."
