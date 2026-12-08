@@ -41,11 +41,9 @@ export function buildSetupPayload(
   values: SetupFormValues,
   rootInitialized: boolean
 ) {
-  const { usageMode, ...rest } = values
-
   const basePayload = {
-    SelfUseModeEnabled: usageMode === 'self',
-    DemoSiteEnabled: usageMode === 'demo',
+    SelfUseModeEnabled: true,
+    DemoSiteEnabled: false,
   }
 
   if (rootInitialized) {
@@ -53,7 +51,7 @@ export function buildSetupPayload(
   }
 
   return {
-    ...rest,
+    ...values,
     ...basePayload,
   }
 }

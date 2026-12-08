@@ -58,18 +58,6 @@ var accessTokenExemptRoutes = []string{
 	"POST /api/user/auth/refresh",
 	"POST /api/user/auth/logout",
 
-	// Payment callbacks.
-	"POST /api/stripe/webhook",
-	"POST /api/creem/webhook",
-	"POST /api/waffo/webhook",
-	"POST /api/waffo-pancake/webhook/:env",
-	"GET /api/user/epay/notify",
-	"POST /api/user/epay/notify",
-	"GET /api/subscription/epay/notify",
-	"POST /api/subscription/epay/notify",
-	"GET /api/subscription/epay/return",
-	"POST /api/subscription/epay/return",
-
 	// API key authentication (TokenAuthReadOnly).
 	"GET /api/usage/token/",
 	"GET /api/log/token",
@@ -143,6 +131,33 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		require.True(t, ok, key)
 		assert.Equal(t, "scope", rule.Kind(), key)
 		assert.Equal(t, service.AccessTokenScopeOf(permission), rule.Scope(), key)
+	}
+}
+
+func TestDistributionRoutesKeepQuotaWithoutPayments(t *testing.T) {
+	engine := newAccessTokenScopeTestEngine(t)
+	for _, path := range []string{
+		"/api/user/pay", "/api/user/amount", "/api/user/stripe/pay",
+		"/api/user/stripe/amount", "/api/user/creem/pay", "/api/user/waffo/pay",
+		"/api/user/waffo/amount", "/api/user/waffo-pancake/pay", "/api/user/waffo-pancake/amount",
+		"/api/stripe/webhook", "/api/creem/webhook", "/api/waffo/webhook", "/api/waffo-pancake/webhook/prod",
+		"/api/user/epay/notify", "/api/user/topup/complete", "/api/subscription/balance/pay",
+		"/api/subscription/epay/pay", "/api/subscription/stripe/pay", "/api/subscription/creem/pay",
+		"/api/subscription/waffo-pancake/pay", "/api/subscription/epay/notify", "/api/subscription/epay/return",
+		"/api/option/payment_compliance", "/api/option/waffo-pancake/pair",
+		"/api/option/waffo-pancake/save", "/api/option/waffo-pancake/subscription-product",
+	} {
+		t.Run(path, func(t *testing.T) {
+			response := httptest.NewRecorder()
+			engine.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
+			assert.Equal(t, http.StatusNotFound, response.Code)
+		})
+	}
+	// 额度入口继续经过原有鉴权，不向匿名请求开放。
+	for _, path := range []string{"/api/user/topup", "/api/redemption/", "/api/subscription/admin/bind", "/api/user/manage"} {
+		response := httptest.NewRecorder()
+		engine.ServeHTTP(response, httptest.NewRequest(http.MethodPost, path, nil))
+		assert.Equal(t, http.StatusUnauthorized, response.Code, path)
 	}
 }
 

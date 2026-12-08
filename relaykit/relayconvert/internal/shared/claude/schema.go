@@ -2,12 +2,51 @@ package claude
 
 import (
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 )
+
+// ApplyResponseFormat 将结构化输出约束合入 Claude 配置，保留 schema 属性顺序和已有 effort。
+func ApplyResponseFormat(req *dto.ClaudeRequest, format *dto.ResponseFormat) error {
+	if format == nil || format.Type == "text" {
+		return nil
+	}
+	if format.Type != "json_schema" {
+		return fmt.Errorf("Claude structured output requires json_schema, got %q", format.Type)
+	}
+	var definition struct {
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := kitutil.Unmarshal(format.JsonSchema, &definition); err != nil {
+		return fmt.Errorf("invalid response format: %w", err)
+	}
+	if kitutil.GetJsonType(definition.Schema) != "object" {
+		return fmt.Errorf("Claude structured output schema must be a JSON object")
+	}
+	encoded, err := kitutil.Marshal(struct {
+		Type   string          `json:"type"`
+		Schema json.RawMessage `json:"schema"`
+	}{Type: "json_schema", Schema: definition.Schema})
+	if err != nil {
+		return err
+	}
+	config := req.OutputConfig
+	if len(config) == 0 {
+		config = json.RawMessage(`{}`)
+	}
+	// 不将 schema 解码成 map，避免重排字段或修改客户端约束。
+	updated, err := ojson.SetRawBytes(config, "format", encoded)
+	if err != nil {
+		return err
+	}
+	req.OutputConfig = updated
+	return nil
+}
 
 // topLevelUnionKeys are the schema combinators Claude rejects at the top level
 // of input_schema ("input_schema does not support oneOf, allOf, or anyOf at the

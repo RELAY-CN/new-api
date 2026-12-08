@@ -29,7 +29,7 @@ import {
 const defaultOperationsSettings: OperationsSettings = {
   DefaultCollapseSidebar: false,
   DemoSiteEnabled: false,
-  SelfUseModeEnabled: false,
+  SelfUseModeEnabled: true,
   QuotaRemindEnabled: true,
   QuotaRemindThreshold: '',
   EmailProvider: 'smtp',

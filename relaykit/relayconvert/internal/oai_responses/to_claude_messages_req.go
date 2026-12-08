@@ -2,6 +2,7 @@ package oairesponses
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"slices"
 	"strings"
@@ -66,6 +67,24 @@ func OpenAIResponsesRequestToClaudeMessages(c context.Context, info convmeta.Met
 	convdiag.Add(c, diagnostics...)
 	if err := sharedclaude.ApplyReasoning(c, claudeRequest, info, sourceReasoning, true); err != nil {
 		return nil, reasoning.AsClientError(err)
+	}
+	if RawJSONPresent(req.Text) {
+		var textConfig struct {
+			Format json.RawMessage `json:"format"`
+		}
+		if err := kitutil.Unmarshal(req.Text, &textConfig); err != nil {
+			return nil, reasoning.AsClientError(fmt.Errorf("invalid text config: %w", err))
+		}
+		if RawJSONPresent(textConfig.Format) {
+			var format dto.ResponseFormat
+			if err := kitutil.Unmarshal(textConfig.Format, &format); err != nil {
+				return nil, reasoning.AsClientError(fmt.Errorf("invalid text.format: %w", err))
+			}
+			format.JsonSchema = textConfig.Format
+			if err := sharedclaude.ApplyResponseFormat(claudeRequest, &format); err != nil {
+				return nil, reasoning.AsClientError(err)
+			}
+		}
 	}
 	if claudeRequest.MaxTokens == nil {
 		if defaultMaxTokens, configured := convmeta.OptionsOf(info).Claude.DefaultMaxTokensFor(claudeRequest.Model); configured {
