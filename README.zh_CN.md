@@ -226,6 +226,8 @@ docker compose logs -f new-api
 
 镜像地址为 `ghcr.io/<仓库所有者>/<仓库名>`（全部小写），本仓库为 `ghcr.io/relay-cn/new-api`。默认分支发布 `latest`，每次构建还发布 `sha-<完整提交 SHA>`，运行摘要提供按 digest 固定版本的拉取命令。首次发布后，如需免登录拉取，在 GitHub Packages 中将包可见性设为 Public；私有包需先登录 GHCR。
 
+多架构构建共用一次前端构建，Go 在构建宿主上交叉编译；QEMU 仅用于 ARM64 运行镜像的系统包安装。流程同时复用 Docker 层缓存和跨运行的 Go 编译缓存，保留 PGO 与现有 GC 编译选项。本地依赖、数据库、测试产物及缓存目录不会发送到 Docker 构建上下文。
+
 Dockerfile 会从同一份源码先构建前端，再将前端嵌入 Go 程序。更新现有部署时，备份数据，并在与 `docker-compose.yml` 相同的目录创建 `docker-compose.override.yml`，仅覆盖镜像地址，保留原有数据卷、数据库和环境配置：
 
 ```yaml

@@ -36,12 +36,33 @@ jobs:
           printf '%s\n' "$version" > VERSION
 
       - name: Set up QEMU
+        # 仅运行目标架构的系统包安装；Bun 和 Go 在 BUILDPLATFORM 上执行。
         uses: docker/setup-qemu-action@06116385d9baf250c9f4dcb4858b16962ea869c3 # v4.1.0
         with:
           platforms: arm64
 
       - name: Set up Docker Buildx
+        id: buildx
         uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+
+      - name: Restore Go compilation cache
+        id: go-cache
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: .cache/buildkit/go-build
+          key: ${{ runner.os }}-go-build-${{ hashFiles('Dockerfile', '**/go.sum') }}-${{ github.sha }}
+          restore-keys: |
+            ${{ runner.os }}-go-build-${{ hashFiles('Dockerfile', '**/go.sum') }}-
+            ${{ runner.os }}-go-build-
+
+      - name: Restore Docker cache mount
+        # GHA 层缓存不包含 cache mount，需单独恢复并在构建后提取。
+        uses: reproducible-containers/buildkit-cache-dance@ca04d1a0e0018e28a060ec9f87518ddc453b4460 # v3.3.0
+        with:
+          builder: ${{ steps.buildx.outputs.name }}
+          cache-map: '{".cache/buildkit/go-build": "/root/.cache/go-build"}'
+          scratch-dir: .cache/buildkit-scratch
+          skip-extraction: ${{ steps.go-cache.outputs.cache-hit }}
 
       - name: Log in to GitHub Container Registry
         uses: docker/login-action@c99871dec2022cc055c062a10cc1a1310835ceb4 # v4.3.0
