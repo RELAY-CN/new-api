@@ -4,7 +4,7 @@ services:
     container_name: new-api
     restart: unless-stopped
     ports:
-      - "0.0.0.0:3000:3000"
+      - "127.0.0.1:3000:3000"
     volumes:
       - /home/rocky/data:/data
       - ./logs:/app/logs
@@ -12,7 +12,7 @@ services:
       - TZ=Asia/Shanghai
       - SQL_DSN=
       - SQLITE_PATH=/data/one-api.db
-      - HOST=127.0.0.1
+      - HOST=0.0.0.0
       - PORT=3000
       - ERROR_LOG_ENABLED=true
       - BATCH_UPDATE_ENABLED=true
