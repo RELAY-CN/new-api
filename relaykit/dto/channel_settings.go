@@ -13,6 +13,8 @@ import (
 )
 
 type ChannelSettings struct {
+	// MaxConcurrency 限制渠道同时处理的请求数；零表示不限制。
+	MaxConcurrency            int    `json:"max_concurrency,omitempty"`
 	TaskPluginKey             string `json:"task_plugin_key,omitempty"`
 	ForceFormat               bool   `json:"force_format,omitempty"`
 	ThinkingToContent         bool   `json:"thinking_to_content,omitempty"`

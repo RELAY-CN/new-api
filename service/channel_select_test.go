@@ -1,15 +1,169 @@
 package service
 
 import (
+	"context"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+	"time"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestChannelCapacityRouting(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	previousRedis := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previousRedis })
+	const modelName = "capacity-routing"
+	for i, id := range []int{501, 502} {
+		createChannelSelectAutoGroupsChannel(t, db, id, "default", modelName)
+		require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", id).Updates(map[string]any{"setting": `{"max_concurrency":1}`, "priority": 2 - i}).Error)
+		require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", id).Update("priority", 2-i).Error)
+	}
+	model.InitChannelCache()
+	newRequest := func() *gin.Context {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, "default")
+		t.Cleanup(func() { ReleaseChannelCapacity(c) })
+		return c
+	}
+	first, next := newRequest(), newRequest()
+	param := &RetryParam{Ctx: first, TokenGroup: "default", ModelName: modelName}
+	selected, _, selectErr := SelectChannelForRequest(first, modelName, param)
+	require.Nil(t, selectErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, 501, selected.Id)
+
+	affinity := operation_setting.GetChannelAffinitySetting()
+	previousAffinity := *affinity
+	t.Cleanup(func() { *affinity = previousAffinity })
+	*affinity = operation_setting.ChannelAffinitySetting{Enabled: true, DefaultTTLSeconds: 60, MaxEntries: 100,
+		Rules: []operation_setting.ChannelAffinityRule{{Name: t.Name(), ModelRegex: []string{"^" + modelName + "$"}, SessionMode: "prefer", SkipRetryOnFailure: true,
+			KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}}}}}
+	next.Request.Header.Set("X-Session", t.Name())
+	_, found := GetPreferredChannelByAffinity(next, modelName, "default")
+	require.False(t, found)
+	RecordChannelAffinity(next, 501)
+	t.Cleanup(func() { ClearCurrentChannelAffinityCache(next) })
+	param = &RetryParam{Ctx: next, TokenGroup: "default", ModelName: modelName}
+	selected, _, selectErr = SelectChannelForRequest(next, modelName, param)
+	require.Nil(t, selectErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, 502, selected.Id, "满载时下探下一优先级")
+	assert.Zero(t, param.GetRetry(), "容量跳过不消耗重试次数")
+	assert.Zero(t, next.GetInt(ginKeyChannelAffinityRetryOffset), "未使用的亲和渠道不能影响重试层级")
+	assert.False(t, ShouldSkipRetryAfterChannelAffinityFailure(next))
+
+	blocked := newRequest()
+	_, _, selectErr = SelectChannelForRequest(blocked, modelName, &RetryParam{Ctx: blocked, TokenGroup: "default", ModelName: modelName})
+	require.NotNil(t, selectErr)
+	assert.Equal(t, http.StatusTooManyRequests, selectErr.StatusCode)
+	GetChannelConstraints(blocked).AddPin(dto.ChannelPin{ChannelId: 501, Source: dto.PinSourceToken})
+	_, _, selectErr = SelectChannelForRequest(blocked, modelName, &RetryParam{Ctx: blocked, TokenGroup: "default", ModelName: modelName})
+	require.NotNil(t, selectErr)
+	assert.Equal(t, http.StatusTooManyRequests, selectErr.StatusCode, "固定渠道也受容量限制")
+	ReleaseChannelCapacity(first)
+	selected, _, selectErr = SelectChannelForRequest(blocked, modelName, &RetryParam{Ctx: blocked, TokenGroup: "default", ModelName: modelName})
+	require.Nil(t, selectErr)
+	require.NotNil(t, selected)
+	assert.Equal(t, 501, selected.Id)
+}
+
+func TestChannelCapacityRedis(t *testing.T) {
+	server := miniredis.RunT(t)
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	previousEnabled, previousClient := common.RedisEnabled, common.RDB
+	common.RedisEnabled, common.RDB = true, client
+	t.Cleanup(func() {
+		common.RedisEnabled, common.RDB = previousEnabled, previousClient
+		require.NoError(t, client.Close())
+	})
+	channel := &model.Channel{Id: 876543, Setting: common.GetPointer(`{"max_concurrency":1}`)}
+	first, _ := gin.CreateTestContext(nil)
+	first.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	parent := first.Request.Context()
+	second, _ := gin.CreateTestContext(nil)
+	second.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	t.Cleanup(func() { ReleaseChannelCapacity(first); ReleaseChannelCapacity(second) })
+	ok, err := AcquireChannelCapacity(first, channel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ok, err = AcquireChannelCapacity(first, channel)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ok, err = AcquireChannelCapacity(second, channel)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	requestCtx := first.Request.Context()
+	ReleaseChannelCapacity(first)
+	assert.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	assert.Equal(t, parent, first.Request.Context())
+	ok, err = AcquireChannelCapacity(second, channel)
+	require.NoError(t, err)
+	assert.True(t, ok)
+	ReleaseChannelCapacity(second)
+	common.RDB = nil
+	ok, err = AcquireChannelCapacity(first, channel)
+	assert.False(t, ok)
+	assert.ErrorIs(t, err, ErrChannelCapacityStore, "store failure must not fall back to local capacity")
+}
+
+func TestChannelCapacityLifecycle(t *testing.T) {
+	previous := common.RedisEnabled
+	common.RedisEnabled = false
+	t.Cleanup(func() { common.RedisEnabled = previous })
+	channel := &model.Channel{Id: 987654, Setting: common.GetPointer(`{"max_concurrency":1}`)}
+	first, _ := gin.CreateTestContext(nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	first.Request = httptest.NewRequest("POST", "/v1/responses", nil).WithContext(ctx)
+	second, _ := gin.CreateTestContext(nil)
+	second.Request = httptest.NewRequest("POST", "/v1/responses", nil)
+	t.Cleanup(func() { ReleaseChannelCapacity(first); ReleaseChannelCapacity(second) })
+	for range 2 {
+		ok, err := AcquireChannelCapacity(first, channel)
+		require.NoError(t, err)
+		require.True(t, ok, "preselection must reuse its slot")
+	}
+	ok, err := AcquireChannelCapacity(second, channel)
+	require.NoError(t, err)
+	assert.False(t, ok)
+	ReleaseChannelCapacity(first)
+	ReleaseChannelCapacity(first)
+	ok, err = AcquireChannelCapacity(second, channel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	ReleaseChannelCapacity(second)
+	ok, err = AcquireChannelCapacity(first, channel)
+	require.NoError(t, err)
+	require.True(t, ok)
+	cancel()
+	require.Eventually(t, func() bool {
+		ok, err = AcquireChannelCapacity(second, channel)
+		return err == nil && ok
+	}, time.Second, time.Millisecond, "request cancellation must release the slot")
+	ReleaseChannelCapacity(first)
+	ReleaseChannelCapacity(second)
+	channel.Setting = common.GetPointer(`{"max_concurrency":0}`)
+	for range 2 {
+		ok, err = AcquireChannelCapacity(second, channel)
+		require.NoError(t, err)
+		assert.True(t, ok)
+	}
+}
 
 func TestPinnedTaskPluginChannelTypesUsesPinnedGenerationIndex(t *testing.T) {
 	registry := jsplugin.NewRegistry()

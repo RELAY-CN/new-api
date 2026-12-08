@@ -27,6 +27,7 @@ import { CacheStatsDialog } from '@/features/system-settings/general/channel-aff
 import { useSidebarConfig } from '@/hooks/use-sidebar-config'
 
 import { UserInfoDialog } from './components/dialogs/user-info-dialog'
+import { LogAnalyticsDialog } from './components/log-analytics-dialog'
 import {
   type LogsViewScope,
   UsageLogsProvider,
@@ -129,6 +130,12 @@ function UsageLogsContent() {
           {t(pageMeta.titleKey)}
         </SectionPageLayout.Title>
         <SectionPageLayout.Actions>
+          {activeCategory === 'common' && (
+            <LogAnalyticsDialog
+              key={viewScope}
+              admin={canManageScope && viewScope === 'all'}
+            />
+          )}
           {canManageScope && (
             <Tabs value={viewScope} onValueChange={handleViewScopeChange}>
               <TabsList>

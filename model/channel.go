@@ -1168,6 +1168,9 @@ func (channel *Channel) ValidateSettings() error {
 	if _, err := common.ParseProxyURLStrict(channelParams.Proxy); err != nil {
 		return fmt.Errorf("invalid channel proxy: %w", err)
 	}
+	if channelParams.MaxConcurrency < 0 {
+		return fmt.Errorf("max_concurrency must be non-negative")
+	}
 	if err := channelParams.ValidateHTTPTransport(); err != nil {
 		return err
 	}

@@ -2423,6 +2423,32 @@ export function ChannelMutateDrawer({
 
       <FormField
         control={form.control}
+        name='max_concurrency'
+        render={({ field }) => (
+          <FormItem>
+            <FormLabel>{t('Maximum concurrency')}</FormLabel>
+            <FormControl>
+              <Input
+                type='number'
+                min={0}
+                step={1}
+                disabled={sensitiveLocked}
+                {...field}
+                onChange={(event) => field.onChange(Number(event.target.value))}
+              />
+            </FormControl>
+            <FormDescription>
+              {t(
+                'Zero means unlimited. Full channels are skipped; all channels full returns 429.'
+              )}
+            </FormDescription>
+            <FormMessage />
+          </FormItem>
+        )}
+      />
+
+      <FormField
+        control={form.control}
         name='auto_ban'
         render={({ field }) => (
           <FormItem className='flex items-center justify-between'>

@@ -242,6 +242,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
+		service.ReleaseChannelCapacity(c)
 
 		if newAPIError == nil {
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
@@ -325,6 +326,10 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
+		if errors.Is(err, service.ErrChannelCapacity) || errors.Is(err, service.ErrChannelCapacityStore) {
+			capacityErr := service.ChannelCapacityError(err)
+			return nil, types.NewErrorWithStatusCode(errors.New(capacityErr.Message), capacityErr.Code, capacityErr.StatusCode, types.ErrOptionWithSkipRetry())
+		}
 		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {

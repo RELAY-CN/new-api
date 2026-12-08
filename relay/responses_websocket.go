@@ -243,6 +243,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	defer service.ReleaseChannelCapacity(c)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
 	started := time.Now()
@@ -303,6 +304,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if apiErr = s.restoreConnectionContext(c, modelName); apiErr != nil {
 			return apiErr
 		}
+		channel, err := appmodel.CacheGetChannel(s.lockedChannelID)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		}
+		accepted, err := service.AcquireChannelCapacity(c, channel)
+		if err != nil || !accepted {
+			if err == nil {
+				err = service.ErrChannelCapacity
+			}
+			capacityErr := service.ChannelCapacityError(err)
+			return types.NewErrorWithStatusCode(errors.New(capacityErr.Message), capacityErr.Code, capacityErr.StatusCode, types.ErrOptionWithSkipRetry())
+		}
+		if target := s.getTarget(); target != nil {
+			defer watchWebSocketTarget(c.Request.Context(), target)()
+		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
 		info.IsStream = true
 		info.SetRequestPluginIngress(ingressSteps, ingressRecord)
@@ -357,6 +373,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			adaptor.Init(info)
 			target, dialErr := relaychannel.DoWssRequest(adaptor, c, info, nil)
 			if dialErr != nil {
+				service.ReleaseChannelCapacity(c)
 				apiErr = service.NormalizeViolationFeeError(types.NewError(dialErr, types.ErrorCodeDoRequestFailed))
 				service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
 				info.LastError = apiErr
@@ -371,6 +388,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if !s.setTarget(target) {
 				return types.NewError(context.Canceled, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
+			defer watchWebSocketTarget(c.Request.Context(), target)()
 			if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
@@ -611,8 +629,10 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			state.closeCode, state.closeReason = websocket.CloseInternalServerErr, "upstream response timed out"
 			ConsumeResponsesQuota(c, info, accumulator.Finish())
 			return nil
-		case <-s.ctx.Done():
-			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, s.ctx.Err())
+		case <-c.Request.Context().Done():
+			// 握手后的 WebSocket 不随 DialContext 取消，丢失容量租约时必须关闭上游。
+			s.shutdown(websocket.CloseInternalServerErr, "request canceled")
+			info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, c.Request.Context().Err())
 			ConsumeResponsesQuota(c, info, accumulator.Finish())
 			return nil
 		}
@@ -866,6 +886,20 @@ func (s *responsesWSSession) writeTarget(kind int, message []byte) error {
 		return err
 	}
 	return target.WriteMessage(kind, message)
+}
+
+func watchWebSocketTarget(ctx context.Context, target *websocket.Conn) func() {
+	done := make(chan struct{})
+	stop := context.AfterFunc(ctx, func() {
+		// 租约失效时立即打断阻塞读写；回调结束后才允许后续请求复用连接。
+		_ = target.Close()
+		close(done)
+	})
+	return func() {
+		if !stop() {
+			<-done
+		}
+	}
 }
 
 func (s *responsesWSSession) writeClient(kind int, message []byte) error {

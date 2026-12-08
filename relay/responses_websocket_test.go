@@ -30,6 +30,53 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestResponsesWSRequestCancellationClosesUpstream(t *testing.T) {
+	closed := make(chan error, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upgrader := websocket.Upgrader{}
+		conn, err := upgrader.Upgrade(w, r, nil)
+		if err != nil {
+			closed <- err
+			return
+		}
+		defer conn.Close()
+		for {
+			kind, message, err := conn.ReadMessage()
+			if err != nil {
+				closed <- err
+				return
+			}
+			if err := conn.WriteMessage(kind, message); err != nil {
+				closed <- err
+				return
+			}
+		}
+	}))
+	defer server.Close()
+	conn, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(server.URL, "http"), nil)
+	require.NoError(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	stop := watchWebSocketTarget(ctx, conn)
+	stop()
+	cancel()
+	require.NoError(t, conn.WriteMessage(websocket.TextMessage, []byte("next request")))
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(time.Second)))
+	_, message, err := conn.ReadMessage()
+	require.NoError(t, err, "normal completion must leave a persistent connection reusable")
+	assert.Equal(t, "next request", string(message))
+	ctx, cancel = context.WithCancel(context.Background())
+	stop = watchWebSocketTarget(ctx, conn)
+	cancel()
+	stop()
+	select {
+	case err := <-closed:
+		require.Error(t, err)
+	case <-time.After(time.Second):
+		t.Fatal("upstream remained open after the request lost its lease")
+	}
+}
+
 // normalizeResponsesWSTestMessage runs the read-loop envelope parse followed by
 // request normalization, exactly as the session does for one response.create.
 func normalizeResponsesWSTestMessage(message []byte) (responsesWSCreateRequest, string, error) {

@@ -2284,6 +2284,7 @@ test('an operator without sensitive write permission can discover saved models a
   await user.click(screen.getByRole('tab', { name: /Other Settings/ }))
   expect(screen.getByLabelText('Proxy Address')).toBeDisabled()
   await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  expect(screen.getByLabelText('Maximum concurrency')).toBeDisabled()
   fireEvent.change(screen.getByLabelText('Priority'), {
     target: { value: '8' },
   })
@@ -2342,6 +2343,23 @@ test('single-key editing omits the multi-key strategy control and update field',
   await userEvent.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   expect(put.mock.calls[0]?.[1]).not.toHaveProperty('multi_key_mode')
+})
+
+test('routing capacity is saved in channel settings', async () => {
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  fireEvent.change(screen.getByLabelText('Maximum concurrency'), {
+    target: { value: '3' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  const payload = put.mock.calls[0]?.[1] as { setting: string }
+  expect(JSON.parse(payload.setting).max_concurrency).toBe(3)
 })
 
 test.each(['append', 'replace'])(

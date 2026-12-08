@@ -119,6 +119,12 @@ func (p *RetryParam) ResetRetryNextTry() {
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
+	full := false
+	admit := func(channel *model.Channel) (bool, error) {
+		ok, err := AcquireChannelCapacity(param.Ctx, channel)
+		full = full || !ok && err == nil
+		return ok, err
+	}
 
 	if param.TokenGroup == "auto" {
 		userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
@@ -157,8 +163,12 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 				param.ModelName,
 				priorityRetry,
 				filters,
+				admit,
 			)
 			if groupErr != nil {
+				if errors.Is(groupErr, ErrChannelCapacityStore) {
+					return nil, autoGroup, groupErr
+				}
 				lookupErr = groupErr
 			}
 			if groupErr != nil || candidate == nil {
@@ -199,6 +209,9 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			return candidate, autoGroup, nil
 		}
+		if full {
+			return nil, param.TokenGroup, ErrChannelCapacity
+		}
 		return nil, param.TokenGroup, lookupErr
 	}
 
@@ -207,9 +220,13 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 		param.ModelName,
 		max(param.GetRetry()-affinityRetryOffset, 0),
 		filters,
+		admit,
 	)
 	if err != nil {
 		return nil, param.TokenGroup, err
+	}
+	if channel == nil && full {
+		return nil, param.TokenGroup, ErrChannelCapacity
 	}
 	return channel, param.TokenGroup, nil
 }
@@ -324,6 +341,13 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
+		accepted, capacityErr := AcquireChannelCapacity(c, channel)
+		if capacityErr != nil {
+			return nil, "", ChannelCapacityError(capacityErr)
+		}
+		if !accepted {
+			return nil, "", ChannelCapacityError(ErrChannelCapacity)
+		}
 		return channel, "", nil
 	}
 
@@ -347,7 +371,6 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 							channel = preferred
 							affinityUsable = true
-							MarkChannelAffinityUsed(c, g, preferred.Id)
 							break
 						}
 					}
@@ -355,7 +378,21 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 					channel = preferred
 					selectGroup = usingGroup
 					affinityUsable = true
-					MarkChannelAffinityUsed(c, usingGroup, preferred.Id)
+				}
+			}
+			if affinityUsable {
+				accepted, err := AcquireChannelCapacity(c, channel)
+				if err != nil {
+					return nil, selectGroup, ChannelCapacityError(err)
+				}
+				if !accepted {
+					if RequestPolicy(c).SessionMode == "strict" {
+						return nil, selectGroup, ChannelCapacityError(ErrChannelCapacity)
+					}
+					channel = nil
+					c.Set(ginKeyChannelAffinitySkipRetry, false)
+				} else {
+					MarkChannelAffinityUsed(c, selectGroup, channel.Id)
 				}
 			}
 			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
@@ -371,6 +408,9 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		var err error
 		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
+		if errors.Is(err, ErrChannelCapacity) || errors.Is(err, ErrChannelCapacityStore) {
+			return nil, selectGroup, ChannelCapacityError(err)
+		}
 		if channel == nil && err == nil {
 			groups := []string{usingGroup}
 			if usingGroup == "auto" {

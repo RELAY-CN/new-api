@@ -11,10 +11,38 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
+	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestGPTImage26GenerationPreservesRequest(t *testing.T) {
+	for _, body := range []string{
+		`{"model":"gpt-image-2.6","prompt":"a red bicycle","size":"1024x1024","quality":"high","n":2,"complexity":"low","frame_count":1,"frame_duration_ms":0}`,
+		`{"model":"gpt-image-2.6","prompt":"a red bicycle","background":"transparent","output_format":"png"}`,
+	} {
+		t.Run(body, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/images/generations", bytes.NewBufferString(body))
+			c.Request.Header.Set("Content-Type", "application/json")
+			request, err := helper.GetAndValidOpenAIImageRequest(c, relayconstant.RelayModeImagesGenerations)
+			require.NoError(t, err)
+			converted, err := (&Adaptor{}).ConvertImageRequest(c, &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeImagesGenerations}, *request)
+			require.NoError(t, err)
+			encoded, err := common.Marshal(converted)
+			require.NoError(t, err)
+			var expected, actual map[string]any
+			require.NoError(t, common.UnmarshalJsonStr(body, &expected))
+			require.NoError(t, common.Unmarshal(encoded, &actual))
+			if _, present := expected["n"]; !present {
+				expected["n"] = float64(1)
+			}
+			assert.Equal(t, expected, actual, "有效生图参数经过入口校验与内置 OpenAI 适配后不得变成 null 或丢失")
+		})
+	}
+}
 
 // TestConvertImageEditRequestMultipart verifies that ConvertImageRequest
 // re-serializes multipart image edit requests with all fields (including
