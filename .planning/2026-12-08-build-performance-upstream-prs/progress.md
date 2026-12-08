@@ -3,7 +3,7 @@
 ## Session: 2026-12-08
 
 ### Current Status
-- **Phase:** 5 - Delivery
+- **Phase:** 5 - Delivery complete
 - **Started:** 2026-12-08
 
 ### Actions Taken
@@ -23,6 +23,11 @@
 - Docker 三个 workflows actionlint 通过；本机没有 Docker/Buildx，未运行完整镜像或浏览器性能验证。
 - 最终 32 个代码文件与隔离验证副本逐字节相同，gofmt、git diff --check 通过。
 - 隔离源码 Linux amd64 构建通过；arm64 普通及 -s -w 链接均报磁盘空间不足，未完成最终隔离 arm64 构建。此前工作区组合版本的 amd64/arm64 构建均成功，不能替代最终隔离验证。
+- 流处理优化已 push 到 origin/main；另一会话此前已提交的模型映射改动保持原样，本提交仅含本轮 32 个代码文件与 3 个计划记录。
+- 合并后的实际主分支再次通过 23 个设置路由/回归测试、1,475 文件类型检查和生产构建。
+- 镜像发布工作流成功，实际完成 Docker amd64/arm64 构建和发布，补足本机磁盘不足导致的隔离 arm64 构建限制。
+- GHCR 已验证镜像 `RELAY-CN/new-api` 清单含 linux/amd64、linux/arm64；digest 为 `sha256:ded822b7080569c119eadc0b9ebd65a0b1499c0c286684bfaa143135bc483e5f`。
+- 未部署线上；没有真实浏览器首访耗时、生产 API 负载或真实上游性能证据。使用 terminal-dialog-style、Ponytail、planning-with-files、ponytail-review、vercel-react-best-practices、i18n-translate。
 
 ### Test Results
 | Test | Expected | Actual | Status |
