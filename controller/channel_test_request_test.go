@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,7 +13,9 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel/ali"
 	"github.com/QuantumNous/new-api/relay/channel/cloudflare"
+	"github.com/QuantumNous/new-api/relay/channel/minimax"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/volcengine"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -73,6 +76,128 @@ func convertChatCompatibilityRequest(t *testing.T, request *dto.GeneralOpenAIReq
 	encoded, err := common.Marshal(converted)
 	require.NoError(t, err)
 	return encoded
+}
+
+func TestAudioModelMappingReachesProvider(t *testing.T) {
+	for _, provider := range []string{"minimax", "volcengine"} {
+		for _, mapped := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/mapped=%t", provider, mapped), func(t *testing.T) {
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil)
+				const original = "my-tts"
+				wantModel := original
+				if mapped {
+					wantModel = "provider-tts"
+					c.Set("model_mapping", `{"my-tts":"provider-tts"}`)
+				}
+				request := dto.AudioRequest{Model: original, Input: "hello", Voice: "alloy", ResponseFormat: "mp3"}
+				info := &relaycommon.RelayInfo{
+					OriginModelName: original,
+					RelayMode:       relayconstant.RelayModeAudioSpeech,
+					ChannelMeta:     &relaycommon.ChannelMeta{UpstreamModelName: original, ApiKey: "test-app|test-token"},
+				}
+				require.NoError(t, helper.ModelMappedHelper(c, info, &request))
+				var body io.Reader
+				var err error
+				if provider == "minimax" {
+					body, err = (&minimax.Adaptor{}).ConvertAudioRequest(c, info, request)
+				} else {
+					body, err = (&volcengine.Adaptor{}).ConvertAudioRequest(c, info, request)
+				}
+				require.NoError(t, err)
+				var payload map[string]any
+				require.NoError(t, common.DecodeJson(body, &payload))
+				if provider == "volcengine" {
+					payload = payload["request"].(map[string]any)
+				}
+				assert.Equal(t, wantModel, payload["model"])
+				assert.Equal(t, "hello", payload["text"])
+				assert.Equal(t, original, info.OriginModelName)
+			})
+		}
+	}
+}
+
+func TestBuildTestRequestEndpointConsistency(t *testing.T) {
+	for _, tt := range []struct {
+		name        string
+		model       string
+		endpoint    string
+		channelType int
+		wantPath    string
+		want        dto.Request
+	}{
+		{name: "reranker with embedding prefix", model: "bge-reranker-v2-m3", wantPath: "/v1/rerank", want: &dto.RerankRequest{}},
+		{name: "short embedding name", model: "hs-embed-1", wantPath: "/v1/embeddings", want: &dto.EmbeddingRequest{}},
+		{name: "uppercase embedding name", model: "BGE-M3", wantPath: "/v1/embeddings", want: &dto.EmbeddingRequest{}},
+		{name: "Moka forced embedding", model: "custom", channelType: constant.ChannelTypeMokaAI, wantPath: "/v1/embeddings", want: &dto.EmbeddingRequest{}},
+		{name: "responses takes precedence", model: "codex-embed", wantPath: "/v1/responses", want: &dto.OpenAIResponsesRequest{}},
+		{name: "image detection", model: "doubao-seedream-4-5", channelType: constant.ChannelTypeVolcEngine, wantPath: "/v1/images/generations", want: &dto.ImageRequest{}},
+		{name: "explicit chat overrides name", model: "bge-reranker-v2-m3", endpoint: string(constant.EndpointTypeOpenAI), wantPath: "/v1/chat/completions", want: &dto.GeneralOpenAIRequest{}},
+		{name: "plain chat", model: "gpt-4o-mini", wantPath: "/v1/chat/completions", want: &dto.GeneralOpenAIRequest{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			channel := &model.Channel{Type: tt.channelType}
+			endpoint := constant.EndpointType(tt.endpoint)
+			if endpoint == "" {
+				endpoint = autoDetectTestEndpoint(channel, tt.model)
+			}
+			endpointInfo, ok := common.GetDefaultEndpointInfo(endpoint)
+			require.True(t, ok)
+			assert.Equal(t, tt.wantPath, endpointInfo.Path)
+			request := buildTestRequest(tt.model, tt.endpoint, channel, true)
+			require.IsType(t, tt.want, request)
+			body, err := common.Marshal(request)
+			require.NoError(t, err)
+			var payload map[string]any
+			require.NoError(t, common.Unmarshal(body, &payload))
+			assert.Equal(t, tt.model, payload["model"])
+		})
+	}
+}
+
+func TestBuildTestRequestImageDefaults(t *testing.T) {
+	for _, tt := range []struct {
+		model       string
+		channelType int
+		wantSize    string
+	}{
+		{model: "doubao-seedream-4-5", channelType: constant.ChannelTypeVolcEngine},
+		{model: "other-image", channelType: constant.ChannelTypeVolcEngine, wantSize: "1024x1024"},
+		{model: "dall-e-3", channelType: constant.ChannelTypeOpenAI, wantSize: "1024x1024"},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			request := buildTestRequest(tt.model, string(constant.EndpointTypeImageGeneration), &model.Channel{Type: tt.channelType}, false)
+			require.IsType(t, &dto.ImageRequest{}, request)
+			image := request.(*dto.ImageRequest)
+			assert.Equal(t, tt.wantSize, image.Size)
+			require.NotNil(t, image.N)
+			assert.Equal(t, uint(1), *image.N)
+		})
+	}
+}
+
+func TestBuildTestRequestPreservesAutomaticChatLimits(t *testing.T) {
+	for _, tt := range []struct {
+		model               string
+		maxTokens           *uint
+		maxCompletionTokens *uint
+	}{
+		{model: "o3-mini", maxCompletionTokens: lo.ToPtr(uint(16))},
+		{model: "gemini-2.5-pro", maxTokens: lo.ToPtr(uint(3000))},
+		{model: "claude-thinking"},
+		{model: "custom-thinking", maxTokens: lo.ToPtr(uint(50))},
+	} {
+		t.Run(tt.model, func(t *testing.T) {
+			request := buildTestRequest(tt.model, "", &model.Channel{}, true)
+			require.IsType(t, &dto.GeneralOpenAIRequest{}, request)
+			chat := request.(*dto.GeneralOpenAIRequest)
+			assert.Equal(t, tt.maxTokens, chat.MaxTokens)
+			assert.Equal(t, tt.maxCompletionTokens, chat.MaxCompletionTokens)
+			require.NotNil(t, chat.StreamOptions)
+			assert.True(t, chat.StreamOptions.IncludeUsage)
+		})
+	}
 }
 
 func TestChannelTestOpenAIChatCompatibility(t *testing.T) {
