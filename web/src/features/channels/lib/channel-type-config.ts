@@ -20,6 +20,8 @@ import {
   CHANNEL_TYPES,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
+  CHANNEL_TYPE_ANTHROPIC_TO_OPENAI,
 } from '../constants'
 
 // ============================================================================
@@ -49,6 +51,18 @@ export interface ChannelTypeConfig {
  * Configuration for each channel type
  */
 export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
+  [CHANNEL_TYPE_OPENAI_TO_ANTHROPIC]: {
+    id: CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
+    name: CHANNEL_TYPES[CHANNEL_TYPE_OPENAI_TO_ANTHROPIC],
+    icon: 'anthropic',
+    hints: { key: 'Anthropic API key of the upstream' },
+  },
+  [CHANNEL_TYPE_ANTHROPIC_TO_OPENAI]: {
+    id: CHANNEL_TYPE_ANTHROPIC_TO_OPENAI,
+    name: CHANNEL_TYPES[CHANNEL_TYPE_ANTHROPIC_TO_OPENAI],
+    icon: 'openai',
+    hints: { key: 'OpenAI-compatible API key of the upstream' },
+  },
   [CHANNEL_TYPE_SGLANG]: {
     id: CHANNEL_TYPE_SGLANG,
     name: CHANNEL_TYPES[CHANNEL_TYPE_SGLANG],

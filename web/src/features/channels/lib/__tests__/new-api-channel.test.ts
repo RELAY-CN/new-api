@@ -23,6 +23,8 @@ import {
   CHANNEL_TYPE_NEW_API,
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
+  CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
+  CHANNEL_TYPE_ANTHROPIC_TO_OPENAI,
   CHANNEL_TYPE_OPTIONS,
   MODEL_FETCHABLE_TYPES,
 } from '../../constants'
@@ -101,6 +103,34 @@ describe('New API channel', () => {
     })
 
     expect(result.success).toBe(true)
+  })
+})
+
+describe.each([
+  {
+    type: CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
+    name: 'OpenAI to Anthropic',
+    listIcon: 'Claude',
+    configIcon: 'anthropic',
+    keyPrompt: 'Anthropic API key of the upstream',
+  },
+  {
+    type: CHANNEL_TYPE_ANTHROPIC_TO_OPENAI,
+    name: 'Anthropic to OpenAI',
+    listIcon: 'OpenAI',
+    configIcon: 'openai',
+    keyPrompt: 'OpenAI-compatible API key of the upstream',
+  },
+])('$name channel', ({ type, name, listIcon, configIcon, keyPrompt }) => {
+  test('can be selected, discovers models and keeps Base URL optional', () => {
+    expect(CHANNEL_TYPE_OPTIONS).toContainEqual({ value: type, label: name })
+    expect(MODEL_FETCHABLE_TYPES.has(type)).toBe(true)
+    expect(getChannelTypeIcon(type)).toBe(listIcon)
+    expect(getChannelTypeConfig(type).icon).toBe(configIcon)
+    expect(getKeyPromptForType(type)).toBe(keyPrompt)
+    expect(
+      channelFormSchema.safeParse({ ...newAPIForm(''), type }).success
+    ).toBe(true)
   })
 })
 

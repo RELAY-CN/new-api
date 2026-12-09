@@ -132,3 +132,71 @@ func TestSGLangRerankRejectsMalformedResults(t *testing.T) {
 		})
 	}
 }
+
+func TestProtocolConversionChannelPresets(t *testing.T) {
+	tests := []struct {
+		name          string
+		channelType   int
+		wantEndpoints []constant.EndpointType
+		wantUpstream  map[string]string
+		authHeader    string
+		authValue     string
+		claudePath    string
+	}{
+		{
+			name:          "openai to anthropic",
+			channelType:   constant.ChannelTypeOpenAIToAnthropic,
+			wantEndpoints: []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeOpenAIResponse, constant.EndpointTypeAnthropic},
+			wantUpstream:  map[string]string{"/v1/chat/completions": "/v1/messages", "/v1/responses": "/v1/messages", "/v1/messages": "/v1/messages"},
+			authHeader:    "x-api-key",
+			authValue:     "test-key",
+			claudePath:    "/v1/chat/completions",
+		},
+		{
+			name:          "anthropic to openai",
+			channelType:   constant.ChannelTypeAnthropicToOpenAI,
+			wantEndpoints: []constant.EndpointType{constant.EndpointTypeAnthropic, constant.EndpointTypeOpenAI, constant.EndpointTypeOpenAIResponse},
+			wantUpstream:  map[string]string{"/v1/messages": "/v1/chat/completions", "/v1/chat/completions": "/v1/chat/completions", "/v1/responses": "/v1/responses", "/v1/embeddings": "/v1/embeddings"},
+			authHeader:    "Authorization",
+			authValue:     "Bearer test-key",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.True(t, constant.IsAdvancedCustomChannel(tt.channelType))
+			preset := common.GetAdvancedCustomPreset(tt.channelType)
+			require.NotNil(t, preset)
+			require.NoError(t, preset.Validate())
+			_, hasModelList := preset.ModelListRoute()
+			assert.True(t, hasModelList)
+
+			apiType, ok := common.ChannelType2APIType(tt.channelType)
+			require.True(t, ok)
+			endpoints := common.GetEndpointTypesByChannelType(tt.channelType, "any-model")
+			for _, endpoint := range tt.wantEndpoints {
+				assert.Contains(t, endpoints, endpoint)
+			}
+
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tt.channelType, ChannelBaseUrl: "https://upstream.example", ApiKey: "test-key"}}
+			info.ChannelOtherSettings.AdvancedCustom = preset
+			for incoming, upstream := range tt.wantUpstream {
+				info.RequestURLPath = incoming
+				adaptor := relay.GetAdaptor(apiType)
+				require.NotNil(t, adaptor)
+				adaptor.Init(info)
+				url, err := adaptor.GetRequestURL(info)
+				require.NoError(t, err, incoming)
+				assert.Equal(t, "https://upstream.example"+upstream, url, incoming)
+
+				c, _ := gin.CreateTestContext(httptest.NewRecorder())
+				c.Request = httptest.NewRequest(http.MethodPost, incoming, nil)
+				headers := http.Header{}
+				require.NoError(t, adaptor.SetupRequestHeader(c, &headers, info), incoming)
+				assert.Equal(t, tt.authValue, headers.Get(tt.authHeader), incoming)
+				if incoming == tt.claudePath {
+					assert.Equal(t, "2023-06-01", headers.Get("anthropic-version"))
+				}
+			}
+		})
+	}
+}
