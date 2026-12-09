@@ -260,7 +260,8 @@ func TryTieredSettle(relayInfo *relaycommon.RelayInfo, params billingexpr.TokenP
 	tr, err := billingexpr.ComputeTieredQuotaWithRequest(snap, params, requestInput)
 	if err != nil {
 		quota = relayInfo.FinalPreConsumedQuota
-		if quota <= 0 {
+		// SVG 的会话预扣包含作者额度，这里只能回退图片自身的估计。
+		if quota <= 0 || relayInfo.SVGAuthor != nil {
 			quota = snap.EstimatedQuotaAfterGroup
 		}
 		return true, quota, nil

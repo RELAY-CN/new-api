@@ -11,6 +11,49 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestFixedPriceWithoutTokenUsage(t *testing.T) {
+	for _, tc := range []struct {
+		expression string
+		want       float64
+		missing    bool
+	}{
+		{`tier("fixed", fixed(0.01))`, 10000, false},
+		{`param("fixed") == true ? tier("fixed", fixed(0.01)) : tier("token", p)`, 10000, false},
+		{`len == 0 ? tier("fixed", fixed(0.01)) : tier("token", p)`, 0, true},
+		{`$env[param("key")] == 0 ? tier("fixed", fixed(0.01)) : tier("token", p)`, 0, true},
+		{`(let env = $env; let other = env; get(other, param("key"))) == 0 ? tier("fixed", fixed(0.01)) : tier("token", p)`, 0, true},
+	} {
+		t.Run(tc.expression, func(t *testing.T) {
+			request := billingexpr.RequestInput{TokensUnavailable: true, Body: []byte(`{"fixed":true,"key":"len"}`)}
+			cost, trace, err := billingexpr.RunExprWithRequest(tc.expression, billingexpr.TokenParams{}, request)
+			if tc.missing {
+				require.ErrorIs(t, err, billingexpr.ErrTokensUnavailable)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, cost)
+			assert.Equal(t, billingexpr.BillingUnitRequest, trace.BillingUnit)
+		})
+	}
+	for _, lookup := range []string{`$env.image_count`, `$env["image_count"]`, `(let env = $env; let other = env; other.image_count)`, `get($env,param("key"))`} {
+		for _, unavailable := range []bool{false, true} {
+			for _, count := range []int{0, 1, 2} {
+				expression := lookup + ` == 2 ? tier("two",fixed(0.02)) : tier("one",fixed(0.01))`
+				cost, trace, err := billingexpr.RunExprWithRequest(expression, billingexpr.TokenParams{}, billingexpr.RequestInput{TokensUnavailable: unavailable, ImageCount: &count, Body: []byte(`{"key":"image_count"}`)})
+				if count == 0 {
+					require.ErrorContains(t, err, "image_count")
+					continue
+				}
+				require.NoError(t, err)
+				assert.Equal(t, float64(count)*10000, cost)
+				assert.Equal(t, &count, trace.ImageCount)
+			}
+		}
+	}
+	_, err := billingexpr.CompileFromCache(`(let env = $env; let $env = {"len":0}; env.len == 0) ? tier("fixed",fixed(0.01)) : tier("token",p)`)
+	require.ErrorContains(t, err, "cannot rebind $env")
+}
+
 func TestFixedPriceBranches(t *testing.T) {
 	const expression = `(len <= 32000 ? tier("short", fixed(0.01)) : tier("long", p * 2 + c * 8)) * (param("fast") == true ? 2 : 1)`
 	for _, tc := range []struct {

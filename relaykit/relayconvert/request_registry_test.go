@@ -28,11 +28,14 @@ func TestConvertRequestClaudeStructuredOutput(t *testing.T) {
 			{"text", `{"type":"text"}`, false, false},
 			{"null", `null`, false, false},
 			{"missing_type", `{}`, false, true},
+			{"schema_without_type", `{"schema":` + schema + `}`, false, true},
+			{"empty_type", `{"type":"","schema":` + schema + `}`, false, true},
 			{"json_object", `{"type":"json_object"}`, false, true},
 			{"unknown", `{"type":"unknown"}`, false, true},
 			{"missing_schema", `{"type":"json_schema"}`, false, true},
 			{"null_schema", `{"type":"json_schema","schema":null}`, false, true},
 			{"array_schema", `{"type":"json_schema","schema":[]}`, false, true},
+			{"boolean_schema", `{"type":"json_schema","schema":true}`, false, true},
 		} {
 			t.Run(protocol+"/"+tc.name, func(t *testing.T) {
 				for _, stream := range []bool{false, true} {
@@ -50,7 +53,9 @@ func TestConvertRequestClaudeStructuredOutput(t *testing.T) {
 						require.NoError(t, kitutil.Unmarshal([]byte(fmt.Sprintf(`{"model":"claude-opus-4-6","max_tokens":4096,"stream":%t,"reasoning_effort":"high","messages":[{"role":"user","content":"hello"}],"response_format":%s}`, stream, wireFormat)), &chat))
 						req = &chat
 					} else {
-						req = &dto.OpenAIResponsesRequest{Model: "claude-opus-4-6", MaxOutputTokens: lo.ToPtr(uint(4096)), Stream: &stream, Reasoning: &dto.Reasoning{Effort: "high"}, Text: json.RawMessage(fmt.Sprintf(`{"format":%s}`, tc.format)), Input: json.RawMessage(`"hello"`)}
+						var responses dto.OpenAIResponsesRequest
+						require.NoError(t, kitutil.Unmarshal([]byte(fmt.Sprintf(`{"model":"claude-opus-4-6","max_output_tokens":4096,"stream":%t,"reasoning":{"effort":"high"},"input":"hello","text":{"format":%s}}`, stream, tc.format)), &responses))
+						req = &responses
 					}
 					result, err := ConvertRequest(context.Background(), &convmeta.Values{}, types.RelayFormatClaude, req)
 					if tc.wantError {

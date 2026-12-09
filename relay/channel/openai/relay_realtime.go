@@ -1,6 +1,7 @@
 package openai
 
 import (
+	"context"
 	"fmt"
 	"sync"
 
@@ -26,6 +27,14 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	info.IsStream = true
 	clientConn := info.ClientWs
 	targetConn := info.TargetWs
+	ctx := c.Request.Context()
+	stopCancel := context.AfterFunc(ctx, func() {
+		_ = clientConn.Close()
+		_ = targetConn.Close()
+	})
+	defer stopCancel()
+	var readers sync.WaitGroup
+	readers.Add(2)
 
 	clientClosed := make(chan struct{})
 	targetClosed := make(chan struct{})
@@ -71,6 +80,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	}
 
 	gopool.Go(func() {
+		defer readers.Done()
 		defer func() {
 			if r := recover(); r != nil {
 				errChan <- fmt.Errorf("panic in client reader: %v", r)
@@ -78,7 +88,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		}()
 		for {
 			select {
-			case <-c.Done():
+			case <-ctx.Done():
 				return
 			default:
 				_, message, err := clientConn.ReadMessage()
@@ -144,6 +154,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	})
 
 	gopool.Go(func() {
+		defer readers.Done()
 		defer func() {
 			if r := recover(); r != nil {
 				errChan <- fmt.Errorf("panic in target reader: %v", r)
@@ -151,7 +162,7 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 		}()
 		for {
 			select {
-			case <-c.Done():
+			case <-ctx.Done():
 				return
 			default:
 				_, message, err := targetConn.ReadMessage()
@@ -262,8 +273,12 @@ func OpenaiRealtimeHandler(c *gin.Context, info *relaycommon.RelayInfo) (*types.
 	case err := <-errChan:
 		//return service.OpenAIErrorWrapper(err, "realtime_error", http.StatusInternalServerError), nil
 		logger.LogError(c, common.LogText("realtime error: %s", err.Error()))
-	case <-c.Done():
+	case <-ctx.Done():
 	}
+	// 先打断两侧 IO 并等待读取退出，结算时才不会继续修改最终用量。
+	_ = clientConn.Close()
+	_ = targetConn.Close()
+	readers.Wait()
 
 	if usage.TotalTokens != 0 {
 		_, _ = preConsumeUsage(c, info, usage, sumUsage)

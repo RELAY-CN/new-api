@@ -24,6 +24,39 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestPrepareResponsesRequestPreservesMultiAgent(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+	for _, channelType := range []int{constant.ChannelTypeOpenAI, constant.ChannelTypeAzure} {
+		for _, extra := range []string{"", `,"multi_agent":{"enabled":true,"agents":[{"name":"reviewer"}],"max_turns":0}`} {
+			raw := `{"model":"gpt-4.1","input":"hello"` + extra + `}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4.1")
+			common.SetContextKey(c, constant.ContextKeyChannelType, channelType)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, "https://provider.example")
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{})
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &req))
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+			require.Nil(t, apiErr)
+			wire, err := io.ReadAll(body)
+			require.NoError(t, closer.Close())
+			require.NoError(t, err)
+			if extra == "" {
+				assert.False(t, gjson.GetBytes(wire, "multi_agent").Exists())
+			} else {
+				assert.JSONEq(t, gjson.Get(raw, "multi_agent").Raw, gjson.GetBytes(wire, "multi_agent").Raw)
+			}
+		}
+	}
+}
+
 func TestPrepareResponsesRequestDeepSeekEffectiveReasoning(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled

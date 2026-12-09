@@ -1,13 +1,13 @@
 package coze
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"time"
 
+	appcommon "github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -75,11 +75,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody 
 	}
 	// 解析 resp
 	var cozeResponse CozeChatResponse
-	respBody, err := io.ReadAll(resp.Body)
+	err = appcommon.DecodeJson(resp.Body, &cozeResponse)
+	_ = resp.Body.Close()
 	if err != nil {
 		return nil, err
 	}
-	err = json.Unmarshal(respBody, &cozeResponse)
 	if cozeResponse.Code != 0 {
 		return nil, errors.New(cozeResponse.Msg)
 	}
@@ -90,12 +90,16 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *common.RelayInfo, requestBody 
 		err, isComplete := checkIfChatComplete(a, c, info)
 		if err != nil {
 			return nil, err
-		} else {
-			if isComplete {
-				break
-			}
 		}
-		time.Sleep(time.Second * 1)
+		if isComplete {
+			break
+		}
+		// 取消等待也必须终止轮询，避免继续占用渠道容量。
+		select {
+		case <-c.Request.Context().Done():
+			return nil, c.Request.Context().Err()
+		case <-time.After(time.Second):
+		}
 	}
 	// 发送获取消息请求
 	return getChatDetail(a, c, info)

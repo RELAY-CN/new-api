@@ -528,11 +528,8 @@ func (f LogFilter) apply(tx *gorm.DB) (*gorm.DB, error) {
 }
 
 func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	startIdx = max(0, startIdx)
 	tx, err := filter.apply(LOG_DB)
-	if err != nil {
-		return nil, 0, err
-	}
-	err = tx.Model(&Log{}).Count(&total).Error
 	if err != nil {
 		return nil, 0, err
 	}
@@ -540,7 +537,7 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	logs, total, err = queryLogPage(tx, order, startIdx, num)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -591,23 +588,31 @@ func GetAllLogs(filter LogFilter, startIdx int, num int) (logs []*Log, total int
 	return logs, total, err
 }
 
-const logSearchCountLimit = 10000
-
-func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
-	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
+// queryLogPage 先读取页面；只有尾页能证明总数时才省去聚合查询。
+func queryLogPage(tx *gorm.DB, order string, startIdx, num int) (logs []*Log, total int64, err error) {
+	err = tx.Session(&gorm.Session{}).Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
 	if err != nil {
 		return nil, 0, err
 	}
-	err = tx.Model(&Log{}).Limit(logSearchCountLimit).Count(&total).Error
+	if num > 0 && len(logs) < num && (startIdx == 0 || len(logs) > 0) {
+		return logs, int64(startIdx) + int64(len(logs)), nil
+	}
+	// 空的越界页无法推导总数；独立会话避免分页条件污染 COUNT。
+	err = tx.Session(&gorm.Session{}).Model(&Log{}).Count(&total).Error
+	return logs, total, err
+}
+
+func GetUserLogs(userId int, filter LogFilter, startIdx int, num int) (logs []*Log, total int64, err error) {
+	startIdx = max(0, startIdx)
+	tx, err := filter.apply(LOG_DB.Where("logs.user_id = ?", userId))
 	if err != nil {
-		common.SysError(common.LogText("failed to count user logs: %s", err.Error()))
-		return nil, 0, common.NewMessage("Failed to query logs")
+		return nil, 0, err
 	}
 	order := "logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
-	err = tx.Order(order).Limit(num).Offset(startIdx).Find(&logs).Error
+	logs, total, err = queryLogPage(tx, order, startIdx, num)
 	if err != nil {
 		common.SysError(common.LogText("failed to search user logs: %s", err.Error()))
 		return nil, 0, common.NewMessage("Failed to query logs")

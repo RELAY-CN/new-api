@@ -51,6 +51,15 @@ export function getLogCsvHeader(isAdmin: boolean, t: Translate): string[] {
     t('IP'),
     t('Request ID'),
     t('Details'),
+    ...[
+      t('Billing Model'),
+      t('Response Model'),
+      t('Input Tokens'),
+      t('Output Tokens'),
+      t('Reasoning Tokens'),
+      t('Total Tokens'),
+      t('Cost'),
+    ].map((label) => `${t('SVG Author')} / ${label}`),
   ]
 }
 
@@ -62,6 +71,7 @@ export function getLogCsvRow(
 ): string[] {
   const other = parseLogOther(log.other ?? '')
   const usage = isDisplayableLogType(log.type)
+  const author = usage ? other?.svg_author : undefined
   const cacheWrite =
     (other?.cache_creation_tokens_5m ?? 0) +
       (other?.cache_creation_tokens_1h ?? 0) ||
@@ -91,6 +101,13 @@ export function getLogCsvRow(
     log.ip ?? '',
     log.request_id ?? '',
     renderLogContent(other, t) ?? log.content ?? '',
+    author?.billing_model ?? '',
+    author?.usage?.model ?? '',
+    String(author?.usage?.input_tokens ?? ''),
+    String(author?.usage?.output_tokens ?? ''),
+    String(author?.usage?.reasoning_tokens ?? ''),
+    String(author?.usage?.total_tokens ?? ''),
+    author ? formatLogQuota(author.quota) : '',
   ]
 }
 

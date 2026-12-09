@@ -548,6 +548,8 @@ func (b cancelOnCloseBody) Close() error {
 }
 
 func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http.Response, error) {
+	// 客户端断开或渠道租约取消时，所有 HTTP 转发都必须停止上游工作。
+	req = req.WithContext(c.Request.Context())
 	client, err := service.GetHttpClientWithProxySettings(info.ChannelSetting.Proxy, info.ChannelSetting)
 	if err != nil {
 		return nil, fmt.Errorf("new proxy http client failed: %w", err)

@@ -309,6 +309,17 @@ export interface LogOtherData {
   billing_unit?: 'token' | 'request'
   fixed_price?: number
   image_count?: number
+  svg_author?: {
+    billing_model: string
+    quota: number
+    usage: {
+      model: string
+      input_tokens: number
+      output_tokens: number
+      reasoning_tokens: number
+      total_tokens: number
+    } | null
+  }
   expr_b64?: string
   matched_tier?: string
   request_rules?: RequestRuleTrace[]

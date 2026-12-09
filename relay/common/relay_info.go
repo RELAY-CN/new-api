@@ -56,6 +56,22 @@ type ResponsesUsageInfo struct {
 	BuiltInTools map[string]*BuildInToolInfo
 }
 
+// SVGAuthorBilling 保留作者模型的独立价格与用量，共用图片请求的计费会话。
+type SVGAuthorBilling struct {
+	ReservedQuota int             `json:"-"`
+	Pricing       *RelayInfo      `json:"-"`
+	Usage         *SVGAuthorUsage `json:"usage"`
+}
+
+// SVGAuthorUsage 保留缺失与零值的区别；推理 token 已包含于输出 token。
+type SVGAuthorUsage struct {
+	Model           string `json:"model"`
+	InputTokens     *int32 `json:"input_tokens"`
+	OutputTokens    *int32 `json:"output_tokens"`
+	ReasoningTokens int32  `json:"reasoning_tokens"`
+	TotalTokens     int64  `json:"total_tokens"`
+}
+
 type ChannelMeta struct {
 	ChannelType          int
 	ChannelId            int
@@ -190,6 +206,7 @@ type RelayInfo struct {
 	TieredBillingSnapshot *billingexpr.BillingSnapshot
 	BillingRequestInput   *billingexpr.RequestInput
 	BillingImageCount     *int
+	SVGAuthor             *SVGAuthorBilling
 	// ImageRequestCount is the effective quantity sent on the current attempt;
 	// ImageQuotaBeforeGroup is the frozen legacy estimate before request ratios.
 	ImageRequestCount     int

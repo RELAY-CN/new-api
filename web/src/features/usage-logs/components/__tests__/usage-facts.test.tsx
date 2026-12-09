@@ -94,6 +94,56 @@ function rowValue(label: string): string | null {
   return screen.getByText(label).nextElementSibling?.textContent ?? null
 }
 
+test.each([
+  null,
+  {
+    model: 'returned-author',
+    input_tokens: 1599,
+    output_tokens: 155,
+    reasoning_tokens: 0,
+    total_tokens: 1754,
+  },
+])(
+  'shows SVG author cost without inventing missing token usage: %j',
+  (usage) => {
+    const queryClient = renderDetails({
+      svg_author: { billing_model: 'author', quota: 5000, usage },
+    })
+    const container = screen.getByText('SVG Author').parentElement
+    expect(container).not.toBeNull()
+    if (!container) throw new Error('SVG author section is missing')
+    const section = within(container)
+    expect(
+      section.getByText('Billing Model').nextElementSibling
+    ).toHaveTextContent('author')
+    expect(section.getByText('Cost').nextElementSibling).toHaveTextContent(
+      '$0.01'
+    )
+    if (usage) {
+      expect(
+        section.getByText('Response Model').nextElementSibling
+      ).toHaveTextContent('returned-author')
+      expect(
+        section.getByText('Input Tokens').nextElementSibling
+      ).toHaveTextContent('1,599')
+      expect(
+        section.getByText('Output Tokens').nextElementSibling
+      ).toHaveTextContent('155')
+      expect(
+        section.getByText('Reasoning Tokens').nextElementSibling
+      ).toHaveTextContent('0')
+      expect(
+        section.getByText('Total Tokens').nextElementSibling
+      ).toHaveTextContent('1,754')
+      expect(section.queryByText('Token usage unavailable')).toBeNull()
+    } else {
+      expect(section.getByText('Token usage unavailable')).toBeVisible()
+      expect(section.queryByText('Input Tokens')).toBeNull()
+    }
+    queryClient.clear()
+  }
+)
+
 test('shows the recorded request and response models in log details', () => {
   const queryClient = renderDetails({
     response_model: {
