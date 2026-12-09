@@ -28,6 +28,7 @@ import { Route as ModelsSectionRoute } from '@/routes/_authenticated/system-sett
 import { Route as ModelsIndexRoute } from '@/routes/_authenticated/system-settings/models/index'
 import { Route as OperationsSectionRoute } from '@/routes/_authenticated/system-settings/operations/$section'
 import { Route as OperationsIndexRoute } from '@/routes/_authenticated/system-settings/operations/index'
+import { Route as PolicySectionRoute } from '@/routes/_authenticated/system-settings/request-policies/$section'
 import { Route as SecuritySectionRoute } from '@/routes/_authenticated/system-settings/security/$section'
 import { Route as SecurityIndexRoute } from '@/routes/_authenticated/system-settings/security/index'
 import { Route as SiteSectionRoute } from '@/routes/_authenticated/system-settings/site/$section'
@@ -65,3 +66,27 @@ test.each(settingsRoutes)(
     ).resolves.toBeUndefined()
   }
 )
+
+test('request policies accepts valid sections and preserves legacy redirects', async () => {
+  const loadSection = PolicySectionRoute.options.beforeLoad as (context: {
+    params: { section: string }
+  }) => Promise<void>
+
+  for (const section of ['routing', 'health']) {
+    await expect(loadSection({ params: { section } })).resolves.toBeUndefined()
+  }
+  await expect(
+    loadSection({ params: { section: 'invalid' } })
+  ).rejects.toMatchObject({
+    options: {
+      to: '/system-settings/request-policies/$section',
+      params: { section: 'routing' },
+      replace: true,
+    },
+  })
+  await expect(
+    loadSection({ params: { section: 'filtering' } })
+  ).rejects.toMatchObject({
+    options: { to: '/request-processing', replace: true },
+  })
+})
