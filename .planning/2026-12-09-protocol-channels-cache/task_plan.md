@@ -4,7 +4,7 @@
 接手 Codex 会话 01a25402 未提交的上游吸收改动并验证、提交、推送；按用户新需求修复 Claude 转 OpenAI 的前缀缓存失效（上游讨论 #4766），新增 OpenAI 转 Anthropic、Anthropic 转 OpenAI 两个渠道。每次提交后 push。
 
 ## Next Step
-渠道改动验证后提交推送并核验 GHCR Action；服务器尚未部署。
+三项改动均已提交推送且 GHCR 镜像发布成功；服务器尚未部署。
 
 ## Current Phase
 Phase 3
@@ -27,8 +27,8 @@ Phase 3
 - [x] 64 OpenAI to Anthropic、65 Anthropic to OpenAI，基于高级自定义渠道路由预设
 - [x] 后端预设、API 类型、端点类型、默认地址；前端常量、图标、提示、七语言文案
 - [x] 前端渠道全量测试复核：单 worker 42 文件 462 例，修复 5 处 `/^OpenAI /` 宽松名称匹配
-- [ ] 提交推送并核验 GHCR Action
-- **Status:** in_progress
+- [x] 提交推送 dec4f12cd，GHCR Action success
+- **Status:** complete
 
 ## Decisions Made
 - prompt_cache_key 只注入 Responses 转换；Chat 转换面向大量兼容上游，严格实现会拒绝未知字段。
