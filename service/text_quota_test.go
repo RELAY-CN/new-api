@@ -1,6 +1,7 @@
 package service
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/http/httptest"
@@ -115,6 +116,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		want                                      int
 		unit                                      billingexpr.BillingUnit
 		requestedImages, actualImages             int
+		authorExpression                          string
+		authorUsage                               *relaycommon.SVGAuthorUsage
+		authorQuota                               int
+		settlementFails                           bool
 	}{
 		{name: "missing usage charges once", expression: flat, want: 5000, unit: billingexpr.BillingUnitRequest},
 		{name: "zero usage charges once", expression: flat, usage: &dto.Usage{}, want: 5000, unit: billingexpr.BillingUnitRequest},
@@ -142,6 +147,12 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		{name: "image override cannot exceed remaining wallet", expression: `tier("image", fixed(0.04)) * image_count`, requestedImages: 1, outboundImages: 4, wallet: 40000, reserveInsufficient: true, refund: true},
 		{name: "task retry holds a pricier channel and refunds all of it", expression: flat, retryReservation: 40000, refund: true},
 		{name: "task retry cannot exceed remaining wallet", expression: flat, retryReservation: 40000, wallet: 20000, reserveInsufficient: true, refund: true},
+		{name: "SVG combines token author with one image", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: `tier("author",p*2+c*4)`, authorUsage: &relaycommon.SVGAuthorUsage{InputTokens: common.GetPointer(int32(100)), OutputTokens: common.GetPointer(int32(20)), ReasoningTokens: 10}, authorQuota: 140, want: 5140, unit: billingexpr.BillingUnitRequest},
+		{name: "SVG missing tokens still charges fixed author", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: flat, authorQuota: 5000, want: 10000, unit: billingexpr.BillingUnitRequest},
+		{name: "SVG missing tokens cannot select zero token tier", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: mixed, want: 5000, unit: billingexpr.BillingUnitRequest},
+		{name: "SVG failed request refunds both reservations once", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: flat, refund: true},
+		{name: "SVG combined reservation rejects insufficient wallet", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: flat, wallet: 6000, reserveInsufficient: true, refund: true},
+		{name: "SVG failed funding settlement logs only reserved quota", expression: flat + ` * image_count`, requestedImages: 1, outboundImages: 1, authorExpression: `tier("author", p*2)`, authorUsage: &relaycommon.SVGAuthorUsage{InputTokens: common.GetPointer(int32(2000)), OutputTokens: common.GetPointer(int32(0))}, authorQuota: 1000, want: 6000, unit: billingexpr.BillingUnitRequest, settlementFails: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			quota := startingQuota
@@ -179,6 +190,16 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 			snapshot.EstimatedImageCount = trace.ImageCount
 			info := &relaycommon.RelayInfo{UserId: user.Id, TokenId: token.Id, TokenKey: token.Key, ChannelMeta: &relaycommon.ChannelMeta{ChannelId: channel.Id}, OriginModelName: "fixed-test", UsingGroup: "default", UserGroup: "default", UserSetting: dto.UserSetting{BillingPreference: "wallet_only"}, ForcePreConsume: true, StartTime: time.Now(), IsStream: tc.stream, RelayFormat: types.RelayFormatOpenAI, PriceData: hosttypes.PriceData{GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: group}}, TieredBillingSnapshot: snapshot, BillingRequestInput: request}
 			info.SetEstimatePromptTokens(tc.estimate)
+			if tc.authorExpression != "" {
+				authorCost, _, err := billingexpr.RunExpr(tc.authorExpression, billingexpr.TokenParams{P: 1000, Len: 1000})
+				require.NoError(t, err)
+				authorReservation, err := billingexpr.QuotaRoundStrict(authorCost / 1_000_000 * common.QuotaPerUnit)
+				require.NoError(t, err)
+				info.SVGAuthor = &relaycommon.SVGAuthorBilling{Usage: tc.authorUsage, Pricing: &relaycommon.RelayInfo{
+					OriginModelName: "author", PriceData: hosttypes.PriceData{QuotaToPreConsume: authorReservation, GroupRatioInfo: hosttypes.GroupRatioInfo{GroupRatio: 1}},
+					TieredBillingSnapshot: &billingexpr.BillingSnapshot{BillingMode: "tiered_expr", ExprString: tc.authorExpression, ExprHash: billingexpr.ExprHashString(tc.authorExpression), QuotaPerUnit: common.QuotaPerUnit, GroupRatio: 1, EstimatedQuotaAfterGroup: authorReservation},
+				}}
+			}
 			ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 			ctx.Request = httptest.NewRequest("POST", "/v1/chat/completions", nil)
 			if tc.expression == imageExpression {
@@ -202,7 +223,11 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 						assert.Equal(t, reservation, info.Billing.GetPreConsumedQuota())
 					} else {
 						require.Nil(t, reserveErr)
-						assert.Equal(t, tc.want, info.Billing.GetPreConsumedQuota())
+						if info.SVGAuthor != nil {
+							assert.Equal(t, reservation+info.SVGAuthor.Pricing.PriceData.QuotaToPreConsume, info.Billing.GetPreConsumedQuota())
+						} else {
+							assert.Equal(t, tc.want, info.Billing.GetPreConsumedQuota())
+						}
 					}
 				}
 				if tc.retryReservation > 0 {
@@ -236,6 +261,16 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 						t.Fatal("refund did not finish")
 					}
 				} else {
+					if tc.settlementFails {
+						const callback = "svg_funding_settlement_rejected"
+						require.NoError(t, db.Callback().Update().Before("gorm:update").Register(callback, func(tx *gorm.DB) {
+							values, ok := tx.Statement.Dest.(map[string]any)
+							if tx.Statement.Table == "users" && ok && values["quota"] != nil {
+								tx.AddError(errors.New("funding write rejected"))
+							}
+						}))
+						t.Cleanup(func() { require.NoError(t, db.Callback().Update().Remove(callback)) })
+					}
 					info.UpdateImageCount(int64(tc.actualImages))
 					if tc.tool {
 						info.ResponsesUsageInfo = &relaycommon.ResponsesUsageInfo{BuiltInTools: map[string]*relaycommon.BuildInToolInfo{"fixed_billing_tool": {CallCount: 1}}}
@@ -257,6 +292,21 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					assert.NotContains(t, log.Content, "nothing was charged")
 					var other map[string]any
 					require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
+					if info.SVGAuthor != nil {
+						author, ok := other["svg_author"].(map[string]any)
+						require.True(t, ok)
+						assert.Equal(t, "author", author["billing_model"])
+						assert.Equal(t, float64(tc.authorQuota), author["quota"])
+						if tc.settlementFails {
+							admin, ok := other["admin_info"].(map[string]any)
+							require.True(t, ok)
+							failure, ok := admin["settlement_failure"].(map[string]any)
+							require.True(t, ok)
+							assert.Equal(t, float64(7000), failure["attempted_quota"])
+							assert.Equal(t, float64(2000), failure["attempted_svg_quota"])
+							assert.Contains(t, failure["error"], "funding write rejected")
+						}
+					}
 					assert.Equal(t, string(tc.unit), other["billing_unit"])
 					if tc.requestedImages > 0 {
 						count := tc.actualImages

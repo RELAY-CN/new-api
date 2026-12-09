@@ -112,6 +112,13 @@ describe('usage log CSV export', () => {
       '203.0.113.9',
       'req-1',
       '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '',
     ])
   })
 
@@ -154,7 +161,48 @@ describe('usage log CSV export', () => {
 
     expect(row.slice(1, 2)).toEqual(['充值'])
     expect(row.slice(5, 12)).toEqual(['', '', '', '', '', '', ''])
-    expect(row.at(-1)).toBe('充值 $5')
+    expect(row[getLogCsvHeader(false, t).indexOf('Details')]).toBe('充值 $5')
+    expect(row.slice(-7)).toEqual(['', '', '', '', '', '', ''])
+  })
+
+  test('exports author billing separately and preserves missing usage versus zero', () => {
+    const t = (key: string) => key
+    const withAuthor = (usage: object | null) => ({
+      ...consumeLog,
+      other: JSON.stringify({
+        svg_author: { billing_model: 'author', quota: 5000, usage },
+      }),
+    })
+    const row = getLogCsvRow(
+      withAuthor({
+        model: 'returned-author',
+        input_tokens: 1599,
+        output_tokens: 155,
+        reasoning_tokens: 0,
+        total_tokens: 1754,
+      }),
+      false,
+      t
+    )
+    expect(row).toHaveLength(getLogCsvHeader(false, t).length)
+    expect(row.slice(-7)).toEqual([
+      'author',
+      'returned-author',
+      '1599',
+      '155',
+      '0',
+      '1754',
+      '$0.01',
+    ])
+    expect(getLogCsvRow(withAuthor(null), false, t).slice(-7)).toEqual([
+      'author',
+      '',
+      '',
+      '',
+      '',
+      '',
+      '$0.01',
+    ])
   })
 
   test('cells are quoted and text that starts a formula stays text', () => {

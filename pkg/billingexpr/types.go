@@ -8,9 +8,11 @@ import (
 )
 
 type RequestInput struct {
-	Headers map[string]string
-	Body    []byte
-	Usage   map[string]any
+	// TokensUnavailable 阻止缺失用量被当作零参与分支判断。
+	TokensUnavailable bool `json:"-"`
+	Headers           map[string]string
+	Body              []byte
+	Usage             map[string]any
 	// ImageCount is a validated billing quantity, separate from the frozen
 	// request's n. Settlement can replace it with the actual returned count.
 	ImageCount *int

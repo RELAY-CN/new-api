@@ -4,6 +4,7 @@ import (
 	"bufio"
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -15,6 +16,44 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestClientCancellationStopsUpstreamRequest(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stream=%t", stream), func(t *testing.T) {
+			canceled := make(chan struct{})
+			stop := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusOK)
+				w.(http.Flusher).Flush()
+				select {
+				case <-r.Context().Done():
+					close(canceled)
+				case <-stop:
+				}
+			}))
+			defer upstream.Close()
+			defer close(stop)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil).WithContext(ctx)
+			req, err := http.NewRequest(http.MethodPost, upstream.URL, nil)
+			require.NoError(t, err)
+			info := &relaycommon.RelayInfo{IsStream: stream, DisablePing: true, ChannelMeta: &relaycommon.ChannelMeta{}}
+			resp, err := doRequest(c, req, info)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			cancel()
+			select {
+			case <-canceled:
+			case <-time.After(3 * time.Second):
+				t.Fatal("upstream request outlived its client")
+			}
+			_, err = io.ReadAll(resp.Body)
+			assert.ErrorIs(t, err, context.Canceled)
+		})
+	}
+}
 
 func TestClosingStreamCancelsUpstreamRequest(t *testing.T) {
 	for _, mode := range []int{constant.RelayModeResponses, constant.RelayModeChatCompletions} {

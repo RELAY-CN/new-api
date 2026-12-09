@@ -1,22 +1,232 @@
 package router
 
 import (
+	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/plugins"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRelayClientCancellationDoesNotBlameChannel(t *testing.T) {
+	h := newRelayHarness(t)
+	previousErrorLog := constant.ErrorLogEnabled
+	constant.ErrorLogEnabled = true
+	t.Cleanup(func() { constant.ErrorLogEnabled = previousErrorLog })
+	retries := common.RetryTimes
+	common.RetryTimes = 1
+	t.Cleanup(func() { common.RetryTimes = retries })
+
+	started, stopped := make(chan struct{}), make(chan struct{})
+	var calls atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}))
+	t.Cleanup(upstream.Close)
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "test")
+	channel.BaseURL = &upstream.URL
+	h.install(t, channel)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, h.gateway.URL+"/v1/chat/completions", strings.NewReader(relayTestBody))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer "+relayTestToken)
+	request.Header.Set("Content-Type", "application/json")
+	finished := make(chan error, 1)
+	go func() {
+		response, err := http.DefaultClient.Do(request)
+		if response != nil {
+			response.Body.Close()
+		}
+		finished <- err
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream did not receive request")
+	}
+	cancel()
+	require.ErrorIs(t, <-finished, context.Canceled)
+	select {
+	case <-stopped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("upstream did not stop after client cancellation")
+	}
+	h.waitIdle(t)
+	assert.EqualValues(t, 1, calls.Load())
+	var failures int64
+	require.NoError(t, model.LOG_DB.Model(&model.Log{}).Where("channel_id = ? AND type = ?", channel.Id, model.LogTypeError).Count(&failures).Error)
+	assert.Zero(t, failures, "client cancellation must not be recorded as a channel failure")
+
+	// 活跃客户端的真实上游故障仍应重试。
+	channel.BaseURL = &h.upstream.URL
+	h.install(t, channel)
+	h.upstream.respond = func(w http.ResponseWriter, attempt int, request capturedRequest) {
+		if attempt == 1 {
+			w.WriteHeader(http.StatusInternalServerError)
+			fmt.Fprint(w, `{"error":{"message":"temporary failure","type":"server_error"}}`)
+			return
+		}
+		writeChat(w, request)
+	}
+	result := h.post(t, "/v1/chat/completions", relayTestBody)
+	assert.Equal(t, http.StatusOK, result.status, result.body)
+	assert.Len(t, h.upstream.captured(), 2)
+}
+
+func TestImageSVGAuthorBilling(t *testing.T) {
+	h := newRelayHarness(t)
+	saved := map[string]string{}
+	require.NoError(t, config.GlobalConfig.SaveToDB(func(key, value string) error { saved[key] = value; return nil }))
+	prices := ratio_setting.ModelPrice2JSONString()
+	selfUse := operation_setting.SelfUseModeEnabled
+	operation_setting.SelfUseModeEnabled = true
+	t.Cleanup(func() {
+		operation_setting.SelfUseModeEnabled = selfUse
+		require.NoError(t, config.GlobalConfig.LoadFromDB(saved))
+		require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(prices))
+	})
+	require.NoError(t, config.GlobalConfig.LoadFromDB(map[string]string{
+		"billing_setting.billing_mode": `{"svg-image":"tiered_expr","svg-author":"tiered_expr","fixed-author":"tiered_expr","mixed-author":"tiered_expr","expensive-author":"tiered_expr"}`,
+		"billing_setting.billing_expr": `{"svg-image":"tier(\"image\",p*5+c*30)","svg-author":"tier(\"author\",p*0.75+c*4.5)","fixed-author":"param(\"output_format\") == \"svg\" ? tier(\"fixed\",fixed(0.01)) : tier(\"token\",p)","mixed-author":"len == 0 ? tier(\"fixed\",fixed(0.01)) : tier(\"token\",p)","expensive-author":"tier(\"author\",fixed(201))"}`,
+	}))
+	require.NoError(t, ratio_setting.UpdateModelPriceByJSONString(`{"legacy-author":0.01,"free-image":0}`))
+	channel := h.newChannel(constant.ChannelTypeOpenAI, "test")
+	channel.Models = "svg-image"
+	h.install(t, channel)
+	const path = "/v1/images/generations"
+	const prefix = `{"model":"svg-image","prompt":"circle","output_format":"svg"`
+	for _, tc := range []struct {
+		name, suffix string
+		status       int
+	}{
+		{"missing author", `}`, http.StatusBadRequest},
+		{"unpriced in self-use", `,"svg":{"model":"unpriced-author"}}`, http.StatusBadRequest},
+		{"multiple images", `,"n":2,"svg":{"model":"svg-author"}}`, http.StatusBadRequest},
+		{"client stream", `,"stream":true,"svg":{"model":"svg-author"}}`, http.StatusBadRequest},
+		{"insufficient balance", `,"svg":{"model":"expensive-author"}}`, http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := h.post(t, path, prefix+tc.suffix)
+			assert.Equal(t, tc.status, result.status, result.body)
+			assert.Zero(t, result.quota)
+			assert.Empty(t, h.upstream.captured())
+		})
+	}
+	const response = `{"data":[{"b64_json":"PHN2Zy8+"}],"usage":{"input_tokens":89,"output_tokens":824},"svg_usage":{"model":"response-model-must-not-reprice","input_tokens":1599,"output_tokens":155,"reasoning_tokens":80,"total_tokens":99999}}`
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprint(w, response)
+	}
+	for _, channelType := range []int{constant.ChannelTypeOpenAI, constant.ChannelTypeNewAPI, constant.ChannelTypeAdvancedCustom} {
+		t.Run(fmt.Sprint(channelType), func(t *testing.T) {
+			channel.Type = channelType
+			channel.SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{Routes: []dto.AdvancedCustomRoute{{IncomingPath: path, UpstreamPath: path}}}})
+			h.install(t, channel)
+			before, err := model.GetUserQuota(h.userID, true)
+			require.NoError(t, err)
+			result := h.post(t, path, prefix+`,"svg":{"model":"svg-author"}}`)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.JSONEq(t, response, result.body)
+			assert.Equal(t, 13531, result.quota)
+			assert.Equal(t, result.quota, result.log.Quota)
+			after, err := model.GetUserQuota(h.userID, true)
+			require.NoError(t, err)
+			assert.Equal(t, 13531, before-after)
+			assert.Equal(t, "svg-author", ojson.Get(result.log.Other, "svg_author.billing_model").String())
+			assert.EqualValues(t, 1754, ojson.Get(result.log.Other, "svg_author.usage.total_tokens").Int())
+			assert.EqualValues(t, 948, ojson.Get(result.log.Other, "svg_author.quota").Int())
+		})
+	}
+	plain := h.post(t, path, `{"model":"svg-image","prompt":"circle","output_format":"png"}`)
+	assert.Equal(t, 12583, plain.quota)
+	assert.False(t, ojson.Get(plain.log.Other, "svg_author").Exists())
+	for _, override := range []string{`{"svg":{"model":"another-author"}}`, `{"stream":true}`, `{"output_format":"png"}`} {
+		channel.ParamOverride = &override
+		h.install(t, channel)
+		h.upstream.reset()
+		result := h.post(t, path, prefix+`,"svg":{"model":"svg-author"}}`)
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	}
+	channel.ParamOverride = nil
+	h.install(t, channel)
+	for _, passthrough := range []bool{false, true} {
+		channel.Type = constant.ChannelTypeOpenAI
+		channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: passthrough})
+		h.install(t, channel)
+		h.upstream.reset()
+		contentType, body := multipartRequest(t, map[string]string{"model": "svg-image", "prompt": "circle", "output_format": "svg", "svg": `{"model":"svg-author"}`}, formFile{field: "image", filename: "input.png", contentType: "image/png", content: []byte("image")})
+		result := h.send(t, "/v1/images/edits", contentType, body)
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	}
+	channel.SetSetting(dto.ChannelSettings{})
+	h.install(t, channel)
+	for _, tc := range []struct {
+		author, usage string
+		extra         int
+	}{
+		{"fixed-author", "", 5000}, {"legacy-author", "", 5000}, {"mixed-author", "", 0},
+		{"svg-author", `,"svg_usage":{"input_tokens":-1,"output_tokens":4}`, 0},
+		{"svg-author", `,"svg_usage":{"input_tokens":1,"output_tokens":4,"reasoning_tokens":5}`, 0},
+		{"svg-author", `,"svg_usage":{"input_tokens":2147483648,"output_tokens":4}`, 0},
+		{"svg-author", `,"svg_usage":{"input_tokens":1}`, 0},
+		{"mixed-author", `,"svg_usage":{"input_tokens":0,"output_tokens":0}`, 5000},
+	} {
+		h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `{"data":[{"b64_json":"ok"}],"usage":{"input_tokens":89,"output_tokens":824}`+tc.usage+`}`)
+		}
+		result := h.post(t, path, prefix+`,"svg":{"model":"`+tc.author+`"}}`)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		assert.Equal(t, 12583+tc.extra, result.quota, tc.author+tc.usage)
+		assert.EqualValues(t, tc.extra, ojson.Get(result.log.Other, "svg_author.quota").Int())
+	}
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, "data: unexpected SVG stream\n\n")
+	}
+	stream := h.post(t, path, prefix+`,"svg":{"model":"fixed-author"}}`)
+	assert.Equal(t, http.StatusBadGateway, stream.status, stream.body)
+	assert.NotContains(t, stream.body, "unexpected SVG stream")
+	assert.Zero(t, stream.quota, "both reservations must be refunded")
+	channel.Models = "free-image"
+	h.install(t, channel)
+	h.upstream.reset()
+	operation_setting.GetQuotaSetting().EnableFreeModelPreConsume = false
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID).Update("remain_quota", 10_000_000).Error)
+	limited := h.post(t, path, `{"model":"free-image","prompt":"circle","output_format":"svg","svg":{"model":"expensive-author"}}`)
+	assert.Equal(t, http.StatusForbidden, limited.status, limited.body)
+	assert.Zero(t, limited.quota)
+	assert.Empty(t, h.upstream.captured())
+}
 
 func TestListModelsSupportsOpenAIAndGeminiAuthentication(t *testing.T) {
 	setupRelayRouterTestDB(t)

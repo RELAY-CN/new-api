@@ -69,7 +69,12 @@ import { pluginUsageSchema } from '@/features/pricing/lib/plugin-pricing'
 import { PolicyDecisionRecord } from '@/features/system-settings/request-policies/decision-record'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
-import { formatLogQuota, formatTokens, formatUseTime } from '@/lib/format'
+import {
+  formatLogQuota,
+  formatNumber,
+  formatTokens,
+  formatUseTime,
+} from '@/lib/format'
 import { translateServerText } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
@@ -1262,6 +1267,56 @@ export function DetailsDialog(props: DetailsDialogProps) {
               usageSchema={billingUsageSchema}
               usageFacts={other.usage_facts}
             />
+          </DetailSection>
+        )}
+
+        {isConsume && other?.svg_author && (
+          <DetailSection label={t('SVG Author')}>
+            <DetailRow
+              label={t('Billing Model')}
+              value={other.svg_author.billing_model}
+              mono
+            />
+            <DetailRow
+              label={t('Cost')}
+              value={formatLogQuota(other.svg_author.quota)}
+              mono
+            />
+            {other.svg_author.usage ? (
+              <>
+                {other.svg_author.usage.model && (
+                  <DetailRow
+                    label={t('Response Model')}
+                    value={other.svg_author.usage.model}
+                    mono
+                  />
+                )}
+                <DetailRow
+                  label={t('Input Tokens')}
+                  value={formatNumber(other.svg_author.usage.input_tokens)}
+                  mono
+                />
+                <DetailRow
+                  label={t('Output Tokens')}
+                  value={formatNumber(other.svg_author.usage.output_tokens)}
+                  mono
+                />
+                <DetailRow
+                  label={t('Reasoning Tokens')}
+                  value={formatNumber(other.svg_author.usage.reasoning_tokens)}
+                  mono
+                />
+                <DetailRow
+                  label={t('Total Tokens')}
+                  value={formatNumber(other.svg_author.usage.total_tokens)}
+                  mono
+                />
+              </>
+            ) : (
+              <p className='text-muted-foreground text-xs'>
+                {t('Token usage unavailable')}
+              </p>
+            )}
           </DetailSection>
         )}
 

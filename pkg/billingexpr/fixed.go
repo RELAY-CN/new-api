@@ -1,11 +1,66 @@
 package billingexpr
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 
 	"github.com/expr-lang/expr/ast"
 )
+
+// ErrTokensUnavailable 表示当前计费分支依赖上游未提供的 token 用量。
+var ErrTokensUnavailable = errors.New("token usage unavailable")
+
+// 展开环境别名，避免动态查找或别名读取绕过缺失用量保护。
+type envAliasPatcher struct{ name string }
+
+func (p envAliasPatcher) Visit(node *ast.Node) {
+	if id, ok := (*node).(*ast.IdentifierNode); ok && p.name != "" && id.Value == p.name {
+		ast.Patch(node, &ast.IdentifierNode{Value: "$env"})
+		return
+	}
+	if decl, ok := (*node).(*ast.VariableDeclaratorNode); ok {
+		if id, ok := decl.Value.(*ast.IdentifierNode); ok && id.Value == "$env" {
+			ast.Walk(&decl.Expr, envAliasPatcher{name: decl.Name})
+			ast.Patch(node, decl.Expr)
+		}
+	}
+}
+
+type missingTokenPatcher struct{}
+
+func (missingTokenPatcher) Visit(node *ast.Node) {
+	if id, ok := (*node).(*ast.IdentifierNode); ok {
+		switch {
+		case id.Value == "$env":
+			ast.Patch(node, &ast.CallNode{Callee: &ast.IdentifierNode{Value: "$missingEnv"}})
+		case id.Value != "image_count" && slices.Contains(chatQuantityVars, id.Value):
+			ast.Patch(node, &ast.CallNode{Callee: &ast.IdentifierNode{Value: "$missingToken"}})
+		}
+		return
+	}
+	// 只拦截实际执行路径上的 token 读取，未选中的 token 分支不影响按次收费。
+	var source, key ast.Node
+	switch n := (*node).(type) {
+	case *ast.MemberNode:
+		source, key = n.Node, n.Property
+	case *ast.BuiltinNode:
+		if n.Name != "get" || len(n.Arguments) != 2 {
+			return
+		}
+		source, key = n.Arguments[0], n.Arguments[1]
+	default:
+		return
+	}
+	call, ok := source.(*ast.CallNode)
+	if !ok {
+		return
+	}
+	if id, ok := call.Callee.(*ast.IdentifierNode); ok && id.Value == "$missingEnv" {
+		ast.Patch(node, &ast.CallNode{Callee: &ast.IdentifierNode{Value: "$lookupEnv"}, Arguments: []ast.Node{&ast.IdentifierNode{Value: "$env"}, key}})
+	}
+}
 
 // UsesFixedPricing includes unselected branches, even when compilation later
 // optimizes them away. Hosts use it to reject unsupported billing entrances.

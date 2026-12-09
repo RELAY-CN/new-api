@@ -26,15 +26,22 @@ func (r *StreamResult) Error(err error) {
 	if err == nil {
 		return
 	}
+	// 渠道常返回 *NewAPIError；空指针装入 error 接口后仍应视为无错误。
+	if apiErr, ok := err.(*types.NewAPIError); ok && apiErr == nil {
+		return
+	}
 	r.status.RecordError(err.Error())
 	var apiErr *types.NewAPIError
-	if errors.As(err, &apiErr) {
+	if errors.As(err, &apiErr) && apiErr != nil {
 		r.status.MarkFailed(string(apiErr.GetErrorCode()), apiErr.ToOpenAIError().Type, apiErr.StatusCode)
 	}
 }
 
 // Stop records a fatal error and marks the stream to stop after this chunk.
 func (r *StreamResult) Stop(err error) {
+	if apiErr, ok := err.(*types.NewAPIError); ok && apiErr == nil {
+		err = nil
+	}
 	r.Error(err)
 	r.status.SetEndReason(relaycommon.StreamEndReasonHandlerStop, err)
 	r.stopped = true

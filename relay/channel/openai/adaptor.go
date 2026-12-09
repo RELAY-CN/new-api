@@ -517,6 +517,9 @@ func (a *Adaptor) ConvertAudioRequest(c *gin.Context, info *relaycommon.RelayInf
 	}
 }
 
+// SupportsSVGAuthorBilling 标记会将 svg_usage 交给图片结算的适配器。
+func (*Adaptor) SupportsSVGAuthorBilling() {}
+
 func (a *Adaptor) ConvertImageRequest(c *gin.Context, info *relaycommon.RelayInfo, request dto.ImageRequest) (any, error) {
 	switch info.RelayMode {
 	case relayconstant.RelayModeImagesEdits:

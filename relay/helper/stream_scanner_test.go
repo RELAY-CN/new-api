@@ -586,6 +586,27 @@ func TestStreamScannerHandler_StreamStatus_Timeout(t *testing.T) {
 	assert.False(t, info.StreamStatus.IsNormalEnd())
 }
 
+func TestStreamResultTypedNil(t *testing.T) {
+	var absent *types.NewAPIError
+	status := relaycommon.NewStreamStatus()
+	result := newStreamResult(status)
+	require.NotPanics(t, func() { result.Error(absent) })
+	require.NotPanics(t, func() { result.Stop(absent) })
+	assert.True(t, result.IsStopped())
+	assert.Nil(t, status.EndError)
+	assert.Zero(t, status.TotalErrorCount())
+	assert.False(t, status.ResponseFailed())
+	assert.Equal(t, relaycommon.StreamEndReasonHandlerStop, status.EndReason)
+
+	status = relaycommon.NewStreamStatus()
+	result = newStreamResult(status)
+	failure := types.NewErrorWithStatusCode(fmt.Errorf("upstream failed"), types.ErrorCodeBadResponse, http.StatusBadGateway)
+	result.Stop(fmt.Errorf("relay: %w", failure))
+	assert.ErrorIs(t, status.EndError, failure)
+	assert.Equal(t, 1, status.TotalErrorCount())
+	assert.True(t, status.ResponseFailed())
+}
+
 func TestStreamScannerHandler_StreamStatus_SoftErrors(t *testing.T) {
 	t.Parallel()
 

@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -17,6 +19,9 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/coze"
+	"github.com/QuantumNous/new-api/relay/channel/openai"
+	"github.com/QuantumNous/new-api/relay/channel/volcengine"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -29,6 +34,157 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestRealtimeCancellationClosesBothPeers(t *testing.T) {
+	client, server, cleanupClient := newTestWebSocketPair(t)
+	defer cleanupClient()
+	target, upstream, cleanupTarget := newTestWebSocketPair(t)
+	defer cleanupTarget()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodGet, "/v1/realtime", nil).WithContext(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_, _ = openai.OpenaiRealtimeHandler(c, &relaycommon.RelayInfo{ClientWs: server, TargetWs: target})
+	}()
+	cancel()
+	for _, peer := range []*websocket.Conn{client, upstream} {
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, _, err := peer.ReadMessage()
+		require.Error(t, err)
+		var netErr net.Error
+		assert.False(t, errors.As(err, &netErr) && netErr.Timeout())
+	}
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("realtime readers did not exit after cancellation")
+	}
+}
+
+type cancellationTransport func(*http.Request) (*http.Response, error)
+
+func (f cancellationTransport) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestCozeCancellationStopsPolling(t *testing.T) {
+	for _, stage := range []string{"retrieve", "detail", "delay", "invalid-json"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			settings := dto.ChannelSettings{Proxy: "http://" + stage + ".cancel-test.invalid:80"}
+			client, err := service.GetHttpClientWithProxySettings(settings.Proxy, settings)
+			require.NoError(t, err)
+			t.Cleanup(func() { service.InvalidateProxyClient(settings.Proxy) })
+			polls := 0
+			client.Transport = cancellationTransport(func(r *http.Request) (*http.Response, error) {
+				body := `{"code":0,"data":{"id":"chat","conversation_id":"conversation"}}`
+				if stage == "invalid-json" {
+					body = `{`
+				}
+				if r.URL.Path == "/v3/chat/retrieve" {
+					polls++
+					if polls > 1 {
+						return nil, errors.New("polled after cancellation")
+					}
+					body = `{"code":0,"data":{"status":"completed"}}`
+					if stage == "delay" {
+						cancel()
+						body = `{"code":0,"data":{"status":"in_progress"}}`
+					}
+				}
+				if (stage == "retrieve" && r.URL.Path == "/v3/chat/retrieve") || r.URL.Path == "/v3/chat/message/list" {
+					cancel()
+					return nil, r.Context().Err()
+				}
+				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+			})
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelBaseUrl: "https://coze.example", ChannelSetting: settings}}
+			_, err = (&coze.Adaptor{}).DoRequest(c, info, strings.NewReader(`{}`))
+			if stage == "invalid-json" {
+				require.Error(t, err)
+				assert.Zero(t, polls)
+			} else {
+				require.ErrorIs(t, err, context.Canceled)
+				assert.Equal(t, 1, polls)
+			}
+		})
+	}
+}
+
+func TestVolcengineTTSCancellation(t *testing.T) {
+	for _, stage := range []string{"dial", "handshake", "read"} {
+		t.Run(stage, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			ready := make(chan struct{})
+			closed := make(chan error, 1)
+			stop := make(chan struct{})
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if stage == "handshake" {
+					close(ready)
+					select {
+					case <-r.Context().Done():
+					case <-stop:
+					}
+					return
+				}
+				upgrader := websocket.Upgrader{}
+				conn, err := upgrader.Upgrade(w, r, nil)
+				if err != nil {
+					closed <- err
+					return
+				}
+				defer conn.Close()
+				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+				_, _, err = conn.ReadMessage()
+				if err != nil {
+					closed <- err
+					return
+				}
+				close(ready)
+				_, _, err = conn.ReadMessage()
+				closed <- err
+			}))
+			defer upstream.Close()
+			defer close(stop)
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/audio/speech", nil).WithContext(ctx)
+			info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeAudioSpeech, ChannelMeta: &relaycommon.ChannelMeta{ApiKey: "app|token", ChannelBaseUrl: "ws" + strings.TrimPrefix(upstream.URL, "http")}}
+			adaptor := &volcengine.Adaptor{}
+			_, err := adaptor.ConvertAudioRequest(c, info, dto.AudioRequest{Input: "hello", Voice: "alloy"})
+			require.NoError(t, err)
+			if stage == "dial" {
+				cancel()
+			}
+			done := make(chan *types.NewAPIError, 1)
+			go func() { _, apiErr := adaptor.DoResponse(c, nil, info); done <- apiErr }()
+			if stage != "dial" {
+				select {
+				case <-ready:
+				case <-time.After(3 * time.Second):
+					t.Fatal("upstream did not reach cancellation stage")
+				}
+				cancel()
+			}
+			select {
+			case apiErr := <-done:
+				require.NotNil(t, apiErr)
+			case <-time.After(3 * time.Second):
+				t.Fatal("TTS did not stop after cancellation")
+			}
+			if stage == "read" {
+				err = <-closed
+				require.Error(t, err)
+				var netErr net.Error
+				assert.False(t, errors.As(err, &netErr) && netErr.Timeout())
+			}
+		})
+	}
+}
 
 func TestResponsesWSRequestCancellationClosesUpstream(t *testing.T) {
 	closed := make(chan error, 1)

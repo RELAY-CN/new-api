@@ -229,6 +229,13 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			}
 			imageRequest.Quality = formData.Get("quality")
 			imageRequest.Size = formData.Get("size")
+			// multipart 和 JSON 必须经过同一 SVG 校验，透传也不能绕过作者额度检查。
+			if outputFormat := formData.Get("output_format"); outputFormat != "" {
+				imageRequest.OutputFormat, _ = common.Marshal(outputFormat)
+			}
+			if svg := formData.Get("svg"); svg != "" {
+				imageRequest.Svg = json.RawMessage(svg)
+			}
 			if parameters := formData.Get("parameters"); parameters != "" {
 				imageRequest.Extra = map[string]json.RawMessage{"parameters": json.RawMessage(parameters)}
 			}
