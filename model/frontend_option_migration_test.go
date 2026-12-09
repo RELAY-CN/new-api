@@ -178,3 +178,41 @@ func TestRetiredThemeOptionIsPersistedButNotPublished(t *testing.T) {
 	_, published := common.OptionMap[retiredThemeOptionKey]
 	assert.False(t, published)
 }
+
+func TestRetiredPaymentOptionsAreNotLoadedOrWritable(t *testing.T) {
+	db := useFrontendOptionMigrationDB(t)
+	common.OptionMapRWMutex.Lock()
+	previousOptionMap := common.OptionMap
+	common.OptionMap = map[string]string{}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptionMap
+		common.OptionMapRWMutex.Unlock()
+	})
+	retired := []Option{
+		{Key: "StripeApiSecret", Value: "sk_live_secret"},
+		{Key: "WaffoPrivateKey", Value: "private"},
+		{Key: "EpayKey", Value: "epay"},
+		{Key: "PayMethods", Value: `[]`},
+		{Key: "payment_setting.compliance_confirmed", Value: "true"},
+	}
+	require.NoError(t, db.Create(&retired).Error)
+	require.NoError(t, db.Create(&Option{Key: "USDExchangeRate", Value: "7.1"}).Error)
+
+	require.NoError(t, LoadOptionsFromDatabase())
+	common.OptionMapRWMutex.RLock()
+	for _, option := range retired {
+		_, loaded := common.OptionMap[option.Key]
+		assert.False(t, loaded, option.Key)
+	}
+	assert.Equal(t, "7.1", common.OptionMap["USDExchangeRate"])
+	common.OptionMapRWMutex.RUnlock()
+
+	for _, option := range retired {
+		assert.ErrorIs(t, validateOptionValue(option.Key, "x"), errRetiredPaymentOption, option.Key)
+	}
+	for _, key := range []string{"Price", "USDExchangeRate", "QuotaForInviter"} {
+		assert.False(t, isRetiredPaymentOptionKey(key), key)
+	}
+}

@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe is not configured or key is invalid",
     "Stripe product price ID": "Stripe product price ID",
     "Stripe webhook is not configured": "Stripe webhook is not configured",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem requires creating products on the third-party platform and entering the ID",
     "StripePriceId is not configured for this plan": "StripePriceId is not configured for this plan",
     "Structured output": "Structured output",
     "Submit": "Submit",

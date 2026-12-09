@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe chưa được cấu hình hoặc khóa không hợp lệ",
     "Stripe product price ID": "ID giá sản phẩm Stripe",
     "Stripe webhook is not configured": "Chưa cấu hình webhook Stripe",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem yêu cầu tạo sản phẩm trên nền tảng bên thứ ba và nhập ID",
     "StripePriceId is not configured for this plan": "Gói này chưa cấu hình StripePriceId",
     "Structured output": "Đầu ra có cấu trúc",
     "Submit": "Gửi",
