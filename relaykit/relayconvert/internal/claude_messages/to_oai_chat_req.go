@@ -145,13 +145,17 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				} else {
 					var systemStr strings.Builder
 					for _, system := range systems {
-						if system.Text != nil {
+						if system.Text != nil && !isAnthropicBillingHeader(*system.Text) {
 							systemStr.WriteString(*system.Text)
 						}
 					}
 					openAIMessage.SetStringContent(systemStr.String())
 				}
-				openAIMessages = append(openAIMessages, openAIMessage)
+				// A system made only of the Claude Code billing header becomes empty;
+				// omit it rather than send a blank system message.
+				if isOpenRouterClaude || openAIMessage.StringContent() != "" {
+					openAIMessages = append(openAIMessages, openAIMessage)
+				}
 			}
 		}
 	}

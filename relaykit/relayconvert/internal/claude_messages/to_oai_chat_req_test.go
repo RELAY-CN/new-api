@@ -2,6 +2,9 @@ package claudemessages
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"testing"
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -148,4 +151,45 @@ func TestClaudeMessagesRequestToOpenAIChatKeepsParallelToolResultsContiguous(t *
 	assert.Equal(t, dto.ContentTypeImageURL, parts[0].Type)
 	require.NotNil(t, parts[0].GetImageMedia())
 	assert.Equal(t, dataURL, parts[0].GetImageMedia().Url)
+}
+
+func TestClaudeToOpenAIDropsBillingHeaderAndKeysSession(t *testing.T) {
+	const header = "x-anthropic-billing-header: cc_version=2.1.132.002; cc_entrypoint=cli; cch=67b0f;"
+	const userID = "user_abc_account_1_session_2"
+	system := []dto.ClaudeMediaMessage{
+		{Type: "text", Text: lo.ToPtr(header)},
+		{Type: "text", Text: lo.ToPtr("You are Claude Code.")},
+	}
+	request := dto.ClaudeRequest{
+		Model:    "gpt-5-codex",
+		System:   system,
+		Metadata: json.RawMessage(`{"user_id":"` + userID + `"}`),
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+	}
+
+	chat, err := ClaudeMessagesRequestToOpenAIChat(context.Background(), request, &convmeta.Values{})
+	require.NoError(t, err)
+	require.NotEmpty(t, chat.Messages)
+	assert.Equal(t, "system", chat.Messages[0].Role)
+	assert.Equal(t, "You are Claude Code.", chat.Messages[0].StringContent())
+	assert.Empty(t, chat.PromptCacheKey, "chat upstreams may reject prompt_cache_key")
+
+	responses, err := ClaudeMessagesRequestToOpenAIResponses(context.Background(), request, &convmeta.Values{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `"You are Claude Code."`, string(responses.Instructions))
+	sum := sha256.Sum256([]byte(userID))
+	assert.JSONEq(t, `"`+hex.EncodeToString(sum[:])+`"`, string(responses.PromptCacheKey))
+
+	headerOnly := request
+	headerOnly.System = system[:1]
+	headerOnly.Metadata = nil
+	chat, err = ClaudeMessagesRequestToOpenAIChat(context.Background(), headerOnly, &convmeta.Values{})
+	require.NoError(t, err)
+	for _, message := range chat.Messages {
+		assert.NotEqual(t, "system", message.Role)
+	}
+	responses, err = ClaudeMessagesRequestToOpenAIResponses(context.Background(), headerOnly, &convmeta.Values{})
+	require.NoError(t, err)
+	assert.Empty(t, responses.Instructions)
+	assert.Empty(t, responses.PromptCacheKey)
 }

@@ -62,6 +62,13 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 			responsesRequest.Model += thinkingSuffix
 		}
 	}
+	if promptCacheKey := claudeSessionPromptCacheKey(claudeRequest.Metadata); promptCacheKey != "" {
+		promptCacheKeyRaw, err := kitutil.Marshal(promptCacheKey)
+		if err != nil {
+			return nil, fmt.Errorf("marshal prompt_cache_key: %w", err)
+		}
+		responsesRequest.PromptCacheKey = promptCacheKeyRaw
+	}
 	if claudeRequest.MaxTokens != nil {
 		maxOutputTokens := *claudeRequest.MaxTokens
 		responsesRequest.MaxOutputTokens = &maxOutputTokens
@@ -120,6 +127,9 @@ func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMe
 	}
 	for _, block := range systemBlocks {
 		if block.Type == "text" || block.Type == "input_text" || block.Type == "" {
+			if isAnthropicBillingHeader(block.GetText()) {
+				continue
+			}
 			instructions.WriteString(block.GetText())
 		}
 	}
