@@ -8,7 +8,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -17,10 +16,6 @@ import (
 func TestDistributionRedemptionWithoutPayment(t *testing.T) {
 	db := setupManageUserTestDB(t)
 	require.NoError(t, db.AutoMigrate(&model.Redemption{}))
-	payment := operation_setting.GetPaymentSetting()
-	previous := *payment
-	payment.ComplianceConfirmed = false
-	t.Cleanup(func() { *payment = previous })
 	user := model.User{Username: "distribution", AffCode: "distribution", Quota: 100, Status: common.UserStatusEnabled, Group: "default"}
 	require.NoError(t, db.Create(&user).Error)
 

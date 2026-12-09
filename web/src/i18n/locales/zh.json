@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe 未配置或密钥无效",
     "Stripe product price ID": "Stripe 产品价格 ID",
     "Stripe webhook is not configured": "Stripe Webhook 未配置",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem 需在第三方平台创建商品并填入 ID",
     "StripePriceId is not configured for this plan": "该套餐未配置 StripePriceId",
     "Structured output": "结构化输出",
     "Submit": "提交",

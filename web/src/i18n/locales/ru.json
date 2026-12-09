@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe не настроен или ключ недействителен",
     "Stripe product price ID": "ID цены продукта Stripe",
     "Stripe webhook is not configured": "Webhook Stripe не настроен",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem требует создания продуктов на сторонней платформе и ввода ID",
     "StripePriceId is not configured for this plan": "Для этого плана не настроен StripePriceId",
     "Structured output": "Структурированный вывод",
     "Submit": "Отправить",

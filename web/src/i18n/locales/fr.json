@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe n'est pas configuré ou la clé n'est pas valide",
     "Stripe product price ID": "ID de prix du produit Stripe",
     "Stripe webhook is not configured": "Le webhook Stripe n'est pas configuré",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem nécessite de créer des produits sur la plateforme tierce et d'entrer l'ID",
     "StripePriceId is not configured for this plan": "StripePriceId n'est pas configuré pour ce forfait",
     "Structured output": "Sortie structurée",
     "Submit": "Soumettre",

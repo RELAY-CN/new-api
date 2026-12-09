@@ -6373,7 +6373,6 @@
     "Stripe is not configured or key is invalid": "Stripe が設定されていないか、キーが無効です",
     "Stripe product price ID": "Stripe製品価格ID",
     "Stripe webhook is not configured": "Stripe Webhook が設定されていません",
-    "Stripe/Creem requires creating products on the third-party platform and entering the ID": "Stripe/Creem はサードパーティプラットフォームで商品を作成し、IDを入力する必要があります",
     "StripePriceId is not configured for this plan": "このプランには StripePriceId が設定されていません",
     "Structured output": "構造化出力",
     "Submit": "送信",
