@@ -584,14 +584,14 @@ func TestTaskMediaResponseHeaderTimeoutDoesNotTruncateBody(t *testing.T) {
 		w.Header().Set("Content-Type", "video/mp4")
 		w.WriteHeader(http.StatusOK)
 		w.(http.Flusher).Flush()
-		time.Sleep(75 * time.Millisecond)
+		time.Sleep(time.Second)
 		_, _ = w.Write([]byte("complete-body"))
 	}))
 	defer upstream.Close()
 
 	request, err := http.NewRequest(http.MethodGet, upstream.URL, nil)
 	require.NoError(t, err)
-	response, err := doTaskMediaRequest(upstream.Client(), request, 20*time.Millisecond)
+	response, err := doTaskMediaRequest(upstream.Client(), request, 500*time.Millisecond)
 	require.NoError(t, err)
 	defer response.Body.Close()
 	body, err := io.ReadAll(response.Body)
@@ -601,14 +601,14 @@ func TestTaskMediaResponseHeaderTimeoutDoesNotTruncateBody(t *testing.T) {
 
 func TestTaskMediaResponseHeaderTimeoutCancelsBeforeHeaders(t *testing.T) {
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		time.Sleep(75 * time.Millisecond)
+		time.Sleep(time.Second)
 		_, _ = w.Write([]byte("late"))
 	}))
 	defer upstream.Close()
 
 	request, err := http.NewRequest(http.MethodGet, upstream.URL, nil)
 	require.NoError(t, err)
-	_, err = doTaskMediaRequest(upstream.Client(), request, 10*time.Millisecond)
+	_, err = doTaskMediaRequest(upstream.Client(), request, 100*time.Millisecond)
 	assert.ErrorIs(t, err, context.DeadlineExceeded)
 }
 

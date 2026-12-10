@@ -70,6 +70,9 @@ func TestAccessAndPanicLogsFollowLogRotation(t *testing.T) {
 		gin.DefaultWriter, gin.DefaultErrorWriter = previousWriter, previousErrorWriter
 		*common.LogDir = previousLogDir
 	})
+	// Registered last so it runs first: close the log file before the writers
+	// are restored and before t.TempDir() is removed (Windows cannot delete open files).
+	t.Cleanup(logger.CloseLogFile)
 
 	logger.SetupLogger()
 	router := gin.New()

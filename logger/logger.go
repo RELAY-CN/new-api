@@ -39,6 +39,26 @@ func GetCurrentLogPath() string {
 	return currentLogPath
 }
 
+// CloseLogFile closes the current log file, if any, and points the gin writers
+// back at stdout/stderr. Tests use it so the file can be deleted on Windows.
+func CloseLogFile() {
+	setupLogLock.Lock()
+	defer setupLogLock.Unlock()
+	currentLogPathMu.Lock()
+	file := currentLogFile
+	currentLogFile = nil
+	currentLogPath = ""
+	currentLogPathMu.Unlock()
+	if file == nil {
+		return
+	}
+	common.LogWriterMu.Lock()
+	gin.DefaultWriter = os.Stdout
+	gin.DefaultErrorWriter = os.Stderr
+	_ = file.Close()
+	common.LogWriterMu.Unlock()
+}
+
 func SetupLogger() {
 	defer func() {
 		setupLogWorking = false
