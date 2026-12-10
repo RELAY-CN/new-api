@@ -834,6 +834,12 @@ func newAuditTestDatabase(t *testing.T, kind, dsn string) (*gorm.DB, string) {
 		path := t.TempDir() + "/audit.db"
 		db, err := gorm.Open(sqlite.Open(path), &gorm.Config{})
 		require.NoError(t, err)
+		// Registered after t.TempDir, so it runs first: Windows cannot remove an open file.
+		t.Cleanup(func() {
+			if connection, err := db.DB(); err == nil {
+				_ = connection.Close()
+			}
+		})
 		return db, path
 	}
 	require.NotEmpty(t, dsn)
@@ -1077,6 +1083,13 @@ func TestAuditDatabaseMatrix(t *testing.T) {
 					for range 2 {
 						require.NoError(t, model.InitDB())
 						require.NoError(t, model.InitLogDB())
+						// InitDB opens its own handle (SQLite reopens common.SQLitePath);
+						// close it before the helper's cleanup removes the database file.
+						if opened := model.DB; opened != db {
+							if sqlDB, err := opened.DB(); err == nil {
+								t.Cleanup(func() { _ = sqlDB.Close() })
+							}
+						}
 					}
 					if !upgrade {
 						require.NoError(t, db.Create(&model.User{Username: "fresh-owner", Password: "placeholder", AffCode: "fresh-aff"}).Error)
