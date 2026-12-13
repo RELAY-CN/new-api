@@ -544,6 +544,8 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			Ctx: c, ModelName: request.Model, TokenGroup: group,
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
 		})
+		// 预选只保存候选，不把渠道租约带入 Distribute；最终准入必须在用户租约之后完成。
+		service.ReleaseChannelCapacity(c)
 		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
 			Generation: generation, Channel: channel, Model: request.Model,
 		})

@@ -95,6 +95,34 @@ func TestUserUpdateDoesNotOverwriteConcurrentAccountingOrTokenChanges(t *testing
 	assert.Equal(t, "rotated-token", got.GetAccessToken())
 }
 
+func TestEditWithTxPersistsUserConcurrencyLimitIncludingZero(t *testing.T) {
+	setupUserUpdateTestState(t)
+	user := createUserBindTestUser(t)
+	var defaultUser User
+	require.NoError(t, DB.First(&defaultUser, user.Id).Error)
+	require.NotNil(t, defaultUser.MaxConcurrency)
+	assert.Zero(t, *defaultUser.MaxConcurrency)
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).Update("max_concurrency", 5).Error)
+
+	updated := User{Id: user.Id, Username: user.Username, DisplayName: user.Username, Group: user.Group}
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return updated.EditWithTx(tx, false)
+	}))
+	assert.Equal(t, 5, *updated.MaxConcurrency, "omitting the field must preserve the stored limit")
+
+	updated.MaxConcurrency = common.GetPointer(0)
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return updated.EditWithTx(tx, false)
+	}))
+	assert.Equal(t, 0, *updated.MaxConcurrency, "zero must clear the user limit and restore unlimited mode")
+
+	updated.MaxConcurrency = common.GetPointer(8)
+	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
+		return updated.EditWithTx(tx, false)
+	}))
+	assert.Equal(t, 8, *updated.MaxConcurrency)
+}
+
 func TestUsageAccountingSupportsSignedDirectAndBatchDeltas(t *testing.T) {
 	setupUserUpdateTestState(t)
 	resetBatchUpdateTestState(t)

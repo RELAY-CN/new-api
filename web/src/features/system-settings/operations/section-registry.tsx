@@ -23,6 +23,8 @@ import { WorkerSettingsSection } from '../integrations/worker-settings-section'
 import { LogSettingsSection } from '../maintenance/log-settings-section'
 import { PerformanceSection } from '../maintenance/performance-section'
 import { UpdateCheckerSection } from '../maintenance/update-checker-section'
+import { DatabaseMaintenanceSection } from '../maintenance/database-maintenance-section'
+import { ConcurrencySection } from './concurrency-section'
 import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 
@@ -139,6 +141,23 @@ const OPERATIONS_SECTIONS = [
         }}
       />
     ),
+  },
+  {
+    id: 'concurrency',
+    titleKey: 'Concurrency management',
+    build: (settings: OperationsSettings) => (
+      <ConcurrencySection
+        defaultValues={{
+          'concurrency_setting.global_capacity':
+            settings['concurrency_setting.global_capacity'] ?? 0,
+        }}
+      />
+    ),
+  },
+  {
+    id: 'database',
+    titleKey: 'Database maintenance',
+    build: (_settings: OperationsSettings) => <DatabaseMaintenanceSection />,
   },
   {
     id: 'update-checker',

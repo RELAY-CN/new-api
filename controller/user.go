@@ -720,6 +720,12 @@ func UpdateUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if updatedUser.ReservedConcurrency != nil {
+		if err := service.RebuildUserConcurrencyReservations(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 	recordManageAuditFor(c, updatedUser.Id, "user.update", auditParams)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1027,10 +1033,12 @@ func CreateUser(c *gin.Context) {
 	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
-		Username:    user.Username,
-		Password:    user.Password,
-		DisplayName: user.DisplayName,
-		Role:        user.Role, // 保持管理员设置的角色
+		Username:            user.Username,
+		Password:            user.Password,
+		DisplayName:         user.DisplayName,
+		Role:                user.Role, // 保持管理员设置的角色
+		MaxConcurrency:      user.MaxConcurrency,
+		ReservedConcurrency: user.ReservedConcurrency,
 	}
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
@@ -1052,6 +1060,12 @@ func CreateUser(c *gin.Context) {
 		}
 	}
 	cleanUser.FinishInsert(0)
+	if cleanUser.ReservedConcurrency != nil {
+		if err := service.RebuildUserConcurrencyReservations(); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
 
 	auditParams["username"] = cleanUser.Username
 	recordManageAuditFor(c, cleanUser.Id, "user.create", auditParams)

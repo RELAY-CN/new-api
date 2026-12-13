@@ -39,6 +39,30 @@ export type UpdateOptionResponse = {
   message: string
 }
 
+export type ConcurrencyStatus = {
+  active: number
+  capacity: number
+}
+
+export type ConcurrencyUser = {
+  id: number
+  username: string
+  display_name: string
+  max_concurrency: number
+  reserved_concurrency: number
+}
+
+export type ConcurrencyUsersResponse = {
+  success: boolean
+  message: string
+  data: {
+    page: number
+    page_size: number
+    total: number
+    items: ConcurrencyUser[]
+  }
+}
+
 export interface PasskeyDomainChange {
   rp_id: string
   legacy_rp_ids: string
@@ -333,6 +357,37 @@ export type OperationsSettings = {
   'perf_metrics_setting.flush_interval': number
   'perf_metrics_setting.bucket_time': 'hour' | 'minute' | '5min'
   'perf_metrics_setting.retention_days': number
+  'concurrency_setting.global_capacity': number
+}
+
+export type ChannelIDReorderChange = {
+  old_id: number
+  new_id: number
+}
+
+export type ChannelIDReorderIssue = {
+  storage: string
+  table: string
+  row_id?: string
+  path?: string
+  channel_id: number
+}
+
+export type ChannelIDReorderPreview = {
+  channel_count: number
+  changes: ChannelIDReorderChange[]
+  issues: ChannelIDReorderIssue[]
+  blockers: string[]
+  can_execute: boolean
+}
+
+export type ChannelIDReorderResult = {
+  channel_count: number
+  changes: ChannelIDReorderChange[]
+  sequence_reset: boolean
+  sequence_error?: string
+  completed: boolean
+  completion_error?: string
 }
 
 export type SecuritySettings = {

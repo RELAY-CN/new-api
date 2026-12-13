@@ -275,6 +275,22 @@ func SetApiRouter(router *gin.Engine) {
 			{
 				tokenUsageRoute.GET("/", controller.GetTokenUsage)
 			}
+			maintenanceRoute := apiRouter.Group("/maintenance")
+			maintenanceRoute.Use(middleware.RootAuth())
+			{
+				channelIDsRoute := maintenanceRoute.Group("/channel-ids")
+				{
+					channelIDsRoute.GET("/preview", controller.PreviewChannelIDReorder)
+					channelIDsRoute.POST("/reorder", controller.ReorderChannelIDs)
+				}
+			}
+		}
+		concurrencyRoute := apiRouter.Group("/concurrency")
+		concurrencyRoute.Use(middleware.RootAuth())
+		{
+			concurrencyRoute.GET("/status", controller.GetConcurrencyStatus)
+			concurrencyRoute.GET("/users", controller.GetConcurrencyUsers)
+			concurrencyRoute.PUT("/users/:id", controller.UpdateConcurrencyUser)
 		}
 
 		redemptionRoute := apiRouter.Group("/redemption")

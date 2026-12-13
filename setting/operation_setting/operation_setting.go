@@ -1,9 +1,39 @@
 package operation_setting
 
-import "strings"
+import (
+	"fmt"
+	"strconv"
+	"strings"
+
+	"github.com/QuantumNous/new-api/setting/config"
+)
 
 var DemoSiteEnabled = false
 var SelfUseModeEnabled = true
+
+type ConcurrencySetting struct {
+	GlobalCapacity int `json:"global_capacity"`
+}
+
+const GlobalConcurrencyCapacityOptionKey = "concurrency_setting.global_capacity"
+
+var concurrencySetting = ConcurrencySetting{}
+
+func init() {
+	config.GlobalConfig.Register("concurrency_setting", &concurrencySetting)
+}
+
+func GetConcurrencySetting() *ConcurrencySetting {
+	return &concurrencySetting
+}
+
+func ValidateGlobalConcurrencyCapacity(value string) error {
+	capacity, err := strconv.Atoi(value)
+	if err != nil || capacity < 0 {
+		return fmt.Errorf("global concurrency capacity must be a non-negative integer")
+	}
+	return nil
+}
 
 var AutomaticDisableKeywords = []string{
 	"Your credit balance is too low",

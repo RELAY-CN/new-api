@@ -36,7 +36,6 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
-	clientRequest := c.Request
 	var relayInfo *relaycommon.RelayInfo
 	var relayInfoErr error
 	var outcome *taskSubmissionOutcome
@@ -53,15 +52,12 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 	// bridge. Only the in-request wait and the response write observe the
 	// client connection.
 	func() {
-		submissionContext, cancelSubmission := context.WithTimeout(
-			context.WithoutCancel(clientRequest.Context()),
-			deps.submissionTimeout,
-		)
-		c.Request = clientRequest.Clone(submissionContext)
-		defer func() {
-			c.Request = clientRequest
-			cancelSubmission()
-		}()
+		finish, capacityErr := beginPluginSubmission(c, deps.submissionTimeout)
+		defer finish()
+		if capacityErr != nil {
+			taskErr = capacityErr
+			return
+		}
 
 		relayInfo, relayInfoErr = relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 		if relayInfoErr != nil {
@@ -80,7 +76,7 @@ func serveTaskPluginImageProtocol(c *gin.Context, pinned pluginruntime.PinnedEnd
 		}
 		outcome, taskErr = deps.submit(c, relayInfo)
 	}()
-	if clientRequest.Context().Err() != nil {
+	if c.Request.Context().Err() != nil {
 		// The client is gone. A durable task keeps its settlement and consume
 		// log; an asynchronous one is finished by the background poller.
 		return

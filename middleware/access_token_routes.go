@@ -167,6 +167,13 @@ var accessTokenRouteRules = map[string]accessTokenRouteRule{
 	"DELETE /api/system-info/stale-instances":      accessTokenScopeRule("ops:write"),
 	"DELETE /api/system-info/instances/:node_name": accessTokenScopeRule("ops:write"),
 
+	// router/api-router.go: root-only concurrency and database maintenance.
+	"GET /api/concurrency/status":               accessTokenScopeRule("ops:read"),
+	"GET /api/concurrency/users":                accessTokenScopeRule("user:read"),
+	"PUT /api/concurrency/users/:id":            accessTokenScopeRule("user:write"),
+	"GET /api/maintenance/channel-ids/preview":  accessTokenScopeRule("ops:read"),
+	"POST /api/maintenance/channel-ids/reorder": accessTokenScopeRule("ops:write"),
+
 	// router/api-router.go: /api/plugin/task
 	"GET /api/plugin/task":                           accessTokenScopeRule("plugin:read"),
 	"POST /api/plugin/task":                          accessTokenScopeRule("plugin:write"),

@@ -243,6 +243,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 }
 
 func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState, create responsesWSCreateRequest) (apiErr *types.NewAPIError) {
+	defer service.ReleaseUserConcurrency(c)
 	defer service.ReleaseChannelCapacity(c)
 	policy := service.RequestPolicy(c)
 	modelName := create.Request.Model
@@ -278,6 +279,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 	if s.lockedModel != "" && modelName != s.lockedModel {
 		return newResponsesWSInvalidRequestError(fmt.Errorf("responses websocket connection is locked to model %q", s.lockedModel))
+	}
+	if err := service.AcquireUserConcurrency(c, c.GetInt("id")); err != nil {
+		if errors.Is(err, service.ErrUserConcurrencyStore) {
+			common.SysError(fmt.Sprintf("acquire user concurrency lease: %v", err))
+		}
+		return service.UserConcurrencyAPIError(err)
 	}
 	common.SetContextKey(c, appconstant.ContextKeyOriginalModel, modelName)
 	common.SetContextKey(c, appconstant.ContextKeyRequestStartTime, time.Now())

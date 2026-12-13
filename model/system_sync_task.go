@@ -20,6 +20,9 @@ const (
 	SyncTopicOAuthProviders    = "oauth_providers"
 	SyncTopicModels            = "models"
 	SyncTopicSubscriptionPlans = "subscription_plans"
+	// SyncTopicChannelIDs forces every node to discard runtime state keyed by a
+	// channel ID after the maintenance operation rewrites channel primary keys.
+	SyncTopicChannelIDs = "channel_ids"
 )
 
 // syncTaskTypePrefix starts the type of every sync task; the topic follows.

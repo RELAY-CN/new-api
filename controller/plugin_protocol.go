@@ -55,6 +55,27 @@ type pluginProtocolBridgeDeps struct {
 // seconds, so a short interval keeps the synchronous response prompt.
 const taskPluginImagePollInterval = 3 * time.Second
 
+// 提交独立于观察客户端，仍受超时与租约约束。结束时按获取的逆序释放，再恢复客户端请求。
+func beginPluginSubmission(c *gin.Context, timeout time.Duration) (func(), *dto.TaskError) {
+	submission, cancel := context.WithTimeout(context.WithoutCancel(c.Request.Context()), timeout)
+	clientRequest, err := service.DetachRequestConcurrency(c, submission)
+	finish := func() {
+		service.ReleaseChannelCapacity(c)
+		service.ReleaseUserConcurrency(c)
+		c.Request = clientRequest
+		cancel()
+	}
+	if errors.Is(err, service.ErrChannelCapacityStore) {
+		channelErr := service.ChannelCapacityError(err)
+		return finish, service.TaskErrorWrapperLocal(err, string(channelErr.Code), channelErr.StatusCode)
+	}
+	if err != nil {
+		apiErr := service.UserConcurrencyAPIError(err)
+		return finish, service.TaskErrorWrapperLocal(err, string(apiErr.GetErrorCode()), apiErr.StatusCode)
+	}
+	return finish, nil
+}
+
 func defaultPluginProtocolBridgeDeps() pluginProtocolBridgeDeps {
 	timeout := time.Duration(constant.TaskPluginProtocolTimeoutSeconds) * time.Second
 	if timeout <= 0 {
@@ -244,7 +265,6 @@ func serveTaskPluginProtocol(
 	defer release()
 	logger.LogDebug(c, "task_plugin subsystem=protocol event=admission_acquired generation=%d plugin=%q", generation, pluginKey)
 
-	clientRequest := c.Request
 	var relayInfo *relaycommon.RelayInfo
 	var outcome *taskSubmissionOutcome
 	var taskErr *dto.TaskError
@@ -259,15 +279,12 @@ func serveTaskPluginProtocol(
 	// disconnecting that observer must not cancel submission, persistence, or
 	// billing settlement; the submission keeps its own bounded lifetime.
 	func() {
-		submissionContext, cancelSubmission := context.WithTimeout(
-			context.WithoutCancel(clientRequest.Context()),
-			deps.submissionTimeout,
-		)
-		c.Request = clientRequest.Clone(submissionContext)
-		defer func() {
-			c.Request = clientRequest
-			cancelSubmission()
-		}()
+		finish, capacityErr := beginPluginSubmission(c, deps.submissionTimeout)
+		defer finish()
+		if capacityErr != nil {
+			taskErr = capacityErr
+			return
+		}
 
 		relayInfo, relayInfoErr = relaycommon.GenRelayInfo(c, types.RelayFormatTask, nil, nil)
 		if relayInfoErr != nil {
@@ -292,7 +309,7 @@ func serveTaskPluginProtocol(
 		outcome, taskErr = deps.submit(c, relayInfo)
 	}()
 
-	if clientRequest.Context().Err() != nil {
+	if c.Request.Context().Err() != nil {
 		logger.LogDebug(c, "task_plugin subsystem=protocol event=client_disconnected generation=%d plugin=%q stage=%s", generation, pluginKey, submissionStage)
 		return
 	}

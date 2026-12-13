@@ -97,6 +97,8 @@ type User struct {
 	UsedQuota            int                        `json:"used_quota" gorm:"type:int;default:0;column:used_quota"` // used quota
 	RequestCount         int                        `json:"request_count" gorm:"type:int;default:0;"`               // request number
 	Group                string                     `json:"group" gorm:"type:varchar(64);default:'default'"`
+	MaxConcurrency       *int                       `json:"max_concurrency,omitempty" gorm:"type:int;default:0;column:max_concurrency" validate:"omitempty,min=0"`           // 用户级在途请求上限，0 表示不限制；指针用于识别旧客户端省略字段
+	ReservedConcurrency  *int                       `json:"reserved_concurrency,omitempty" gorm:"type:int;default:0;column:reserved_concurrency" validate:"omitempty,min=0"` // 从共享并发池预留的保底名额
 	AffCode              string                     `json:"aff_code" gorm:"type:varchar(32);column:aff_code;uniqueIndex"`
 	AffCount             int                        `json:"aff_count" gorm:"type:int;default:0;column:aff_count"`
 	AffQuota             int                        `json:"aff_quota" gorm:"type:int;default:0;column:aff_quota"`           // 邀请剩余额度
@@ -673,22 +675,7 @@ func ensureEmailAvailableWithTx(tx *gorm.DB, email string, excludeUserID int) er
 
 func (user *User) Insert(inviterId int) error {
 	if err := DB.Transaction(func(tx *gorm.DB) error {
-		return withNormalizedEmailLock(tx, user.Email, func(tx *gorm.DB) error {
-			if err := user.prepareForInsert(tx); err != nil {
-				return err
-			}
-			user.Quota = common.QuotaForNewUser
-			user.AffCode = common.GetRandomString(4)
-
-			// 初始化用户设置，包括默认的边栏配置
-			if user.Setting == "" {
-				defaultSetting := dto.UserSetting{}
-				// 这里暂时不设置SidebarModules，因为需要在用户创建后根据角色设置
-				user.SetSetting(defaultSetting)
-			}
-
-			return tx.Create(user).Error
-		})
+		return user.InsertWithTx(tx, inviterId)
 	}); err != nil {
 		return err
 	}
@@ -748,6 +735,15 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 		if user.Setting == "" {
 			defaultSetting := dto.UserSetting{}
 			user.SetSetting(defaultSetting)
+		}
+		if user.MaxConcurrency != nil || user.ReservedConcurrency != nil {
+			capacity, err := LockConcurrencyConfig(tx)
+			if err != nil {
+				return err
+			}
+			if err := validateUserConcurrencyWithTx(tx, capacity, 0, concurrencyValue(user.MaxConcurrency), concurrencyValue(user.ReservedConcurrency)); err != nil {
+				return err
+			}
 		}
 
 		return tx.Create(user).Error
@@ -832,6 +828,7 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		}
 	}
 	if err = tx.Model(&current).Omit(
+		"max_concurrency", "reserved_concurrency",
 		"access_token",
 		"quota",
 		"used_quota",
@@ -844,6 +841,99 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 		return err
 	}
 	return tx.First(user, user.Id).Error
+}
+
+// UpdateUserConcurrency 只更新并发字段，未提交的值沿用锁内读取的最新配置。
+func UpdateUserConcurrency(userID int, maxConcurrency, reservedConcurrency *int) (*User, error) {
+	if userID <= 0 {
+		return nil, common.NewMessage("ID is empty!")
+	}
+	updates := make(map[string]any, 2)
+	if maxConcurrency != nil {
+		if *maxConcurrency < 0 {
+			return nil, common.NewMessage("Maximum concurrency must be non-negative")
+		}
+		updates["max_concurrency"] = *maxConcurrency
+	}
+	if reservedConcurrency != nil {
+		if *reservedConcurrency < 0 {
+			return nil, common.NewMessage("Reserved concurrency must be non-negative")
+		}
+		updates["reserved_concurrency"] = *reservedConcurrency
+	}
+	if len(updates) == 0 {
+		return nil, common.NewMessage("At least one concurrency field is required")
+	}
+
+	var user User
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		capacity, err := LockConcurrencyConfig(tx)
+		if err != nil {
+			return err
+		}
+		var current User
+		if err := lockForUpdate(tx).Select("id", "max_concurrency", "reserved_concurrency").First(&current, userID).Error; err != nil {
+			return err
+		}
+		maxConcurrency := concurrencyValue(current.MaxConcurrency)
+		reservedConcurrency := concurrencyValue(current.ReservedConcurrency)
+		if value, ok := updates["max_concurrency"]; ok {
+			maxConcurrency = value.(int)
+		}
+		if value, ok := updates["reserved_concurrency"]; ok {
+			reservedConcurrency = value.(int)
+		}
+		if err := validateUserConcurrencyWithTx(tx, capacity, userID, maxConcurrency, reservedConcurrency); err != nil {
+			return err
+		}
+		if err := tx.Model(&User{}).Where("id = ?", userID).Updates(updates).Error; err != nil {
+			return err
+		}
+		return tx.Omit("password", "access_token").First(&user, userID).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return &user, nil
+}
+
+func concurrencyValue(value *int) int {
+	if value == nil {
+		return 0
+	}
+	return *value
+}
+
+func validateUserConcurrencyWithTx(tx *gorm.DB, globalCapacity, userID, maxConcurrency, reservedConcurrency int) error {
+	if maxConcurrency < 0 {
+		return common.NewMessage("Maximum concurrency must be non-negative")
+	}
+	if reservedConcurrency < 0 {
+		return common.NewMessage("Reserved concurrency must be non-negative")
+	}
+	if maxConcurrency > 0 && reservedConcurrency > maxConcurrency {
+		return common.NewMessage("Reserved concurrency cannot exceed maximum concurrency")
+	}
+	if reservedConcurrency > 0 && globalCapacity <= 0 {
+		return common.NewMessage("Enable global concurrency capacity before setting reservations")
+	}
+	if reservedConcurrency > globalCapacity {
+		return common.NewMessage("Reserved concurrency cannot exceed global capacity")
+	}
+	var rows []UserConcurrencyConfig
+	if err := lockForUpdate(tx).Model(&User{}).Select("id", "reserved_concurrency").Where("reserved_concurrency > ?", 0).Find(&rows).Error; err != nil {
+		return err
+	}
+	remaining := globalCapacity - reservedConcurrency
+	for _, row := range rows {
+		if row.ID != userID {
+			if row.Reserved > remaining {
+				return common.NewMessage("Reserved concurrency exceeds global capacity")
+			}
+			remaining -= row.Reserved
+		}
+	}
+	return bumpConcurrencyRevision(tx)
 }
 
 func (user *User) Edit(updatePassword bool) error {
@@ -868,6 +958,12 @@ func (user *User) Edit(updatePassword bool) error {
 
 func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	var err error
+	var capacity int
+	if user.MaxConcurrency != nil || user.ReservedConcurrency != nil {
+		if capacity, err = LockConcurrencyConfig(tx); err != nil {
+			return err
+		}
+	}
 	if updatePassword {
 		user.Password, err = common.HashAccountPassword(user.Password)
 		if err != nil {
@@ -882,13 +978,32 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 		"group":        newUser.Group,
 		"remark":       newUser.Remark,
 	}
+	if newUser.MaxConcurrency != nil {
+		updates["max_concurrency"] = *newUser.MaxConcurrency
+	}
+	if newUser.ReservedConcurrency != nil {
+		updates["reserved_concurrency"] = *newUser.ReservedConcurrency
+	}
 	if updatePassword {
 		updates["password"] = newUser.Password
 	}
 
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
+	}
+	maxConcurrency := concurrencyValue(current.MaxConcurrency)
+	reservedConcurrency := concurrencyValue(current.ReservedConcurrency)
+	if newUser.MaxConcurrency != nil {
+		maxConcurrency = *newUser.MaxConcurrency
+	}
+	if newUser.ReservedConcurrency != nil {
+		reservedConcurrency = *newUser.ReservedConcurrency
+	}
+	if newUser.MaxConcurrency != nil || newUser.ReservedConcurrency != nil {
+		if err := validateUserConcurrencyWithTx(tx, capacity, user.Id, maxConcurrency, reservedConcurrency); err != nil {
+			return err
+		}
 	}
 	authChanged := (updatePassword && current.Password != newUser.Password) || current.Group != newUser.Group
 	if authChanged {
@@ -958,6 +1073,13 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 	var nextAuthVersion int64
 	var revokedAccessTokens int64
 	if err := DB.Transaction(func(tx *gorm.DB) error {
+		// 删除与保底分配使用相同的锁，提交后让所有实例丢弃该用户的份额。
+		if _, err := LockConcurrencyConfig(tx); err != nil {
+			return err
+		}
+		if err := bumpConcurrencyRevision(tx); err != nil {
+			return err
+		}
 		if identity != nil {
 			if err := ValidateAuthSessionWithTx(tx, *identity); err != nil {
 				return err
@@ -1000,6 +1122,12 @@ func (user *User) HardDelete() (int64, error) {
 	var deletedAuthVersion int64
 	var revokedAccessTokens int64
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		if _, err := LockConcurrencyConfig(tx); err != nil {
+			return err
+		}
+		if err := bumpConcurrencyRevision(tx); err != nil {
+			return err
+		}
 		var err error
 		deletedAuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
 		if err != nil {

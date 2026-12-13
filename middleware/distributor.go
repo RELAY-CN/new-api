@@ -33,6 +33,7 @@ type ModelRequest struct {
 
 func Distribute() func(c *gin.Context) {
 	return func(c *gin.Context) {
+		defer service.ReleaseUserConcurrency(c)
 		defer service.ReleaseChannelCapacity(c)
 		var channel *model.Channel
 		defer func() {
@@ -100,12 +101,28 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		if pinned || shouldSelectChannel {
+			// 用户租约必须先于渠道租约建立，渠道重试释放当前渠道时仍保留用户名额。
+			if userID := c.GetInt("id"); userID > 0 {
+				if err := service.AcquireUserConcurrency(c, userID); err != nil {
+					apiErr := service.UserConcurrencyAPIError(err)
+					if errors.Is(err, service.ErrUserConcurrencyStore) {
+						common.SysError(fmt.Sprintf("acquire user concurrency lease: %v", err))
+					}
+					abortWithOpenAiMessage(c, apiErr.StatusCode, apiErr.Error(), apiErr.GetErrorCode())
+					return
+				}
+			}
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
 			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
 				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
 					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
-						channel = selected.Channel
+						accepted, capacityErr := service.AcquireChannelCapacity(c, selected.Channel)
+						if capacityErr != nil {
+							selectErr = service.ChannelCapacityError(capacityErr)
+						} else if accepted {
+							channel = selected.Channel
+						}
 					}
 				}
 			}

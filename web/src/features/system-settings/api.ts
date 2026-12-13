@@ -31,6 +31,11 @@ import type {
   UpdatePasskeyDomainsResponse,
   UpstreamChannelsResponse,
   UpstreamRatiosResponse,
+  ConcurrencyStatus,
+  ConcurrencyUser,
+  ConcurrencyUsersResponse,
+  ChannelIDReorderPreview,
+  ChannelIDReorderResult,
 } from './types'
 
 export async function getSystemOptions() {
@@ -40,6 +45,52 @@ export async function getSystemOptions() {
 
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
+  return res.data
+}
+
+export async function getConcurrencyStatus() {
+  const res = await api.get<{
+    success: boolean
+    message: string
+    data: ConcurrencyStatus
+  }>('/api/concurrency/status')
+  return res.data
+}
+
+export async function getConcurrencyUsers(keyword: string, page: number) {
+  const res = await api.get<ConcurrencyUsersResponse>('/api/concurrency/users', {
+    params: { keyword, p: page, page_size: 20 },
+  })
+  return res.data
+}
+
+export async function updateConcurrencyUser(
+  id: number,
+  values: { max_concurrency?: number; reserved_concurrency?: number }
+) {
+  const res = await api.put<{
+    success: boolean
+    message: string
+    data: ConcurrencyUser
+  }>(`/api/concurrency/users/${id}`, values)
+  return res.data
+}
+
+export async function getChannelIDReorderPreview() {
+  const res = await api.get<{
+    success: boolean
+    message: string
+    data: ChannelIDReorderPreview
+  }>('/api/maintenance/channel-ids/preview')
+  return res.data
+}
+
+export async function reorderChannelIDs() {
+  const res = await api.post<{
+    success: boolean
+    message: string
+    data: ChannelIDReorderResult
+  }>('/api/maintenance/channel-ids/reorder')
   return res.data
 }
 

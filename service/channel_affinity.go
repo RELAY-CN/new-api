@@ -212,6 +212,20 @@ func ClearChannelAffinityCacheAll() int {
 	return len(keys)
 }
 
+// ClearChannelAffinityForMaintenance 不吞掉缓存错误，改号后必须清完共享亲和绑定再恢复服务。
+func ClearChannelAffinityForMaintenance() error {
+	cache := getChannelAffinityCache()
+	keys, err := cache.Keys()
+	if err != nil {
+		return err
+	}
+	if len(keys) == 0 {
+		return nil
+	}
+	_, err = cache.DeleteMany(keys)
+	return err
+}
+
 func ClearChannelAffinityCacheByRuleName(ruleName string) (int, error) {
 	ruleName = strings.TrimSpace(ruleName)
 	if ruleName == "" {

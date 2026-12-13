@@ -2035,7 +2035,7 @@ func setupTaskPluginRouteDB(t *testing.T) {
 	previousType := common.MainDatabaseType()
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, database.AutoMigrate(&model.Task{}))
+	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.User{}, &model.Option{}))
 	model.DB = database
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	t.Cleanup(func() {
@@ -2118,14 +2118,14 @@ func setupChannelRoutingTestDB(t *testing.T, dialect string) *gorm.DB {
 	// Every table belongs to this run, including when a developer points
 	// a test DSN at a database shared with another test suite.
 	database.Config.NamingStrategy = schema.NamingStrategy{TablePrefix: "endpoint_route_" + common.GetUUID() + "_"}
-	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}))
+	require.NoError(t, database.AutoMigrate(&model.Channel{}, &model.Ability{}, &model.Task{}, &model.User{}, &model.Option{}, &model.SystemTask{}))
 	t.Cleanup(func() {
-		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}} {
+		for _, table := range []any{&model.Ability{}, &model.Channel{}, &model.Task{}, &model.User{}, &model.Option{}, &model.SystemTask{}} {
 			require.NoError(t, database.Session(&gorm.Session{AllowGlobalUpdate: true}).Delete(table).Error)
 		}
 		common.MemoryCacheEnabled = true
 		model.InitChannelCache()
-		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}))
+		require.NoError(t, database.Migrator().DropTable(&model.Ability{}, &model.Channel{}, &model.Task{}, &model.User{}, &model.Option{}, &model.SystemTask{}))
 		model.DB = previousDB
 		common.SetDatabaseTypes(previousMain, previousLog)
 		common.SQLitePath, common.IsMasterNode = previousPath, previousMaster

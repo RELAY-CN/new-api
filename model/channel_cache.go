@@ -26,6 +26,22 @@ var channelSyncLock sync.RWMutex
 // that read the database earlier never publishes over a later one.
 var channelCacheReloadLock sync.Mutex
 
+// ResetChannelCacheState 丢弃所有按频道 ID 建立的运行时索引。
+// 频道主键重排后，旧数字可能指向另一条频道，必须先清空再从数据库重建，
+// 不能让多 key 轮询索引或高级自定义配置沿用到新实体。
+func ResetChannelCacheState() {
+	channelCacheReloadLock.Lock()
+	defer channelCacheReloadLock.Unlock()
+
+	channelSyncLock.Lock()
+	group2model2channels = nil
+	channelsIDM = nil
+	channel2advancedCustomConfig = nil
+	channelSyncLock.Unlock()
+	InvalidatePricingCache()
+	rebuildTaskAliasView()
+}
+
 func InitChannelCache() {
 	channelCacheReloadLock.Lock()
 	defer channelCacheReloadLock.Unlock()
