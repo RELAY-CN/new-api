@@ -249,30 +249,29 @@ type h2ServerResult struct {
 	attemptBodies [][]byte
 }
 
-func acceptH2TestConnection(ln net.Listener) (net.Conn, *http2.Framer, error) {
+func acceptH2TestConnection(t *testing.T, ln net.Listener) (*http2.Framer, error) {
 	conn, err := ln.Accept()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
+	// 等客户端处理完响应或重置帧后再关闭连接，避免 Windows 因未读控制帧发送 TCP RST。
+	t.Cleanup(func() { conn.Close() })
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 
 	preface := make([]byte, len(http2.ClientPreface))
 	if _, err := io.ReadFull(conn, preface); err != nil {
-		conn.Close()
-		return nil, nil, fmt.Errorf("read client preface: %w", err)
+		return nil, fmt.Errorf("read client preface: %w", err)
 	}
 	if !bytes.Equal(preface, []byte(http2.ClientPreface)) {
-		conn.Close()
-		return nil, nil, fmt.Errorf("unexpected client preface")
+		return nil, fmt.Errorf("unexpected client preface")
 	}
 
 	framer := http2.NewFramer(conn, conn)
 	framer.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	if err := framer.WriteSettings(); err != nil {
-		conn.Close()
-		return nil, nil, err
+		return nil, err
 	}
-	return conn, framer, nil
+	return framer, nil
 }
 
 func readH2TestRequest(framer *http2.Framer) (uint32, []byte, error) {
@@ -343,18 +342,17 @@ func awaitH2ServerResult(t *testing.T, resultCh <-chan h2ServerResult) h2ServerR
 // retry-safe reset some proxy/CDN-fronted upstreams send under load or during
 // graceful shutdown, see RFC 9113 section 8.7). When expectRetry is true it
 // serves the retried stream a 200 response; otherwise it stops after the reset.
-func runResetOnFirstStreamServer(ln net.Listener, expectRetry bool) <-chan h2ServerResult {
+func runResetOnFirstStreamServer(t *testing.T, ln net.Listener, expectRetry bool) <-chan h2ServerResult {
 	resCh := make(chan h2ServerResult, 1)
 	go func() {
 		res := h2ServerResult{}
 		defer func() { resCh <- res }()
 
-		conn, framer, err := acceptH2TestConnection(ln)
+		framer, err := acceptH2TestConnection(t, ln)
 		if err != nil {
 			res.err = err
 			return
 		}
-		defer conn.Close()
 
 	attempts:
 		for attempt := 0; ; attempt++ {
@@ -386,21 +384,20 @@ func runResetOnFirstStreamServer(ln net.Listener, expectRetry bool) <-chan h2Ser
 	return resCh
 }
 
-func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
+func runGoAwayAfterFirstRequestServer(t *testing.T, ln net.Listener) <-chan h2ServerResult {
 	resCh := make(chan h2ServerResult, 1)
 	go func() {
 		res := h2ServerResult{}
 		defer func() { resCh <- res }()
 
 		for attempt := range 2 {
-			conn, framer, err := acceptH2TestConnection(ln)
+			framer, err := acceptH2TestConnection(t, ln)
 			if err != nil {
 				res.err = err
 				return
 			}
 			streamID, body, err := readH2TestRequest(framer)
 			if err != nil {
-				conn.Close()
 				res.err = err
 				return
 			}
@@ -408,8 +405,6 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 			res.attemptBodies = append(res.attemptBodies, body)
 
 			if attempt == 0 {
-				// 等待客户端按 GOAWAY 重连，避免 Windows 在仍有未读控制帧时关闭连接并发送 RST。
-				defer conn.Close()
 				if err = framer.WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
 					res.err = err
 					return
@@ -417,11 +412,7 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 				continue
 			}
 
-			err = writeH2TestResponse(framer, streamID)
-			conn.Close()
-			if err != nil {
-				res.err = err
-			}
+			res.err = writeH2TestResponse(framer, streamID)
 			return
 		}
 	}()
@@ -457,7 +448,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
-	resCh := runResetOnFirstStreamServer(ln, true)
+	resCh := runResetOnFirstStreamServer(t, ln, true)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
@@ -492,7 +483,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterUpstreamStreamReset_PassThrough(t *testi
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
-	resCh := runResetOnFirstStreamServer(ln, true)
+	resCh := runResetOnFirstStreamServer(t, ln, true)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
@@ -524,7 +515,7 @@ func TestUpstreamGetBody_HTTP2RetryAfterGracefulGoAway_PassThrough(t *testing.T)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
-	resCh := runGoAwayAfterFirstRequestServer(ln)
+	resCh := runGoAwayAfterFirstRequestServer(t, ln)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
@@ -558,7 +549,7 @@ func TestUpstreamGetBody_HTTP2CannotRetryWithoutGetBody(t *testing.T) {
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	defer ln.Close()
-	resCh := runResetOnFirstStreamServer(ln, false)
+	resCh := runResetOnFirstStreamServer(t, ln, false)
 
 	client, transport := newH2PriorKnowledgeClient(ln)
 	defer transport.CloseIdleConnections()
