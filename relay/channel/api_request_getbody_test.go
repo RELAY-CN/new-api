@@ -408,9 +408,9 @@ func runGoAwayAfterFirstRequestServer(ln net.Listener) <-chan h2ServerResult {
 			res.attemptBodies = append(res.attemptBodies, body)
 
 			if attempt == 0 {
-				err = framer.WriteGoAway(0, http2.ErrCodeNo, nil)
-				conn.Close()
-				if err != nil {
+				// 等待客户端按 GOAWAY 重连，避免 Windows 在仍有未读控制帧时关闭连接并发送 RST。
+				defer conn.Close()
+				if err = framer.WriteGoAway(0, http2.ErrCodeNo, nil); err != nil {
 					res.err = err
 					return
 				}

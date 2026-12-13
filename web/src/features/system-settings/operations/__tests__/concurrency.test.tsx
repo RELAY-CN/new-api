@@ -63,6 +63,8 @@ test('capacity stays editable when parent renders with unchanged saved values', 
   expect(capacity).toHaveValue(12)
   rerender(view(15))
   expect(capacity).toHaveValue(15)
+  rerender(view(10))
+  expect(capacity).toHaveValue(10)
 })
 
 test('saving a reservation clears its draft so later server changes are visible', async () => {

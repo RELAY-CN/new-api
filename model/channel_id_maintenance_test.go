@@ -12,7 +12,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/glebarez/sqlite"
 	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -24,12 +23,15 @@ import (
 // 各方言使用独立临时库，绝不在提供的 DSN 数据库里重排渠道。
 func useMaintenanceDatabase(t *testing.T, dialect string) *gorm.DB {
 	t.Helper()
-	var driver gorm.Dialector
+	const envName = "TEST_MAINTENANCE_DATABASE"
 	name := "channel_maintenance_" + strconv.FormatInt(time.Now().UnixNano(), 10)
 	var admin *gorm.DB
 	switch dialect {
 	case "sqlite":
-		driver = sqlite.Open(filepath.Join(t.TempDir(), "matrix.db") + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_txlock=immediate")
+		previousPath := common.SQLitePath
+		t.Cleanup(func() { common.SQLitePath = previousPath })
+		common.SQLitePath = filepath.Join(t.TempDir(), "matrix.db") + "?_pragma=busy_timeout(10000)&_pragma=journal_mode(WAL)&_txlock=immediate"
+		t.Setenv(envName, "local")
 	case "mysql":
 		dsn := os.Getenv("TEST_MYSQL_DSN")
 		if dsn == "" {
@@ -41,7 +43,7 @@ func useMaintenanceDatabase(t *testing.T, dialect string) *gorm.DB {
 		require.NoError(t, err)
 		require.NoError(t, admin.Exec("CREATE DATABASE "+name+" CHARACTER SET utf8mb4").Error)
 		cfg.DBName = name
-		driver = mysql.Open(cfg.FormatDSN())
+		t.Setenv(envName, cfg.FormatDSN())
 	case "postgres":
 		dsn := os.Getenv("TEST_POSTGRES_DSN")
 		if dsn == "" {
@@ -55,10 +57,22 @@ func useMaintenanceDatabase(t *testing.T, dialect string) *gorm.DB {
 		require.NoError(t, err)
 		require.Contains(t, []string{"postgres", "postgresql"}, parsed.Scheme, "matrix requires a PostgreSQL URL")
 		parsed.Path = "/" + name
-		driver = postgres.Open(parsed.String())
+		t.Setenv(envName, parsed.String())
+	default:
+		t.Fatalf("unsupported database dialect %q", dialect)
 	}
-	db, err := gorm.Open(driver, &gorm.Config{})
+	if admin != nil {
+		t.Cleanup(func() {
+			connection, err := admin.DB()
+			require.NoError(t, err)
+			defer connection.Close()
+			require.NoError(t, admin.Exec("DROP DATABASE "+name).Error)
+		})
+	}
+	// 与启动时复用同一套方言、预处理和错误转换配置。
+	db, dbType, err := chooseDB(envName, false)
 	require.NoError(t, err)
+	require.Equal(t, common.DatabaseType(dialect), dbType)
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(4)
@@ -78,12 +92,6 @@ func useMaintenanceDatabase(t *testing.T, dialect string) *gorm.DB {
 		common.SetDatabaseTypes(oldMain, oldLogType)
 		initCol()
 		require.NoError(t, sqlDB.Close())
-		if admin != nil {
-			require.NoError(t, admin.Exec("DROP DATABASE "+name).Error)
-			connection, err := admin.DB()
-			require.NoError(t, err)
-			require.NoError(t, connection.Close())
-		}
 	})
 	var version string
 	query := "SELECT version()"

@@ -4,7 +4,7 @@ import {
   useQuery,
   useQueryClient,
 } from '@tanstack/react-query'
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -43,14 +43,18 @@ export function ConcurrencySection(props: Props) {
   const queryClient = useQueryClient()
   const defaultCapacity =
     props.defaultValues['concurrency_setting.global_capacity']
-  const [capacity, setCapacity] = useState(defaultCapacity)
+  const [capacityDraft, setCapacityDraft] = useState({
+    saved: defaultCapacity,
+    value: defaultCapacity,
+  })
   const [keyword, setKeyword] = useState('')
   const [page, setPage] = useState(1)
   const [drafts, setDrafts] = useState<Record<number, number>>({})
 
-  useEffect(() => {
-    setCapacity(defaultCapacity)
-  }, [defaultCapacity])
+  if (capacityDraft.saved !== defaultCapacity) {
+    setCapacityDraft({ saved: defaultCapacity, value: defaultCapacity })
+  }
+  const capacity = capacityDraft.value
 
   const statusQuery = useQuery({
     queryKey: ['concurrency-status'],
@@ -198,7 +202,12 @@ export function ConcurrencySection(props: Props) {
               aria-describedby='global-concurrency-description'
               aria-invalid={!Number.isSafeInteger(capacity) || capacity < 0}
               value={capacity}
-              onChange={(event) => setCapacity(Number(event.target.value))}
+              onChange={(event) =>
+                setCapacityDraft({
+                  saved: defaultCapacity,
+                  value: Number(event.target.value),
+                })
+              }
             />
             <p
               id='global-concurrency-description'

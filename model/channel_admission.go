@@ -1,6 +1,7 @@
 package model
 
 import (
+	"errors"
 	"sort"
 
 	"github.com/QuantumNous/new-api/common"
@@ -8,6 +9,14 @@ import (
 
 // ChannelAdmission 原子地占用候选渠道；返回 false 时继续选择，不消耗上游重试次数。
 type ChannelAdmission func(*Channel) (bool, error)
+
+// PickWeightedChannel 为同优先级的只读插件候选复用缓存选渠的权重规则。
+func PickWeightedChannel(channels []*Channel) (*Channel, error) {
+	if len(channels) == 0 {
+		return nil, errors.New("no channel found")
+	}
+	return selectAdmittedChannel(channels, 0, false, nil)
+}
 
 func selectAdmittedChannel(channels []*Channel, retry int, databaseWeights bool, admission []ChannelAdmission) (*Channel, error) {
 	priorities := make([]int64, 0)

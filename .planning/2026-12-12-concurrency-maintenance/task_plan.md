@@ -17,8 +17,13 @@
 ### Phase 3: 验证、审查、提交
 **Status:** complete
 - Go 定向测试、前端检查/构建、数据库矩阵；实测证据记入 progress。
-- 只提交相关改动，不 push。
+- 本阶段仅本地提交相关改动。
 
 ### Phase 4: 合并 QuantumNous/new-api 最新 main
-**Status:** in_progress
+**Status:** complete
 - 保留自用模式、支付模块移除和渠道并发策略，核对自动合并，重跑测试与独立构建。
+
+### Phase 5: 清理历史引用并核验推送条件
+**Status:** complete
+- 按最新授权保留本地恢复点，清理本分支作者提交和计划中的外部引用，保留其他作者及上游历史。
+- 已逐个检查应用代码和签名，并核对远端版本。推送范围仅限 main。

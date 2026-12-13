@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { zodResolver } from '@hookform/resolvers/zod'
 import { CalendarClock, RefreshCw, Settings2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
-import { useForm, type Resolver } from 'react-hook-form'
+import { useForm, useWatch, type Resolver } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -122,8 +122,10 @@ export function SubscriptionsMutateDrawer({
     }
   }, [open, currentRow, form])
 
-  const durationUnit = form.watch('duration_unit')
-  const resetPeriod = form.watch('quota_reset_period')
+  const [durationUnit, resetPeriod] = useWatch({
+    control: form.control,
+    name: ['duration_unit', 'quota_reset_period'],
+  })
 
   const onSubmit = async (values: PlanFormValues) => {
     setIsSubmitting(true)
@@ -352,7 +354,11 @@ export function SubscriptionsMutateDrawer({
                         }
                       />
                     </FormControl>
-                    <FormDescription>{t('0 means unlimited')}</FormDescription>
+                    <FormDescription>
+                      {t(
+                        'Purchases count toward each user’s limit even after expiry. Set to 0 for unlimited purchases.'
+                      )}
+                    </FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}
