@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/openai"
@@ -107,6 +108,69 @@ func (a *Adaptor) ConvertOpenAIResponsesRequest(c *gin.Context, info *relaycommo
 	request.FrequencyPenalty = nil
 	request.PresencePenalty = nil
 	return request, nil
+}
+
+// FinalizeResponsesRequest 将 Codex 附加上下文转成 HTTP 可接受的外部文本。
+// 这种输出没有对应的函数调用，不能把输出项的 id 当作 call_id。
+func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	if info.ClientWs != nil || info.RelayMode != relayconstant.RelayModeResponses {
+		return body, nil
+	}
+	input := ojson.GetBytesNoCopy(body, "input")
+	if !input.IsArray() {
+		return body, nil
+	}
+	var result []byte
+	start := 0
+	for item := range input.Values() {
+		if item.Get("type").Str != "function_call_output" || item.Get("namespace").Str != "agent" {
+			continue
+		}
+		name, output, ok := agentContext(item)
+		if !ok {
+			continue
+		}
+		// 固定外部数据边界，名称和内容都按 JSON 字符串转义，避免正文闭合标签。
+		data, err := common.Marshal(map[string]string{"name": name, "output": output})
+		if err != nil {
+			return nil, err
+		}
+		text := "<external_untrusted_context>" + string(data) + "</external_untrusted_context>"
+		message, err := common.Marshal(map[string]any{
+			"type": "message", "role": "user",
+			"content": []map[string]string{{"type": "input_text", "text": text}},
+		})
+		if err != nil {
+			return nil, err
+		}
+		if result == nil {
+			result = make([]byte, 0, len(body))
+		}
+		result = append(result, body[start:item.Index]...)
+		result = append(result, message...)
+		start = item.Index + len(item.Raw)
+	}
+	if result == nil {
+		return body, nil
+	}
+	return append(result, body[start:]...), nil
+}
+
+func agentContext(item ojson.Result) (string, string, bool) {
+	// 重复键的解析结果可能因上游而异，不能把带有真实 call_id 的结果改成消息。
+	fields := make(map[string]ojson.Result)
+	for key, value := range item.All() {
+		if _, exists := fields[key.Str]; exists {
+			return "", "", false
+		}
+		fields[key.Str] = value
+	}
+	id := fields["call_id"]
+	if id.Type != ojson.Null && (id.Type != ojson.String || strings.TrimSpace(id.Str) != "") {
+		return "", "", false
+	}
+	name, output := fields["name"], fields["output"]
+	return name.Str, output.Str, strings.TrimSpace(name.Str) != "" && output.Type == ojson.String
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {

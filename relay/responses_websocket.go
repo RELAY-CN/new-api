@@ -327,6 +327,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			defer watchWebSocketTarget(c.Request.Context(), target)()
 		}
 		info = relaycommon.GenRelayInfoResponses(c, &create.Request)
+		info.ClientWs = s.client
 		info.IsStream = true
 		info.SetRequestPluginIngress(ingressSteps, ingressRecord)
 		common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
@@ -355,6 +356,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			service.AppendUsedChannel(c, channel.Id)
 			if info == nil {
 				info = relaycommon.GenRelayInfoResponses(c, &create.Request)
+				info.ClientWs = s.client
 				info.IsStream = true
 				info.SetRequestPluginIngress(ingressSteps, ingressRecord)
 				common.SetContextKey(c, appconstant.ContextKeyIsStream, true)
