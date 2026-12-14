@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
@@ -54,6 +55,25 @@ func newCapacityRequest(t *testing.T, userID int) *gin.Context {
 	c.Set("id", userID)
 	t.Cleanup(func() { ReleaseChannelCapacity(c); ReleaseUserConcurrency(c) })
 	return c
+}
+
+func TestUserConcurrencyLimitOfThree(t *testing.T) {
+	for name, useRedis := range map[string]bool{"memory": false, "redis": true} {
+		t.Run(name, func(t *testing.T) {
+			db, _ := setupUserCapacity(t, useRedis)
+			require.NoError(t, db.Create(&model.User{Id: 41, Username: "limited", MaxConcurrency: common.GetPointer(3)}).Error)
+			first := newCapacityRequest(t, 41)
+			require.NoError(t, AcquireUserConcurrency(first, 41))
+			require.NoError(t, AcquireUserConcurrency(newCapacityRequest(t, 41), 41))
+			require.NoError(t, AcquireUserConcurrency(newCapacityRequest(t, 41), 41))
+			fourth := newCapacityRequest(t, 41)
+			err := AcquireUserConcurrency(fourth, 41)
+			require.ErrorIs(t, err, ErrUserConcurrencyLimit)
+			assert.Equal(t, http.StatusTooManyRequests, UserConcurrencyAPIError(err).StatusCode)
+			ReleaseUserConcurrency(first)
+			require.NoError(t, AcquireUserConcurrency(fourth, 41))
+		})
+	}
 }
 
 func TestUserConcurrencyReservations(t *testing.T) {
