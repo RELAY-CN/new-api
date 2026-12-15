@@ -5,6 +5,8 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"regexp"
+	"strconv"
 	"strings"
 
 	"github.com/MoeForge/moego/ojson"
@@ -116,6 +118,18 @@ func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []b
 	if info.ClientWs != nil || info.RelayMode != relayconstant.RelayModeResponses {
 		return body, nil
 	}
+	return rewriteAgentContext(body, false)
+}
+
+// NormalizePageContext 仅转换旧版 Responses 上游无法识别的 Codex Desktop 页面快照。
+func NormalizePageContext(body []byte) ([]byte, error) {
+	if !ojson.ValidBytes(body) || !uniqueMembers(ojson.GetBytesNoCopy(body, "@this"), 0) {
+		return body, nil
+	}
+	return rewriteAgentContext(body, true)
+}
+
+func rewriteAgentContext(body []byte, pagesOnly bool) ([]byte, error) {
 	input := ojson.GetBytesNoCopy(body, "input")
 	if !input.IsArray() {
 		return body, nil
@@ -128,6 +142,9 @@ func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []b
 		}
 		name, output, ok := agentContext(item)
 		if !ok {
+			continue
+		}
+		if pagesOnly && (item.Get("call_id").Raw == "null" || !validPageContext(name, output)) {
 			continue
 		}
 		// 固定外部数据边界，名称和内容都按 JSON 字符串转义，避免正文闭合标签。
@@ -171,6 +188,62 @@ func agentContext(item ojson.Result) (string, string, bool) {
 	}
 	name, output := fields["name"], fields["output"]
 	return name.Str, output.Str, strings.TrimSpace(name.Str) != "" && output.Type == ojson.String
+}
+
+var selectedPagePart = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
+
+func validPageContext(name, output string) bool {
+	if name != "codex_apps_open_page" {
+		parts := selectedPagePart.FindStringSubmatch(name)
+		if parts == nil {
+			return false
+		}
+		part, err := strconv.Atoi(parts[1])
+		if err != nil {
+			return false
+		}
+		total, err := strconv.Atoi(parts[2])
+		if err != nil || part > total {
+			return false
+		}
+		header, chunk, ok := strings.Cut(output, "\n")
+		wantHeader := "Companion Page snapshot part " + parts[1] + " of " + parts[2] + ":"
+		if !ok || strings.TrimSuffix(header, "\r") != wantHeader || strings.TrimSpace(chunk) == "" {
+			return false
+		}
+		// 分片可能截断 JSON 字符串，只有完整快照才能校验 page_id。
+		if total > 1 {
+			return true
+		}
+		output = chunk
+	}
+	if !ojson.Valid(output) {
+		return false
+	}
+	snapshot := ojson.Parse(output)
+	id := snapshot.Get("page_id")
+	return (id.Raw == "null" || id.Type == ojson.String && strings.TrimSpace(id.Str) != "") && uniqueMembers(snapshot, 0)
+}
+
+func uniqueMembers(value ojson.Result, depth int) bool {
+	// 重复键在不同上游的解析结果可能不同，超深 JSON 也放弃回退，限制递归开销。
+	const maxDepth = 128
+	if depth >= maxDepth {
+		return false
+	}
+	seen := make(map[string]bool)
+	for key, child := range value.All() {
+		if value.IsObject() {
+			if seen[key.Str] {
+				return false
+			}
+			seen[key.Str] = true
+		}
+		if child.Type == ojson.JSON && !uniqueMembers(child, depth+1) {
+			return false
+		}
+	}
+	return true
 }
 
 func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, requestBody io.Reader) (any, error) {

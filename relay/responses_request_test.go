@@ -5,17 +5,20 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/request_plugin_setting"
@@ -107,6 +110,177 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 			assert.Equal(t, "9007199254740993", items[1].Get("metadata.number").Raw)
 			assert.Contains(t, items[7].Raw, "call_2")
 		})
+	}
+}
+
+func TestResponsesCodexPageFallback(t *testing.T) {
+	service.InitHttpClient()
+	timeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = timeout })
+	settings := model_setting.GetGlobalSettings()
+	pass, batch, log := settings.PassThroughRequestEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled
+	settings.PassThroughRequestEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = false, true, false
+	t.Cleanup(func() {
+		settings.PassThroughRequestEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled = pass, batch, log
+	})
+
+	const missing = `{"error":{"type":"invalid_request_error","message":"function_call_output requires call_id on HTTP requests; continuation via previous_response_id is only supported on Responses WebSocket v2"}}`
+	const other = `{"error":{"message":"function_call_output requires item_reference ids matching each call_id on HTTP requests"}}`
+	const page = `{"type":"function_call_output","id":"fco_page","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}`
+	const response = `{"id":"resp_ok","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
+	for _, tc := range []struct {
+		name                          string
+		channel                       int
+		first, second                 string
+		passthrough, stream, realCall bool
+		wantCalls                     int
+	}{
+		{name: "native", channel: constant.ChannelTypeSub2API, wantCalls: 1},
+		{name: "legacy", channel: constant.ChannelTypeSub2API, first: missing, stream: true, wantCalls: 2},
+		{name: "compatible", channel: constant.ChannelTypeOpenAI, first: missing, wantCalls: 2},
+		{name: "return final error", channel: constant.ChannelTypeNewAPI, first: missing, second: other, wantCalls: 2},
+		{name: "retry only once", channel: constant.ChannelTypeSub2API, first: missing, second: missing, wantCalls: 2},
+		{name: "real tool result", channel: constant.ChannelTypeSub2API, first: missing, realCall: true, wantCalls: 1},
+		{name: "different validation", channel: constant.ChannelTypeOpenAI, first: other, wantCalls: 1},
+		{name: "passthrough", channel: constant.ChannelTypeSub2API, first: missing, passthrough: true, wantCalls: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
+			var sent [][]byte
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				mu.Lock()
+				defer mu.Unlock()
+				sent = append(sent, body)
+				w.Header().Set("Content-Type", "application/json")
+				failure := tc.first
+				if len(sent) > 1 {
+					failure = tc.second
+				}
+				if failure != "" {
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = io.WriteString(w, failure)
+					return
+				}
+				if tc.stream {
+					w.Header().Set("Content-Type", "text/event-stream")
+					_, _ = io.WriteString(w, "data: "+`{"type":"response.completed","response":`+response+"}\n\n")
+					return
+				}
+				_, _ = io.WriteString(w, response)
+			}))
+			defer upstream.Close()
+			item := page
+			if tc.realCall {
+				item = strings.Replace(page, `"id"`, `"call_id":"call_real","id"`, 1)
+			}
+			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"hello"}],"metadata":{"large":9007199254740993}}`
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5")
+			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{"vendor_extension": "preserved"})
+			c.Set("status_code_mapping", `{"400":422}`)
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &req))
+			req.Stream = &tc.stream
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			settlement := &recordedSettlement{}
+			info.Billing = settlement
+			info.DisablePing = true
+			apiErr := ResponsesHelper(c, info)
+			mu.Lock()
+			defer mu.Unlock()
+			require.Equal(t, tc.wantCalls, len(sent))
+			assert.JSONEq(t, item, gjson.GetBytes(sent[0], "input.0").Raw)
+			assert.JSONEq(t, item, gjson.GetBytes(req.Input, "0").Raw)
+			failure := tc.first
+			if tc.wantCalls == 2 {
+				failure = tc.second
+				assert.Equal(t, "user", gjson.GetBytes(sent[1], "input.0.role").Str)
+				assert.Equal(t, "hello", gjson.GetBytes(sent[1], "input.1.content").Str)
+				assert.Equal(t, "preserved", gjson.GetBytes(sent[1], "vendor_extension").Str)
+				assert.Equal(t, "9007199254740993", gjson.GetBytes(sent[1], "metadata.large").Raw)
+			}
+			if failure != "" {
+				require.NotNil(t, apiErr)
+				assert.Equal(t, http.StatusUnprocessableEntity, apiErr.StatusCode)
+				assert.Equal(t, gjson.Get(failure, "error.message").Str, apiErr.Error())
+				assert.Empty(t, settlement.settled)
+				return
+			}
+			require.Nil(t, apiErr)
+			assert.Contains(t, recorder.Body.String(), "resp_ok")
+			assert.Len(t, settlement.settled, 1)
+		})
+	}
+}
+
+func TestCodexPageContextPreservesHistoryAndFragments(t *testing.T) {
+	const input = `{"previous_response_id":"resp_1","input":[
+		{"type":"function_call","call_id":"call_real","name":"read_file","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_real","output":"result"},
+		{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_1_of_2","output":"Companion Page snapshot part 1 of 2:\n{\"page_id\":\"p\",\"text\":\"hello"},
+		{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_2_of_2","output":"Companion Page snapshot part 2 of 2:\n world\"}"},
+		{"type":"function_call_output","namespace":"agent","call_id":" ","name":"codex_apps_selected_page_part_1_of_1","output":"Companion Page snapshot part 1 of 1:\r\n{\"page_id\":\"page1\"}"},
+		{"type":"function_call_output","namespace":"agent","name":"read_file","output":"result"}
+	]}`
+	got, err := codex.NormalizePageContext([]byte(input))
+	require.NoError(t, err)
+	assert.Equal(t, "resp_1", gjson.GetBytes(got, "previous_response_id").Str)
+	items := gjson.GetBytes(got, "input").Array()
+	original := gjson.Get(input, "input").Array()
+	require.Len(t, items, len(original))
+	for i, item := range items {
+		if i < 2 || i == 5 {
+			assert.Equal(t, original[i].Raw, item.Raw)
+			continue
+		}
+		assert.Equal(t, "message", item.Get("type").Str)
+		assert.Equal(t, "user", item.Get("role").Str)
+		assert.Equal(t, "input_text", item.Get("content.0.type").Str)
+		text := item.Get("content.0.text").Str
+		data := strings.TrimSuffix(strings.TrimPrefix(text, "<external_untrusted_context>"), "</external_untrusted_context>")
+		assert.Equal(t, original[i].Get("output").Str, gjson.Get(data, "output").Str)
+		assert.Equal(t, original[i].Get("name").Str, gjson.Get(data, "name").Str)
+	}
+	again, err := codex.NormalizePageContext(got)
+	require.NoError(t, err)
+	assert.Equal(t, got, again)
+}
+
+func TestCodexPageContextIgnoresInvalidOrUnrelatedInput(t *testing.T) {
+	const page = `{"input":[{"type":"function_call_output","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}]}`
+	for _, tc := range []struct{ from, to string }{
+		{`"name"`, `"call_id":"call_1","name"`},
+		{`"name"`, `"call_id":null,"name"`},
+		{`"name"`, `"call_id":42,"name"`},
+		{`"name"`, `"call_id":"","call_id":"call_1","name"`},
+		{`"input"`, `"metadata":{"key":1,"key":2},"input"`},
+		{`"input"`, `"metadata":` + strings.Repeat("[", 128) + strings.Repeat("]", 128) + `,"input"`},
+		{"agent", "codex_app"},
+		{"function_call_output", "custom_tool_call_output"},
+		{"codex_apps_open_page", "read_file"},
+		{"codex_apps_open_page", "codex_apps_selected_page_part_1_of_1"},
+		{"page_id", "other"},
+		{"null", "12"},
+		{"null", `\" \"`},
+		{"null", `null,\"page_id\":\"page\"`},
+		{"null", `null,\"view\":{\"key\":1,\"key\":2}`},
+		{`{\"page_id\":null}`, `broken`},
+		{`]}`, `]} trailing`},
+	} {
+		raw := strings.Replace(page, tc.from, tc.to, 1)
+		result, err := codex.NormalizePageContext([]byte(raw))
+		require.NoError(t, err)
+		assert.Equal(t, raw, string(result))
 	}
 }
 

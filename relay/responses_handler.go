@@ -53,22 +53,36 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	defer closer.Close()
 
 	var httpResp *http.Response
-	resp, err := adaptor.DoRequest(c, info, requestBody)
-	if err != nil {
-		return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
-	}
-
 	statusCodeMappingStr := c.GetString("status_code_mapping")
-
-	if resp != nil {
-		httpResp = resp.(*http.Response)
-
-		if httpResp.StatusCode != http.StatusOK {
-			newAPIError = service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-			// reset status code 重置状态码
-			service.ResetStatusCode(newAPIError, statusCodeMappingStr)
-			return newAPIError
+	for attempt := range 2 {
+		resp, err := adaptor.DoRequest(c, info, requestBody)
+		if err != nil {
+			return types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusInternalServerError)
 		}
+		if resp == nil {
+			httpResp = nil
+			break
+		}
+		httpResp = resp.(*http.Response)
+		if httpResp.StatusCode == http.StatusOK {
+			break
+		}
+		upstreamErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
+		// 旧版 sub2api 在生成前拒绝无 call_id 的页面快照。仅在同一渠道补发一次。
+		if attempt == 0 && httpResp.StatusCode == http.StatusBadRequest &&
+			strings.Contains(strings.ToLower(upstreamErr.Error()), "function_call_output requires call_id") {
+			body, retryCloser, apiErr := preparePageContextFallback(c, info, closer)
+			if apiErr != nil {
+				return apiErr
+			}
+			if body != nil {
+				defer retryCloser.Close()
+				requestBody = body
+				continue
+			}
+		}
+		service.ResetStatusCode(upstreamErr, statusCodeMappingStr)
+		return upstreamErr
 	}
 
 	usage, newAPIError := adaptor.DoResponse(c, httpResp, info)

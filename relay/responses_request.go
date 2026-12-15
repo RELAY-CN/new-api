@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -91,15 +93,45 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 			return nil, nil, nil, newConvertRequestFailedError(c, info, err)
 		}
 	}
-	// egress reads the body as it is sent, after the channel finalized it.
-	if apiErr = requestplugin.Egress(c, info, jsonData); apiErr != nil {
+	body, closer, apiErr := responsesOutboundBody(c, info, jsonData)
+	if apiErr != nil {
 		return nil, nil, nil, apiErr
+	}
+	return adaptor, body, closer, nil
+}
+
+func preparePageContextFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	// 只有转换后的请求持有独立的出站存储。透传使用客户端存储，不允许改写。
+	storage, ok := closer.(common.BodyStorage)
+	if !ok || info.RelayMode != relayconstant.RelayModeResponses || info.GetFinalRequestRelayFormat() != types.RelayFormatOpenAIResponses ||
+		info.ClientWs != nil || c.Writer.Written() || c.Request.Context().Err() != nil {
+		return nil, nil, nil
+	}
+	// 重读实际发出的请求，保留模型映射、出站插件和参数覆盖的结果。
+	raw, err := storage.Bytes()
+	if err != nil {
+		return nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
+	}
+	normalized, err := codex.NormalizePageContext(raw)
+	if err != nil {
+		return nil, nil, newConvertRequestFailedError(c, info, err)
+	}
+	if bytes.Equal(raw, normalized) {
+		return nil, nil, nil
+	}
+	return responsesOutboundBody(c, info, normalized)
+}
+
+func responsesOutboundBody(c *gin.Context, info *relaycommon.RelayInfo, jsonData []byte) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	// 每次发送前都按实际请求体执行出站检查。
+	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
+		return nil, nil, apiErr
 	}
 
 	logger.LogDebug(c, "requestBody: %s", jsonData)
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
-		return nil, nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
-	return adaptor, body, closer, nil
+	return body, closer, nil
 }
