@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useTranslation } from 'react-i18next'
 
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { getLobeIcon } from '@/lib/lobe-icon'
 
 import { formatTokens } from '../lib/format'
@@ -27,6 +28,7 @@ import { GrowthText } from './growth-text'
 
 type ModelLeaderboardProps = {
   rows: ModelRanking[]
+  amounts?: Record<string, number>
   /** Density variant. `compact` is used inside per-category sections; the
    * default fits the larger overall "Top Models" section. */
   variant?: 'default' | 'compact'
@@ -56,14 +58,17 @@ export function ModelLeaderboard(props: ModelLeaderboardProps) {
 
   return (
     <div className='grid grid-cols-1 gap-x-8 md:grid-cols-2'>
-      <ModelList rows={left} variant={variant} />
-      {right.length > 0 && <ModelList rows={right} variant={variant} />}
+      <ModelList rows={left} variant={variant} amounts={props.amounts} />
+      {right.length > 0 && (
+        <ModelList rows={right} variant={variant} amounts={props.amounts} />
+      )}
     </div>
   )
 }
 
 function ModelList(props: {
   rows: ModelRanking[]
+  amounts?: Record<string, number>
   variant: 'default' | 'compact'
 }) {
   const { t } = useTranslation()
@@ -127,6 +132,14 @@ function ModelList(props: {
                 </>
               )}
             </div>
+            {props.amounts && (
+              <div className='text-muted-foreground max-w-40 text-xs tabular-nums'>
+                {t('Token list price (1×)')}{' '}
+                {Object.hasOwn(props.amounts, row.model_name)
+                  ? formatBillingCurrencyFromUSD(props.amounts[row.model_name])
+                  : '—'}
+              </div>
+            )}
             <GrowthText
               value={row.growth_pct}
               className={compact ? 'text-[10px]' : 'text-[11px]'}

@@ -102,10 +102,14 @@ func IsModelConfiguredForGroups(groups []string, modelName string) (bool, error)
 }
 
 func GetEnabledModels() []string {
-	var models []string
-	// Find distinct models
-	DB.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models)
+	models, _ := EnabledModelNames(DB)
 	return models
+}
+
+func EnabledModelNames(db *gorm.DB) ([]string, error) {
+	var models []string
+	err := db.Table("abilities").Where("enabled = ?", true).Distinct("model").Pluck("model", &models).Error
+	return models, err
 }
 
 func GetAllEnableAbilities() []Ability {

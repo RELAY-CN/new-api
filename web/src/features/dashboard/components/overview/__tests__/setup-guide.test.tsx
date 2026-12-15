@@ -27,7 +27,9 @@ import { act, cleanup, render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { invalidateModelPricing } from '@/features/model-pricing/api'
 import { api } from '@/lib/api'
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { useAuthStore } from '@/stores/auth-store'
 import { useSystemConfigStore } from '@/stores/system-config-store'
 
@@ -36,6 +38,7 @@ import { OverviewDashboard } from '../overview-dashboard'
 const storageKey = 'dashboard_overview_setup_guide_expanded'
 let client: QueryClient
 let keyLookupError: Error | null
+let listPrice: number
 
 beforeEach(() => {
   window.localStorage.clear()
@@ -52,6 +55,7 @@ beforeEach(() => {
     defaultOptions: { queries: { retry: false } },
   })
   keyLookupError = null
+  listPrice = 7.2
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     switch (url) {
       case '/api/token/?p=1&size=10':
@@ -77,6 +81,17 @@ beforeEach(() => {
         }
       case '/api/user/models':
         return { data: { success: true, data: ['gpt-4o-mini'] } }
+      case '/api/user/self/concurrency':
+        return {
+          data: {
+            success: true,
+            data: { current_concurrency: 2, max_concurrency: 3 },
+          },
+        }
+      case '/api/data/token-price':
+        return {
+          data: { success: true, data: { total_usd: listPrice, skipped: 1 } },
+        }
       case '/api/data/self':
         return { data: { success: true, data: [] } }
       default:
@@ -105,6 +120,32 @@ async function renderOverview() {
     </QueryClientProvider>
   )
 }
+
+it('displays personal concurrency and queries the latest site prices only for administrators', async () => {
+  await renderOverview()
+  expect(await screen.findByText('2 / 3')).toBeVisible()
+  expect(
+    vi
+      .mocked(api.get)
+      .mock.calls.some(([url]) => url === '/api/data/token-price')
+  ).toBe(false)
+  const user = useAuthStore.getState().auth.user
+  expect.assert(user)
+  act(() => useAuthStore.getState().auth.setUser({ ...user, role: 10 }))
+  expect(
+    await screen.findByText(formatBillingCurrencyFromUSD(7.2))
+  ).toBeVisible()
+  expect(screen.getByText('Unpriced records skipped: 1')).toBeVisible()
+  listPrice = 11.8
+  await act(() => invalidateModelPricing(client))
+  expect(
+    await screen.findByText(formatBillingCurrencyFromUSD(11.8))
+  ).toBeVisible()
+  act(() => useAuthStore.getState().auth.setUser(user))
+  expect(
+    screen.queryByText('Site token list price (1×, last 24h)')
+  ).not.toBeInTheDocument()
+})
 
 describe('overview setup guide', () => {
   it('shows usage first and only a header entry when setup is complete', async () => {

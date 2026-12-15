@@ -25,9 +25,12 @@ import { useTranslation } from 'react-i18next'
 import { StaggerContainer, StaggerItem } from '@/components/page-transition'
 import { Button } from '@/components/ui/button'
 import { getUserQuotaDates } from '@/features/dashboard/api'
+import { TokenPriceTotal } from '@/features/dashboard/components/token-price-total'
 import { useSummaryCardsConfig } from '@/features/dashboard/hooks/use-dashboard-config'
+import { useTokenListPrice } from '@/features/dashboard/hooks/use-token-list-price'
 import type { QuotaDataItem } from '@/features/dashboard/types'
 import { useStatus } from '@/hooks/use-status'
+import { useUserConcurrency } from '@/hooks/use-user-concurrency'
 import { getCurrencyLabel, isCurrencyDisplayEnabled } from '@/lib/currency'
 import { formatNumber, formatQuota } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
@@ -141,6 +144,8 @@ export function SummaryCards() {
   const { t } = useTranslation()
   const user = useAuthStore((state) => state.auth.user)
   const { status, loading } = useStatus()
+  const concurrency = useUserConcurrency(user?.id)
+  const listPrice = useTokenListPrice(1)
 
   const summaryTimeRange = useMemo(() => computeTimeRange(1), [])
   const remainQuota = Number(user?.quota ?? 0)
@@ -265,6 +270,12 @@ export function SummaryCards() {
                 {t('Monitor balance, usage, and request volume')}
               </p>
             </div>
+            <div className='flex items-center gap-2 text-sm'>
+              <span className='text-muted-foreground'>{t('Concurrency')}</span>
+              <strong className='font-medium tabular-nums'>
+                {user ? (concurrency[user.id] ?? '—') : '—'}
+              </strong>
+            </div>
           </div>
           <StaggerContainer className='grid grid-cols-3 gap-1.5 sm:gap-3'>
             {items.map((it) => (
@@ -286,6 +297,10 @@ export function SummaryCards() {
               </StaggerItem>
             ))}
           </StaggerContainer>
+          <TokenPriceTotal
+            query={listPrice}
+            label={t('Site token list price (1×, last 24h)')}
+          />
         </div>
 
         <div className='flex flex-col justify-between gap-3 border-t bg-[linear-gradient(135deg,color-mix(in_oklch,var(--overview-accent-2)_12%,var(--background))_0%,color-mix(in_oklch,oklch(0.82_0.04_155)_8%,var(--background))_48%,color-mix(in_oklch,var(--overview-accent-1)_7%,var(--background))_100%)] p-3 sm:gap-4 sm:p-5 xl:border-t-0 xl:border-l'>

@@ -14,6 +14,7 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/andybalholm/brotli"
 	"github.com/gin-contrib/static"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -38,6 +39,37 @@ func performFrontendRequest(router http.Handler, method, target, acceptEncoding 
 	}
 	router.ServeHTTP(recorder, request)
 	return recorder
+}
+
+func TestFrontendImmutableAssetsNegotiateEncoding(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.MkdirAll(filepath.Join(dir, "static", "js"), 0755))
+	const asset = "/static/js/index.416b3a6661.js"
+	const body = "export const message = 'Hello'"
+	require.NoError(t, os.WriteFile(filepath.Join(dir, asset), []byte(body), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "index.html"), []byte("<html></html>"), 0644))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "static", "js", "app.js"), []byte(body), 0644))
+	router := gin.New()
+	router.NoRoute(Cache(), ServeFrontendFiles(static.LocalFile(dir, false)))
+	for _, path := range []string{"/static/js/app.js", "/index.html"} {
+		res := performFrontendRequest(router, http.MethodGet, path, "br")
+		assert.NotContains(t, res.Header().Get("Cache-Control"), "immutable")
+	}
+	for _, tc := range []struct{ accept, want string }{
+		{"gzip, br", "br"}, {"br;q=0, gzip", "gzip"}, {"gzip;q=0, br;q=0", ""}, {"br;q=0.5, gzip", "gzip"}, {"br", "br"},
+		{"br;q=0, *;q=0.8", "gzip"}, {"identity;q=1, gzip;q=0.5", ""},
+	} {
+		res := performFrontendRequest(router, http.MethodGet, asset, tc.accept)
+		require.Equal(t, http.StatusOK, res.Code)
+		assert.Equal(t, "public, max-age=31536000, immutable", res.Header().Get("Cache-Control"))
+		assert.Equal(t, "Accept-Encoding", res.Header().Get("Vary"))
+		require.Equal(t, tc.want, res.Header().Get("Content-Encoding"))
+		if tc.want == "br" {
+			decoded, err := io.ReadAll(brotli.NewReader(res.Body))
+			require.NoError(t, err)
+			assert.Equal(t, body, string(decoded))
+		}
+	}
 }
 
 func TestServeFrontendFilesCompressesEachFileOnce(t *testing.T) {
@@ -66,7 +98,7 @@ func TestServeFrontendFilesCompressesEachFileOnce(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := range responses {
 		wg.Go(func() {
-			responses[i] = performFrontendRequest(router, http.MethodGet, "/static/js/app.js", "gzip, deflate, br")
+			responses[i] = performFrontendRequest(router, http.MethodGet, "/static/js/app.js", "gzip, deflate")
 		})
 	}
 	wg.Wait()

@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -21,6 +22,34 @@ type concurrencyUserResponse struct {
 type updateConcurrencyUserRequest struct {
 	MaxConcurrency      *int `json:"max_concurrency"`
 	ReservedConcurrency *int `json:"reserved_concurrency"`
+}
+
+func GetSelfConcurrency(c *gin.Context) {
+	id := c.GetInt("id")
+	status, err := service.GetUserConcurrencyStatus(c.Request.Context(), []int{id})
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, status[id])
+}
+
+func GetUsersConcurrency(c *gin.Context) {
+	var ids []int
+	for raw := range strings.SplitSeq(c.Query("ids"), ",") {
+		id, err := strconv.Atoi(raw)
+		if err != nil || id <= 0 || len(ids) >= 100 {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		ids = append(ids, id)
+	}
+	status, err := service.GetUserConcurrencyStatus(c.Request.Context(), ids)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, status)
 }
 
 func GetConcurrencyStatus(c *gin.Context) {

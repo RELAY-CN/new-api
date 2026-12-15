@@ -18,18 +18,29 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import type { Table } from '@tanstack/react-table'
-import { Eye, EyeOff, Trash2, Copy, Building2, Unlink } from 'lucide-react'
+import {
+  Eye,
+  EyeOff,
+  Trash2,
+  Copy,
+  Building2,
+  Unlink,
+  Tags,
+} from 'lucide-react'
 import { useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { DataTableBulkActions as BulkActionsToolbar } from '@/components/data-table'
+import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import {
   Tooltip,
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useCanEditModelPricing } from '@/features/model-pricing/api'
+import { ModelPricingPanel } from '@/features/model-pricing/model-pricing-panel'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
 
 import { handleBatchEnableModels, handleBatchDisableModels } from '../lib'
@@ -50,6 +61,8 @@ export function DataTableBulkActions<TData>({
   const [vendorOperation, setVendorOperation] =
     useState<VendorOperation | null>(null)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
+  const canPrice = useCanEditModelPricing()
+  const [batchNames, setBatchNames] = useState<string[]>([])
 
   const selectedRows = table.getFilteredSelectedRowModel().rows
   const selectedIds = selectedRows.reduce<number[]>((ids, row) => {
@@ -100,6 +113,20 @@ export function DataTableBulkActions<TData>({
         />
       )}
       <BulkActionsToolbar table={table} entityName='model'>
+        {canPrice && (
+          <Button
+            variant='outline'
+            size='icon'
+            className='size-8'
+            title={t('Edit selected prices')}
+            aria-label={t('Edit selected prices')}
+            onClick={() =>
+              setBatchNames(selectedModels.map((model) => model.model_name))
+            }
+          >
+            <Tags />
+          </Button>
+        )}
         {hasMissingMetadata && (
           <Tooltip>
             <TooltipTrigger
@@ -267,6 +294,34 @@ export function DataTableBulkActions<TData>({
           </TooltipContent>
         </Tooltip>
       </BulkActionsToolbar>
+      {canPrice && batchNames.length > 0 && (
+        <Dialog
+          open
+          onOpenChange={(open) => {
+            if (!open) setBatchNames([])
+          }}
+          title={t('Edit selected prices')}
+          description={t(
+            'Use the first model as a template. Saving replaces prices for the selected models ({{total}}) and preserves plugin overrides.',
+            { total: batchNames.length }
+          )}
+          contentClassName='sm:max-w-4xl'
+          contentHeight='min(75vh, 800px)'
+          bodyClassName='flex h-full flex-col'
+        >
+          <p className='text-muted-foreground max-h-20 shrink-0 overflow-y-auto text-sm break-all'>
+            {batchNames.join(', ')}
+          </p>
+          <ModelPricingPanel
+            modelName={batchNames[0]}
+            batchNames={batchNames}
+            onSaved={() => {
+              setBatchNames([])
+              handleClearSelection()
+            }}
+          />
+        </Dialog>
+      )}
 
       {showDeleteConfirm && (
         <ModelDeleteDialog

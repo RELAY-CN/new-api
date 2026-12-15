@@ -627,6 +627,41 @@ func validateModelPricing(name string, values, previous PricingValues) error {
 	return nil
 }
 
+// FillMissingModelPricing 在与手动改价相同的事务锁内判断空白，保留免费、别名、内置和插件定价。
+func FillMissingModelPricing(presets map[string]PricingValues) (int, error) {
+	if len(presets) == 0 {
+		return 0, nil
+	}
+	count := 0
+	noChanges := errors.New("no missing model prices")
+	err := mutateModelPricingOptions(func(_ *gorm.DB, values map[string]map[string]any) error {
+		for name, pricing := range presets {
+			if _, builtin := billing_setting.GetBuiltinBillingExpr(name); builtin || len(modelPricingValues(values, name)) != 0 {
+				continue
+			}
+			if alias := ratio_setting.FormatMatchingModelName(name); alias != name && len(modelPricingValues(values, alias)) != 0 {
+				continue
+			}
+			if err := validateModelPricing(name, pricing, nil); err != nil {
+				return err
+			}
+			replaceModelPricing(values, name, pricing)
+			count++
+		}
+		if count == 0 {
+			return noChanges
+		}
+		return nil
+	})
+	if errors.Is(err, noChanges) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
 func UpdateModelPricing(changes []ModelPricingChange) error {
 	if len(changes) == 0 {
 		return errors.New("select model pricing changes before saving")
@@ -713,17 +748,23 @@ func mutateModelPricingOptions(mutate func(*gorm.DB, map[string]map[string]any) 
 		if len(duplicated) > 0 {
 			common.SysError(common.LogText("options table has duplicate pricing keys [%s]; the table is missing a primary key", strings.Join(duplicated, ", ")))
 		}
-		defaults := defaultPricingMaps()
 		for _, key := range modelPricingOptionKeys {
 			if existing[key] {
 				continue
 			}
-			encoded, err := common.Marshal(defaults[key])
+			encoded, err := common.Marshal(values[key])
 			if err != nil {
 				return err
 			}
 			row := Option{Key: key, Value: string(encoded)}
 			if err := tx.Clauses(clause.OnConflict{DoNothing: true}).Create(&row).Error; err != nil {
+				return err
+			}
+		}
+		if len(existing) < len(modelPricingOptionKeys) {
+			// 首次创建可能由另一实例先写入。重新锁定实际值，避免用默认值覆盖已保存的价格。
+			values, _, _, err = readModelPricingMaps(lockForUpdate(tx))
+			if err != nil {
 				return err
 			}
 		}

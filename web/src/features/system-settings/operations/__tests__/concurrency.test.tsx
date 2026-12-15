@@ -17,25 +17,28 @@ let reservation = 2
 
 beforeEach(() => {
   reservation = 2
-  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
-    data: {
-      success: true,
-      data:
-        url === '/api/concurrency/status'
-          ? { active: 1, capacity: 10 }
-          : {
-              total: 1,
-              items: [
-                {
-                  id: 1,
-                  username: 'alice',
-                  max_concurrency: 5,
-                  reserved_concurrency: reservation,
-                },
-              ],
-            },
-    },
-  }))
+  vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/concurrency/status') {
+      return { data: { success: true, data: { active: 1, capacity: 10 } } }
+    }
+    if (url === '/api/user/concurrency') {
+      return {
+        data: {
+          success: true,
+          data: { 1: { current_concurrency: 1, max_concurrency: 5 } },
+        },
+      }
+    }
+    const items = [
+      {
+        id: 1,
+        username: 'alice',
+        max_concurrency: 5,
+        reserved_concurrency: reservation,
+      },
+    ]
+    return { data: { success: true, data: { total: 1, items } } }
+  })
   vi.spyOn(api, 'put').mockResolvedValue({ data: { success: true } })
 })
 
@@ -55,6 +58,7 @@ function renderSettings() {
 
 test('capacity stays editable when parent renders with unchanged saved values', async () => {
   const { rerender, view } = renderSettings()
+  expect(await screen.findByText('1 / 5')).toBeInTheDocument()
   const capacity = await screen.findByRole('spinbutton', {
     name: 'Global capacity',
   })

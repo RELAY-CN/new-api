@@ -549,6 +549,36 @@ func TestStreamScannerHandler_StreamStatus_HandlerDone(t *testing.T) {
 	assert.False(t, info.StreamStatus.HasErrors())
 }
 
+func TestResponsesHeartbeatDoesNotExtendStreamTimeout(t *testing.T) {
+	old := constant.StreamingTimeout
+	constant.StreamingTimeout = 1
+	defer func() { constant.StreamingTimeout = old }()
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{}, RelayFormat: types.RelayFormatOpenAIResponses}
+	reader, writer := io.Pipe()
+	go func() {
+		defer writer.Close()
+		heartbeat := time.NewTicker(100 * time.Millisecond)
+		defer heartbeat.Stop()
+		deadline := time.NewTimer(2 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case <-deadline.C:
+				return
+			case <-heartbeat.C:
+				if _, err := io.WriteString(writer, ": keep-alive\n\ndata: \n\n"); err != nil {
+					return
+				}
+			}
+		}
+	}()
+	StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
+	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	assert.Zero(t, info.ReceivedResponseCount)
+}
+
 func TestStreamScannerHandler_StreamStatus_Timeout(t *testing.T) {
 	// Not parallel: modifies global constant.StreamingTimeout
 	oldTimeout := constant.StreamingTimeout

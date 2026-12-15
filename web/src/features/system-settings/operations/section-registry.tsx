@@ -20,13 +20,13 @@ import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
 import { WorkerSettingsSection } from '../integrations/worker-settings-section'
+import { DatabaseMaintenanceSection } from '../maintenance/database-maintenance-section'
 import { LogSettingsSection } from '../maintenance/log-settings-section'
 import { PerformanceSection } from '../maintenance/performance-section'
 import { UpdateCheckerSection } from '../maintenance/update-checker-section'
-import { DatabaseMaintenanceSection } from '../maintenance/database-maintenance-section'
-import { ConcurrencySection } from './concurrency-section'
 import type { OperationsSettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
+import { ConcurrencySection } from './concurrency-section'
 
 const OPERATIONS_SECTIONS = [
   {
@@ -38,6 +38,8 @@ const OPERATIONS_SECTIONS = [
           DefaultCollapseSidebar: settings.DefaultCollapseSidebar,
           DemoSiteEnabled: settings.DemoSiteEnabled,
           SelfUseModeEnabled: settings.SelfUseModeEnabled,
+          ModelSyncIntervalHours:
+            settings['system_task_setting.model_sync_interval_hours'] ?? 0,
         }}
       />
     ),

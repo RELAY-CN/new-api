@@ -26,8 +26,11 @@ import {
   FormControl,
   FormDescription,
   FormField,
+  FormItem,
   FormLabel,
+  FormMessage,
 } from '@/components/ui/form'
+import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 
 import {
@@ -39,11 +42,13 @@ import { SettingsPageFormActions } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { useUpdateOption } from '../hooks/use-update-option'
+import { safeNumberFieldProps } from '../utils/numeric-field'
 
 const behaviorSchema = z.object({
   DefaultCollapseSidebar: z.boolean(),
   DemoSiteEnabled: z.boolean(),
   SelfUseModeEnabled: z.boolean(),
+  ModelSyncIntervalHours: z.number().int().min(0).max(8760),
 })
 
 type BehaviorFormValues = z.infer<typeof behaviorSchema>
@@ -71,7 +76,13 @@ export function SystemBehaviorSection({
     )
 
     for (const [key, value] of updates) {
-      await updateOption.mutateAsync({ key, value })
+      await updateOption.mutateAsync({
+        key:
+          key === 'ModelSyncIntervalHours'
+            ? 'system_task_setting.model_sync_interval_hours'
+            : key,
+        value,
+      })
     }
   }
 
@@ -143,6 +154,30 @@ export function SystemBehaviorSection({
                   />
                 </FormControl>
               </SettingsSwitchItem>
+            )}
+          />
+          <FormField
+            control={form.control}
+            name='ModelSyncIntervalHours'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Model sync interval (hours)')}</FormLabel>
+                <FormControl>
+                  <Input
+                    type='number'
+                    min={0}
+                    max={8760}
+                    step={1}
+                    {...safeNumberFieldProps(field)}
+                  />
+                </FormControl>
+                <FormDescription>
+                  {t(
+                    'Set to 0 to disable. For enabled channel models, create missing metadata and fill empty prices from the official preset. Existing values, including zero prices, are preserved.'
+                  )}
+                </FormDescription>
+                <FormMessage />
+              </FormItem>
             )}
           />
         </SettingsForm>

@@ -1,6 +1,7 @@
 package router
 
 import (
+	"bufio"
 	"bytes"
 	"crypto/sha256"
 	"encoding/base64"
@@ -24,6 +25,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/controller"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -233,6 +235,67 @@ var volatileReplyFields = regexp.MustCompile(`"(id|created|created_at|response_i
 
 func normalizedReply(text string) string {
 	return volatileReplyFields.ReplaceAllString(text, `"$1":0`)
+}
+
+func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
+	h := newRelayHarness(t)
+	h.install(t, h.newChannel(constant.ChannelTypeSub2API, relayTestToken))
+	_, err := model.UpdateUserConcurrency(h.userID, common.GetPointer(3), nil)
+	require.NoError(t, err)
+	require.NoError(t, service.RebuildUserConcurrencyReservations())
+	finish := make(chan struct{})
+	defer func() { close(finish); h.waitIdle(t) }()
+	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
+		w.(http.Flusher).Flush()
+		<-finish
+		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n")
+	}
+	client := &http.Client{Timeout: 10 * time.Second}
+	// 前三条流都收到正文且尚未结束时，第四个请求才应被拒绝。
+	for i := range 4 {
+		req, err := http.NewRequest(http.MethodPost, h.gateway.URL+"/v1/responses", strings.NewReader(`{"model":"`+relayTestModel+`","input":"hello","stream":true}`))
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		req.Header.Set("Content-Type", "application/json")
+		res, err := client.Do(req)
+		require.NoError(t, err, "request %d", i+1)
+		defer res.Body.Close()
+		if i == 3 {
+			require.Equal(t, http.StatusTooManyRequests, res.StatusCode)
+			break
+		}
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		scanner := bufio.NewScanner(res.Body)
+		for scanner.Scan() && !strings.Contains(scanner.Text(), "hello") {
+		}
+		require.NoError(t, scanner.Err())
+		require.Contains(t, scanner.Text(), "hello")
+	}
+	assert.Len(t, h.upstream.captured(), 3)
+
+	id := strconv.Itoa(h.userID)
+	for _, tc := range []struct {
+		handler   gin.HandlerFunc
+		ids, path string
+		status    int
+	}{
+		{controller.GetSelfConcurrency, "9999", "data", http.StatusOK},
+		{controller.GetUsersConcurrency, id + ",9999", "data." + id, http.StatusOK},
+		{controller.GetUsersConcurrency, "0", "", http.StatusBadRequest},
+		{controller.GetUsersConcurrency, strings.Repeat("1,", 100) + "1", "", http.StatusBadRequest},
+	} {
+		rec := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodGet, "/?ids="+tc.ids, nil)
+		c.Set("id", h.userID)
+		tc.handler(c)
+		require.Equal(t, tc.status, rec.Code)
+		if tc.status == http.StatusOK {
+			assert.JSONEq(t, `{"current_concurrency":3,"max_concurrency":3}`, gjson.Get(rec.Body.String(), tc.path).Raw)
+		}
+	}
 }
 
 // A relay-only plugin is an Advanced Custom channel under another name: the

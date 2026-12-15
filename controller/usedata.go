@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -26,6 +27,28 @@ func parseFlowQuotaTimeRange(c *gin.Context) (int64, int64, bool) {
 		return 0, 0, false
 	}
 	return startTimestamp, endTimestamp, true
+}
+
+func GetTokenListPrice(c *gin.Context) {
+	start, end, ok := parseFlowQuotaTimeRange(c)
+	if !ok {
+		return
+	}
+	group := c.Query("group_by")
+	if group != "" && group != "user" && group != "model" {
+		common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if _, err := limitLogTimeRange(start, end); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	result, err := service.TokenListPrice(c.Request.Context(), start, end, group)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	common.ApiSuccess(c, result)
 }
 
 func GetAllQuotaDates(c *gin.Context) {

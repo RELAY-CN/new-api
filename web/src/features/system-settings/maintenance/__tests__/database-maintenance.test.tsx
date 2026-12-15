@@ -56,6 +56,8 @@ test('an empty channel table can reset its sequence and incomplete maintenance r
       <DatabaseMaintenanceSection />
     </QueryClientProvider>
   )
+  expect(api.get).not.toHaveBeenCalled()
+  await user.click(screen.getByRole('button', { name: 'Preview' }))
   await user.click(await screen.findByRole('button', { name: 'Apply changes' }))
   await user.click(
     within(await screen.findByRole('alertdialog')).getByRole('button', {

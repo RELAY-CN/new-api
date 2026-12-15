@@ -9,7 +9,6 @@ import {
   type StaticDataTableColumn,
 } from '@/components/data-table'
 import { ErrorState } from '@/components/error-state'
-import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
@@ -26,10 +25,15 @@ export function DatabaseMaintenanceSection() {
   const locale = toIntlLocale(i18n.resolvedLanguage || i18n.language)
   const queryClient = useQueryClient()
   const [confirmOpen, setConfirmOpen] = useState(false)
+  const [previewRequested, setPreviewRequested] = useState(false)
   const previewQuery = useQuery({
     queryKey: ['channel-id-reorder-preview'],
-    queryFn: async () =>
-      requireServerSuccess(await getChannelIDReorderPreview()).data,
+    enabled: previewRequested,
+    refetchOnWindowFocus: false,
+    gcTime: 0,
+    retry: false,
+    queryFn: async ({ signal }) =>
+      requireServerSuccess(await getChannelIDReorderPreview(signal)).data,
   })
   const reorderMutation = useMutation({
     mutationFn: async () =>
@@ -45,8 +49,7 @@ export function DatabaseMaintenanceSection() {
       handleServerError(error, t('Failed to reorder channel IDs')),
   })
 
-  if (previewQuery.isPending) return <LoadingState />
-  if (previewQuery.isError || !previewQuery.data) {
+  if (previewQuery.isError) {
     return (
       <ErrorState
         title={t('Failed to load database maintenance')}
@@ -76,76 +79,94 @@ export function DatabaseMaintenanceSection() {
         )}
         className='shadow-none'
       >
-        <div className='flex flex-wrap items-center gap-3'>
-          <span className='text-muted-foreground text-sm'>
-            {t('Channels')}: {formatNumber(preview.channel_count, locale)} ·{' '}
-            {t('Changes')}: {formatNumber(preview.changes.length, locale)}
-          </span>
+        {!preview ? (
           <Button
             variant='outline'
-            onClick={() => void previewQuery.refetch()}
             disabled={previewQuery.isFetching}
+            onClick={() => setPreviewRequested(true)}
           >
-            {t('Preview again')}
+            {previewQuery.isFetching ? t('Loading') : t('Preview')}
           </Button>
-          <Button
-            variant='destructive'
-            onClick={() => setConfirmOpen(true)}
-            disabled={!preview.can_execute || reorderMutation.isPending}
-          >
-            {t('Apply changes')}
-          </Button>
-        </div>
+        ) : (
+          <>
+            <div className='flex flex-wrap items-center gap-3'>
+              <span className='text-muted-foreground text-sm'>
+                {t('Channels')}: {formatNumber(preview.channel_count, locale)} ·{' '}
+                {t('Changes')}: {formatNumber(preview.changes.length, locale)}
+              </span>
+              <Button
+                variant='outline'
+                onClick={() => void previewQuery.refetch()}
+                disabled={previewQuery.isFetching}
+              >
+                {t('Preview again')}
+              </Button>
+              <Button
+                variant='destructive'
+                onClick={() => setConfirmOpen(true)}
+                disabled={
+                  !preview.can_execute ||
+                  previewQuery.isFetching ||
+                  reorderMutation.isPending
+                }
+              >
+                {t('Apply changes')}
+              </Button>
+            </div>
 
-        {reorderMutation.data && !reorderMutation.data.completed && (
-          <div
-            role='alert'
-            className='text-destructive mt-4 rounded-md border p-3 text-sm'
-          >
-            <p>
-              {t(
-                'Channel IDs were migrated, but maintenance is incomplete. Keep traffic stopped and retry after resolving the error.'
-              )}
-            </p>
-            <p>
-              {reorderMutation.data.sequence_error ||
-                reorderMutation.data.completion_error}
-            </p>
-          </div>
-        )}
+            {reorderMutation.data && !reorderMutation.data.completed && (
+              <div
+                role='alert'
+                className='text-destructive mt-4 rounded-md border p-3 text-sm'
+              >
+                <p>
+                  {t(
+                    'Channel IDs were migrated, but maintenance is incomplete. Keep traffic stopped and retry after resolving the error.'
+                  )}
+                </p>
+                <p>
+                  {reorderMutation.data.sequence_error ||
+                    reorderMutation.data.completion_error}
+                </p>
+              </div>
+            )}
 
-        {preview.blockers.length > 0 && (
-          <div className='text-destructive mt-4 rounded-md border p-3 text-sm'>
-            <p className='font-medium'>{t('Operation blocked')}</p>
-            <ul className='mt-2 list-disc space-y-1 pl-5'>
-              {preview.blockers.map((blocker) => (
-                <li key={blocker}>{t(blocker)}</li>
-              ))}
-            </ul>
-          </div>
-        )}
+            {preview.blockers.length > 0 && (
+              <div className='text-destructive mt-4 rounded-md border p-3 text-sm'>
+                <p className='font-medium'>{t('Operation blocked')}</p>
+                <ul className='mt-2 list-disc space-y-1 pl-5'>
+                  {preview.blockers.map((blocker) => (
+                    <li key={blocker}>{t(blocker)}</li>
+                  ))}
+                </ul>
+              </div>
+            )}
 
-        <StaticDataTable
-          className='mt-4'
-          data={preview.changes}
-          columns={changeColumns}
-          getRowKey={(row) => `${row.old_id}-${row.new_id}`}
-          emptyContent={t('No changes')}
-          tableProps={{ 'aria-label': t('Channel ID changes') }}
-        />
-
-        {preview.issues.length > 0 && (
-          <div className='mt-4'>
-            <p className='text-destructive mb-2 text-sm font-medium'>
-              {t('Historical references without a mapping')}
-            </p>
             <StaticDataTable
-              data={preview.issues}
-              columns={issueColumns}
-              getRowKey={(row, index) => `${row.table}-${row.row_id}-${index}`}
-              tableProps={{ 'aria-label': t('Historical references') }}
+              className='mt-4'
+              data={preview.changes}
+              columns={changeColumns}
+              getRowKey={(row) => `${row.old_id}-${row.new_id}`}
+              emptyContent={t('No changes')}
+              tableProps={{ 'aria-label': t('Channel ID changes') }}
             />
-          </div>
+
+            {preview.issues.length > 0 && (
+              <div className='mt-4'>
+                <p className='text-destructive mb-2 text-sm font-medium'>
+                  {t('Historical references without a mapping')}
+                </p>
+                <StaticDataTable
+                  data={preview.issues}
+                  columns={issueColumns}
+                  getRowKey={(row, index) =>
+                    `${row.table}-${row.row_id}-${index}`
+                  }
+                  tableProps={{ 'aria-label': t('Historical references') }}
+                />
+              </div>
+            )}
+          </>
         )}
       </SettingsCard>
 

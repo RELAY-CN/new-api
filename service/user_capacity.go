@@ -400,6 +400,57 @@ func RebuildUserConcurrencyReservations() error {
 	return publishConcurrencyConfig.Run(ctx, common.RDB, []string{sharedConcurrencyConfigKey, sharedConcurrencyReservationsKey, sharedConcurrencyLimitsKey}, args...).Err()
 }
 
+type UserConcurrencyStatus struct {
+	Current int `json:"current_concurrency"`
+	Maximum int `json:"max_concurrency"`
+}
+
+// GetUserConcurrencyStatus 与准入共用同一份上限和租约。整页使用一次 Redis 脚本，只统计未过期的名额。
+func GetUserConcurrencyStatus(ctx context.Context, ids []int) (map[int]UserConcurrencyStatus, error) {
+	result := make(map[int]UserConcurrencyStatus, len(ids))
+	if len(ids) == 0 {
+		return result, nil
+	}
+	if err := ensureConcurrencyConfig(); err != nil {
+		return nil, err
+	}
+	if !common.RedisEnabled {
+		globalConcurrencyState.Lock()
+		defer globalConcurrencyState.Unlock()
+		for _, id := range ids {
+			owner := strconv.Itoa(id)
+			result[id] = UserConcurrencyStatus{Current: globalConcurrencyState.users[owner], Maximum: globalConcurrencyState.limits[owner]}
+		}
+		return result, nil
+	}
+	keys := []string{sharedConcurrencyLimitsKey}
+	args := make([]any, len(ids))
+	for i, id := range ids {
+		keys = append(keys, sharedConcurrencyUserKey(strconv.Itoa(id)))
+		args[i] = id
+	}
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	values, err := readUserConcurrency.Run(ctx, common.RDB, keys, args...).Int64Slice()
+	if err != nil {
+		return nil, err
+	}
+	for i, id := range ids {
+		result[id] = UserConcurrencyStatus{Current: int(values[2*i]), Maximum: int(values[2*i+1])}
+	}
+	return result, nil
+}
+
+var readUserConcurrency = redis.NewScript(`
+local t = redis.call('TIME')
+local now = '(' .. (t[1] * 1000 + math.floor(t[2] / 1000))
+local values = {}
+for i, id in ipairs(ARGV) do
+  values[#values+1] = redis.call('ZCOUNT', KEYS[i+1], now, '+inf')
+  values[#values+1] = tonumber(redis.call('HGET', KEYS[1], id) or '0')
+end
+return values`)
+
 // GetConcurrencyStatus 返回共享池当前的观测值，供管理页面展示。
 func GetConcurrencyStatus() (active, capacity int, err error) {
 	if err = ensureConcurrencyConfig(); err != nil {

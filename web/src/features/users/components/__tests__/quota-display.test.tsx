@@ -24,11 +24,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import {
-  flexRender,
-  getCoreRowModel,
-  useReactTable,
-} from '@tanstack/react-table'
+import { flexRender } from '@tanstack/react-table'
 import {
   act,
   cleanup,
@@ -42,6 +38,7 @@ import { createInstance } from 'i18next'
 import { I18nextProvider } from 'react-i18next'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 
+import { useDataTable } from '@/components/data-table'
 import { TooltipProvider } from '@/components/ui/tooltip'
 import zh from '@/i18n/locales/zh.json'
 import { api } from '@/lib/api'
@@ -71,7 +68,7 @@ function QuotaTable(props: { remaining: number; used: number }) {
       column.id ?? ('accessorKey' in column ? String(column.accessorKey) : '')
     )
   )
-  const table = useReactTable({
+  const { table } = useDataTable({
     columns,
     data: [
       {
@@ -86,7 +83,6 @@ function QuotaTable(props: { remaining: number; used: number }) {
         group: 'default',
       } as User,
     ],
-    getCoreRowModel: getCoreRowModel(),
   })
   return (
     <table>
@@ -282,13 +278,20 @@ async function renderUsersList(emptyInvitation = false) {
       },
     },
   }
-  const get = vi
-    .spyOn(api, 'get')
-    .mockImplementation(async (url) =>
-      url === '/api/group/'
-        ? { data: { success: true, data: ['default'] } }
-        : usersResponse
-    )
+  const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/group/') {
+      return { data: { success: true, data: ['default'] } }
+    }
+    if (url === '/api/user/concurrency') {
+      return {
+        data: {
+          success: true,
+          data: { 2: { current_concurrency: 2, max_concurrency: 3 } },
+        },
+      }
+    }
+    return usersResponse
+  })
   const root = createRootRoute()
   const auth = createRoute({ getParentRoute: () => root, id: '_authenticated' })
   const users = createRoute({
@@ -313,11 +316,15 @@ async function renderUsersList(emptyInvitation = false) {
     </I18nextProvider>
   )
   await screen.findByText('long-user-name-for-table-layout')
+  await screen.findByText('2 / 3')
   return get
 }
 
 it('sends balance sorting to the server and keeps invitation details on two lines', async () => {
   const get = await renderUsersList()
+  expect(get).toHaveBeenCalledWith('/api/user/concurrency', {
+    params: { ids: '2' },
+  })
   expect(
     screen.getByRole('columnheader', { name: 'User Group' })
   ).toBeInTheDocument()

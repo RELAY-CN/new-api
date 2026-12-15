@@ -17,6 +17,7 @@ import { LoadingState } from '@/components/loading-state'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
+import { useUserConcurrency } from '@/hooks/use-user-concurrency'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatNumber } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -103,6 +104,8 @@ export function ConcurrencySection(props: Props) {
     }
   }
 
+  const rows = usersQuery.data?.items ?? []
+  const concurrency = useUserConcurrency(rows.map((user) => user.id))
   if (statusQuery.isPending || usersQuery.isPending) return <LoadingState />
   if (statusQuery.isError || usersQuery.isError) {
     return (
@@ -117,18 +120,14 @@ export function ConcurrencySection(props: Props) {
   }
 
   const status = statusQuery.data
-  const rows = usersQuery.data?.items ?? []
   const totalPages = Math.max(1, Math.ceil((usersQuery.data?.total ?? 0) / 20))
   const columns: StaticDataTableColumn<ConcurrencyUser>[] = [
     { id: 'id', header: t('User ID'), cell: (row) => row.id },
     { id: 'username', header: t('Username'), cell: (row) => row.username },
     {
       id: 'max',
-      header: t('Maximum concurrency'),
-      cell: (row) =>
-        row.max_concurrency
-          ? formatNumber(row.max_concurrency, locale)
-          : t('Unlimited'),
+      header: t('Concurrency'),
+      cell: (row) => concurrency[row.id] ?? '—',
     },
     {
       id: 'reserved',

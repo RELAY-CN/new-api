@@ -58,9 +58,12 @@ export async function getConcurrencyStatus() {
 }
 
 export async function getConcurrencyUsers(keyword: string, page: number) {
-  const res = await api.get<ConcurrencyUsersResponse>('/api/concurrency/users', {
-    params: { keyword, p: page, page_size: 20 },
-  })
+  const res = await api.get<ConcurrencyUsersResponse>(
+    '/api/concurrency/users',
+    {
+      params: { keyword, p: page, page_size: 20 },
+    }
+  )
   return res.data
 }
 
@@ -76,12 +79,12 @@ export async function updateConcurrencyUser(
   return res.data
 }
 
-export async function getChannelIDReorderPreview() {
+export async function getChannelIDReorderPreview(signal: AbortSignal) {
   const res = await api.get<{
     success: boolean
     message: string
     data: ChannelIDReorderPreview
-  }>('/api/maintenance/channel-ids/preview')
+  }>('/api/maintenance/channel-ids/preview', { signal })
   return res.data
 }
 

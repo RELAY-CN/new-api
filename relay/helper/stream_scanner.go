@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
@@ -326,12 +327,15 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			default:
 			}
 
-			ticker.Reset(streamingTimeout)
 			data := scanner.Text()
 			logger.LogDebug(c, "stream scanner data: %s", data)
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
+			// Responses 排队时上游可能只发送 SSE 注释或空行，不能无限续占并发名额。
+			if info.RelayFormat != types.RelayFormatOpenAIResponses || (hasDataPrefix && data != "") {
+				ticker.Reset(streamingTimeout)
+			}
 			if !hasDataPrefix && data != "[DONE]" {
 				field, _, _ := strings.Cut(data, ":")
 				sseField := field == "" || field == "event" || field == "id" || field == "retry"

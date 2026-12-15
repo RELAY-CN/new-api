@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"fmt"
 	"net/url"
 	"os"
@@ -109,7 +110,7 @@ func TestChannelIDMaintenanceDatabaseMatrix(t *testing.T) {
 			db := useMaintenanceDatabase(t, dialect)
 			t.Setenv("CHANNEL_ID_MAINTENANCE_MODE", "true")
 			LOG_DB = db.Session(&gorm.Session{NewDB: true})
-			blocked, err := PreviewChannelIDReorder()
+			blocked, err := PreviewChannelIDReorder(t.Context())
 			require.NoError(t, err)
 			assert.False(t, blocked.CanExecute)
 			assert.NotEmpty(t, blocked.Blockers)
@@ -145,7 +146,11 @@ func TestChannelIDMaintenanceDatabaseMatrix(t *testing.T) {
 			require.NoError(t, CheckChannelIDMaintenanceBarrier(), "回滚不能阻止普通节点启动")
 			t.Setenv("CHANNEL_ID_MAINTENANCE_MODE", "true")
 			require.NoError(t, db.Model(&Log{}).Where("id = ?", logs[0].Id).Update("other", logs[0].Other).Error)
-			preview, err := PreviewChannelIDReorder()
+			canceled, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err = PreviewChannelIDReorder(canceled)
+			require.ErrorIs(t, err, context.Canceled)
+			preview, err := PreviewChannelIDReorder(t.Context())
 			require.NoError(t, err)
 			require.True(t, preview.CanExecute, "%+v", preview)
 			assert.Equal(t, 2, preview.ChannelCount)

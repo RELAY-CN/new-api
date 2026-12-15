@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -43,7 +43,7 @@ import {
   useCanEditModelPricing,
   useModelPricing,
   useSaveModelPricing,
-  type ModelPricingEntry,
+  type ModelPricingConfig,
 } from './api'
 import {
   getSitePricingCurrency,
@@ -52,19 +52,63 @@ import {
 } from './currency'
 import { modelPricingDisplay, pricingFromDraft, pricingRow } from './pricing'
 
-export function ModelPricingPanel(props: {
+type ModelPricingPanelProps = {
   modelName: string
+  batchNames?: string[]
+  onSaved?: () => void
   onDirtyChange?: (dirty: boolean) => void
-}) {
+}
+
+export function ModelPricingPanel(props: ModelPricingPanelProps) {
+  const { t } = useTranslation()
+  const canEdit = useCanEditModelPricing()
+  const query = useModelPricing(
+    props.batchNames ?? [props.modelName],
+    Boolean(props.modelName)
+  )
+  if (!canEdit) {
+    return (
+      <div className='text-muted-foreground p-6 text-sm'>
+        {t('Model pricing is managed by a super administrator.')}
+      </div>
+    )
+  }
+  if (query.isError && !query.data) {
+    return (
+      <ErrorState
+        description={query.error.message}
+        onRetry={() => void query.refetch()}
+      />
+    )
+  }
+  if (!query.data) return <LoadingState />
+  return (
+    <ModelPricingForm
+      key={props.modelName}
+      {...props}
+      initial={query.data}
+      refetch={query.refetch}
+    />
+  )
+}
+
+function ModelPricingForm(
+  props: ModelPricingPanelProps & {
+    initial: ModelPricingConfig
+    refetch: ReturnType<typeof useModelPricing>['refetch']
+  }
+) {
   const { t } = useTranslation()
   const currencyConfig = useSystemConfigStore((state) => state.config.currency)
   const currencyPreference = usePricingPreferencesStore(
     (state) => state.currency
   )
-  const canEdit = useCanEditModelPricing()
-  const query = useModelPricing([props.modelName], Boolean(props.modelName))
   const save = useSaveModelPricing()
-  const [entry, setEntry] = useState<ModelPricingEntry | null>(null)
+  // 编辑期间冻结整批版本，避免后台刷新掩盖其他管理员的并发改动。
+  const [snapshot, setSnapshot] = useState(props.initial)
+  const entry = snapshot.entries.find(
+    (item) => item.model_name === props.modelName
+  )
   const [resetOpen, setResetOpen] = useState(false)
   const editor = useRef<ModelPricingEditorPanelHandle>(null)
   const editData = useMemo(() => {
@@ -78,57 +122,64 @@ export function ModelPricingPanel(props: {
     return pricingRow(entry.model_name, values)
   }, [entry])
 
-  useEffect(() => {
-    const loaded = query.data?.entries.find(
-      (item) => item.model_name === props.modelName
-    )
-    if (loaded && (!entry || entry.model_name !== props.modelName)) {
-      setEntry(loaded)
-    }
-  }, [query.data, entry, props.modelName])
+  const reload = async () => {
+    const refreshed = await props.refetch({ throwOnError: true })
+    if (refreshed.data) setSnapshot(refreshed.data)
+    save.reset()
+  }
 
   const persist = async (reset = false) => {
     if (!entry) return
     try {
       const draft = reset ? null : await editor.current?.commitDraft()
       if (!reset && !draft) return
-      await save.mutateAsync([
-        {
-          model_name: entry.model_name,
-          expected_version: entry.version,
-          pricing: draft ? pricingFromDraft(draft) : {},
-          reset,
-        },
-      ])
-      const refreshed = await query.refetch()
-      setEntry(
-        refreshed.data?.entries.find(
-          (item) => item.model_name === props.modelName
-        ) ?? null
-      )
+      const pricing = draft ? pricingFromDraft(draft) : {}
+      if (props.batchNames) {
+        const selected = new Set(props.batchNames)
+        const targets = snapshot.entries.filter((item) =>
+          selected.has(item.model_name)
+        )
+        if (targets.length !== selected.size) {
+          throw new Error(t('Failed to load model pricing'))
+        }
+        await save.mutateAsync(
+          targets.map((item) => ({
+            model_name: item.model_name,
+            expected_version: item.version,
+            pricing: {
+              ...pricing,
+              'billing_setting.plugin_billing_expr':
+                item.configured['billing_setting.plugin_billing_expr'],
+            },
+          }))
+        )
+      } else {
+        await save.mutateAsync([
+          {
+            model_name: entry.model_name,
+            expected_version: entry.version,
+            pricing,
+            reset,
+          },
+        ])
+      }
+      if (!props.onSaved) await reload()
       setResetOpen(false)
       toast.success(t('Model pricing saved'))
+      props.onSaved?.()
     } catch (error) {
       handleServerError(error)
     }
   }
 
-  if (!canEdit) {
-    return (
-      <div className='text-muted-foreground p-6 text-sm'>
-        {t('Model pricing is managed by a super administrator.')}
-      </div>
-    )
-  }
-  if (query.isError) {
+  if (!editData || !entry) {
     return (
       <ErrorState
-        description={query.error.message}
-        onRetry={() => void query.refetch()}
+        description={t('Failed to load model pricing')}
+        onRetry={() => void reload().catch(handleServerError)}
       />
     )
   }
-  if (!editData || !entry) return <LoadingState />
   const effectivePricing = modelPricingDisplay(entry)
   const siteCurrency = getSitePricingCurrency(currencyConfig)
   const currency =
@@ -164,7 +215,7 @@ export function ModelPricingPanel(props: {
         ref={editor}
         editData={editData}
         usageSchema={entry.usage_schema}
-        pluginVariants={entry.plugin_variants}
+        pluginVariants={props.batchNames ? undefined : entry.plugin_variants}
         onDirtyChange={props.onDirtyChange}
         onSave={() => persist()}
         isSaving={save.isPending}
@@ -179,14 +230,16 @@ export function ModelPricingPanel(props: {
                     : t('Using built-in or default pricing')}
                 </p>
               </div>
-              <Button
-                variant='outline'
-                size='sm'
-                onClick={() => setResetOpen(true)}
-                disabled={save.isPending}
-              >
-                {t('Restore default pricing')}
-              </Button>
+              {!props.batchNames && (
+                <Button
+                  variant='outline'
+                  size='sm'
+                  onClick={() => setResetOpen(true)}
+                  disabled={save.isPending}
+                >
+                  {t('Restore default pricing')}
+                </Button>
+              )}
             </div>
             <section
               aria-label={t('Current Billing')}
@@ -238,16 +291,7 @@ export function ModelPricingPanel(props: {
                 <Button
                   variant='outline'
                   size='sm'
-                  onClick={async () => {
-                    const refreshed = await query.refetch()
-                    const loaded = refreshed.data?.entries.find(
-                      (item) => item.model_name === props.modelName
-                    )
-                    if (loaded) {
-                      setEntry(loaded)
-                      save.reset()
-                    }
-                  }}
+                  onClick={() => void reload().catch(handleServerError)}
                 >
                   {t('Reload pricing')}
                 </Button>

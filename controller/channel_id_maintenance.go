@@ -12,7 +12,7 @@ import (
 
 // PreviewChannelIDReorder 返回渠道主键连续化的影响面和阻断原因。
 func PreviewChannelIDReorder(c *gin.Context) {
-	preview, err := model.PreviewChannelIDReorder()
+	preview, err := model.PreviewChannelIDReorder(c.Request.Context())
 	if err != nil {
 		common.ApiError(c, err)
 		return

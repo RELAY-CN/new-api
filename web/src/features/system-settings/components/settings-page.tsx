@@ -35,6 +35,7 @@ type SettingsPageProps<
   routePath: string
   defaultSettings: TSettings
   defaultSection: TSectionId
+  sectionsWithoutOptions?: readonly TSectionId[]
   getSectionContent: (
     sectionId: TSectionId,
     settings: TSettings,
@@ -105,6 +106,7 @@ export function SettingsPage<
   routePath,
   defaultSettings,
   defaultSection,
+  sectionsWithoutOptions,
   getSectionContent,
   getSectionMeta,
   extraArgs,
@@ -112,11 +114,12 @@ export function SettingsPage<
   resolveSettings,
 }: SettingsPageProps<TSettings, TSectionId, TExtraArgs>) {
   const { t } = useTranslation()
-  const { data, isLoading, isError, refetch } = useSystemOptions()
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const params = useParams({ from: routePath as any })
   const activeSection = (params?.section ?? defaultSection) as TSectionId
   const sectionMeta = getSectionMeta(activeSection)
+  const needsOptions = !sectionsWithoutOptions?.includes(activeSection)
+  const { data, isLoading, isError, refetch } = useSystemOptions(needsOptions)
 
   const settings = useMemo(() => {
     const baseSettings = getOptionValue(
@@ -128,7 +131,7 @@ export function SettingsPage<
       : baseSettings
   }, [data?.data, defaultSettings, resolveSettings])
 
-  if (isLoading) {
+  if (needsOptions && isLoading) {
     return (
       <SettingsPageFrame title={t(sectionMeta.titleKey)}>
         <div className='text-muted-foreground flex min-h-40 items-center justify-center text-sm'>
@@ -138,7 +141,7 @@ export function SettingsPage<
     )
   }
 
-  if (isError && !data) {
+  if (needsOptions && isError && !data) {
     return (
       <SettingsPageFrame title={t(sectionMeta.titleKey)}>
         <ErrorState

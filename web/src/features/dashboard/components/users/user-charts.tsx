@@ -22,15 +22,18 @@ import { Users, Loader2 } from 'lucide-react'
 import { useEffect, useMemo, useState, useRef, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { StaticDataTable } from '@/components/data-table'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { useTheme } from '@/context/theme-provider'
 import { getUserQuotaDataByUsers } from '@/features/dashboard/api'
+import { TokenPriceTotal } from '@/features/dashboard/components/token-price-total'
 import {
   TIME_GRANULARITY_OPTIONS,
   TIME_RANGE_PRESETS,
 } from '@/features/dashboard/constants'
+import { useTokenListPrice } from '@/features/dashboard/hooks/use-token-list-price'
 import {
   getDefaultDays,
   saveGranularity,
@@ -40,6 +43,8 @@ import type {
   ProcessedUserChartData,
   UserChartsFilters,
 } from '@/features/dashboard/types'
+import { formatBillingCurrencyFromUSD } from '@/lib/currency'
+import { formatNumber } from '@/lib/format'
 import { requireServerSuccess } from '@/lib/server-error-message'
 import { getRollingDateRange, type TimeGranularity } from '@/lib/time'
 import { VCHART_OPTION } from '@/lib/vchart'
@@ -85,6 +90,14 @@ export function UserCharts(props: UserChartsProps) {
   const timeGranularity = props.filters.timeGranularity
   const selectedRange = props.filters.selectedRange
   const topUserLimit = props.filters.topUserLimit
+  const listPrice = useTokenListPrice(selectedRange, 'user')
+  const ranked = useMemo(
+    () =>
+      Object.entries(listPrice?.data?.amounts_usd ?? {})
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, topUserLimit),
+    [listPrice?.data, topUserLimit]
+  )
   const onFiltersChange = props.onFiltersChange
 
   const timeRange = useMemo(() => {
@@ -224,6 +237,39 @@ export function UserCharts(props: UserChartsProps) {
       </div>
 
       <div className='grid gap-3'>
+        {listPrice && (
+          <div className='overflow-hidden rounded-lg border'>
+            <div className='px-3 py-2 sm:px-5 sm:py-3'>
+              <TokenPriceTotal query={listPrice} />
+            </div>
+            {ranked.length > 0 && (
+              <StaticDataTable
+                className='max-h-80 overflow-auto rounded-none border-x-0 border-b-0'
+                data={ranked}
+                getRowKey={([name]) => name}
+                columns={[
+                  {
+                    id: 'rank',
+                    header: t('Rank'),
+                    cell: (_, index) => formatNumber(index + 1),
+                  },
+                  {
+                    id: 'username',
+                    header: t('Username'),
+                    cell: ([name]) => name,
+                  },
+                  {
+                    id: 'amount',
+                    header: t('Token list price (1×)'),
+                    className: 'text-right',
+                    cellClassName: 'text-right tabular-nums',
+                    cell: ([, amount]) => formatBillingCurrencyFromUSD(amount),
+                  },
+                ]}
+              />
+            )}
+          </div>
+        )}
         {USER_CHARTS.map((chart) => {
           const spec = chartData[chart.specKey]
 

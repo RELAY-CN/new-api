@@ -21,6 +21,8 @@ import { BarChart3, Trophy } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
+import { TokenPriceTotal } from '@/features/dashboard/components/token-price-total'
+import { useTokenListPrice } from '@/features/dashboard/hooks/use-token-list-price'
 import { useChartTheme } from '@/lib/use-chart-theme'
 import { VCHART_OPTION } from '@/lib/vchart'
 
@@ -50,6 +52,10 @@ type ModelsSectionProps = {
  */
 export function ModelsSection(props: ModelsSectionProps) {
   const { t } = useTranslation()
+  const listPrice = useTokenListPrice(
+    { today: 1, week: 7, month: 30, year: 365 }[props.period],
+    'model'
+  )
   const { resolvedTheme, themeReady } = useChartTheme()
   const chartTextColor =
     resolvedTheme === 'dark'
@@ -216,6 +222,7 @@ export function ModelsSection(props: ModelsSectionProps) {
           <p className='text-muted-foreground/80 mt-0.5 text-xs'>
             {t('Compare the most popular models on the platform')}
           </p>
+          <TokenPriceTotal query={listPrice} />
         </header>
         {props.rows.length === 0 ? (
           <div className='text-muted-foreground/80 px-5 py-8 text-center text-sm'>
@@ -223,7 +230,10 @@ export function ModelsSection(props: ModelsSectionProps) {
           </div>
         ) : (
           <div className='px-5 pt-1 pb-4'>
-            <ModelLeaderboard rows={props.rows} />
+            <ModelLeaderboard
+              rows={props.rows}
+              amounts={listPrice?.data?.amounts_usd}
+            />
           </div>
         )}
       </div>

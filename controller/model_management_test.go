@@ -2,6 +2,7 @@ package controller
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -23,6 +24,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -92,6 +94,107 @@ func modelManagementDB(t *testing.T, kind, dsn string) *gorm.DB {
 		model.DB, model.LOG_DB = previousDB, previousLogDB
 	})
 	return database
+}
+
+func TestTokenListPrice(t *testing.T) {
+	quota := common.QuotaPerUnit
+	common.QuotaPerUnit = 500000
+	t.Cleanup(func() { common.QuotaPerUnit = quota })
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.Log{}, &model.SystemTask{}))
+			require.NoError(t, model.UpdateModelPricingOptions(map[string]string{
+				"billing_setting.billing_mode": `{"site-expr":"tiered_expr"}`,
+				"billing_setting.billing_expr": `{"site-expr":"p * 2 + cr * 0.5 + c * 4"}`,
+				"ModelRatio":                   `{"site-ratio":1,"site-free":0}`, "CompletionRatio": `{"site-ratio":2}`,
+			}))
+			logs := []model.Log{
+				{Type: model.LogTypeConsume, CreatedAt: 10, Username: "a", ModelName: "site-expr", PromptTokens: 1000000, CompletionTokens: 100000, Quota: 4, Other: `{"cache_tokens":200000,"group_ratio":0.1}`},
+				{Type: model.LogTypeConsume, CreatedAt: 11, Username: "b", ModelName: "site-expr", PromptTokens: 1000000, Other: `{"cache_tokens":200000,"usage_semantic":"anthropic"}`},
+				{Type: model.LogTypeConsume, CreatedAt: 11, Username: "a", ModelName: "site-ratio", PromptTokens: 1000000, CompletionTokens: 250000},
+				{Type: model.LogTypeConsume, CreatedAt: 11, Username: "c", ModelName: "site-free", PromptTokens: 1000},
+				{Type: model.LogTypeConsume, CreatedAt: 11, Username: "d", ModelName: "site-unknown", PromptTokens: 1000},
+				{Type: model.LogTypeConsume, CreatedAt: 11, Username: "b", ModelName: "site-mapped", PromptTokens: 100000, Other: `{"admin_info":{"billing_model":"site-expr"}}`},
+				{Type: model.LogTypeConsume, CreatedAt: 12, Username: "a", ModelName: "site-expr", PromptTokens: 1000000},
+				{Type: model.LogTypeError, CreatedAt: 10, Username: "a", ModelName: "site-expr", PromptTokens: 1000000},
+			}
+			require.NoError(t, db.Create(&logs).Error)
+			require.NoError(t, db.Model(&logs[2]).Update("other", nil).Error)
+			result, err := service.TokenListPrice(t.Context(), 10, 11, "user")
+			require.NoError(t, err)
+			assert.InDelta(t, 7.4, result.Total, 1e-9)
+			assert.InDelta(t, 5.1, result.Amounts["a"], 1e-9)
+			assert.InDelta(t, 2.3, result.Amounts["b"], 1e-9)
+			assert.Contains(t, result.Amounts, "c")
+			assert.Equal(t, 1, result.Skipped)
+			require.NoError(t, model.UpdateModelPricingOptions(map[string]string{"billing_setting.billing_expr": `{"site-expr":"p * 4"}`}))
+			result, err = service.TokenListPrice(t.Context(), 10, 11, "model")
+			require.NoError(t, err)
+			assert.InDelta(t, 8.8, result.Amounts["site-expr"], 1e-9)
+			assert.InDelta(t, 0.4, result.Amounts["site-mapped"], 1e-9)
+			assert.InDelta(t, 12.2, result.Total, 1e-9)
+			var original model.Log
+			require.NoError(t, db.First(&original, logs[0].Id).Error)
+			assert.Equal(t, 4, original.Quota)
+		})
+	}
+}
+
+func TestScheduledModelSync(t *testing.T) {
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.SystemTask{}))
+			setting := operation_setting.GetSystemTaskSetting()
+			before := setting.ModelSyncIntervalHours
+			t.Cleanup(func() { setting.ModelSyncIntervalHours = before })
+			handler := modelCatalogSyncHandler{}
+			assert.False(t, handler.Enabled())
+			_, err := syncModelCatalog(t.Context())
+			require.NoError(t, err)
+			require.Error(t, model.UpdateOption(operation_setting.ModelSyncIntervalKey, "-1"))
+			require.NoError(t, model.UpdateOption(operation_setting.ModelSyncIntervalKey, "24"))
+			assert.True(t, handler.Enabled())
+			require.NoError(t, db.Create(&model.Model{ModelName: "site-free", Description: "manual", Status: 1}).Error)
+			require.NoError(t, model.UpdateModelPricingOptions(map[string]string{"ModelRatio": `{"site-free":0}`}))
+			catalog := map[string]model.MetadataValues{}
+			for _, name := range []string{"site-new", "site-free", "unused"} {
+				catalog[name] = model.MetadataValues{Description: "from upstream", Status: 1}
+			}
+			prices := effectivePricingSyncData(map[string]any{
+				"billing_mode": map[string]any{"site-new": "tiered_expr"},
+				"billing_expr": map[string]any{"site-new": "p * 3 + c * 4"},
+				"model_ratio":  map[string]any{"site-free": float64(5), "unused": float64(7)},
+			})
+			ctx, cancel := context.WithCancel(t.Context())
+			cancel()
+			_, err = applyModelCatalog(ctx, []string{"site-new"}, catalog, nil, prices)
+			require.ErrorIs(t, err, context.Canceled)
+			for i := range 2 {
+				result, err := applyModelCatalog(t.Context(), []string{"site-new", "site-free"}, catalog, nil, prices)
+				require.NoError(t, err)
+				assert.Equal(t, 1-i, result["created_models"])
+				assert.Equal(t, 1-i, result["priced_models"])
+			}
+			locals, _, err := model.GetMetadataSyncState(db)
+			require.NoError(t, err)
+			require.Len(t, locals, 2)
+			assert.Equal(t, "manual", locals["site-free"].Description)
+			assert.Equal(t, "from upstream", locals["site-new"].Description)
+			snapshot, err := model.GetModelPricingSnapshot([]string{"site-free", "site-new", "unused"})
+			require.NoError(t, err)
+			assert.Equal(t, model.PricingValues{"ModelRatio": float64(0)}, snapshot.Entries[0].Configured)
+			assert.Equal(t, "p * 3 + c * 4", snapshot.Entries[1].Configured["billing_setting.billing_expr"])
+			assert.Empty(t, snapshot.Entries[2].Configured)
+		})
+	}
 }
 
 func modelManagementRequest(t *testing.T, handler gin.HandlerFunc, method, path string, body any, output any) *httptest.ResponseRecorder {

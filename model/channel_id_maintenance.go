@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -71,19 +72,20 @@ type channelIDJSONRow struct {
 	Payload string `gorm:"column:payload"`
 }
 
-func PreviewChannelIDReorder() (ChannelIDReorderPreview, error) {
+func PreviewChannelIDReorder(ctx context.Context) (ChannelIDReorderPreview, error) {
 	if err := validateChannelIDReorderDatabase(); err != nil {
 		return ChannelIDReorderPreview{
 			Changes: []ChannelIDReorderChange{}, Issues: []ChannelIDReorderIssue{},
 			Blockers: []string{err.Error()},
 		}, nil
 	}
-	preview, err := buildChannelIDReorderPreview(DB)
+	db := DB.WithContext(ctx)
+	preview, err := buildChannelIDReorderPreview(db)
 	if !ChannelIDMaintenanceMode() {
 		preview.Blockers = append(preview.Blockers, "Restart a single instance with CHANNEL_ID_MAINTENANCE_MODE=true after stopping all other instances")
 	}
 	if err == nil {
-		if checkErr := ensureNoActiveChannelIDWriters(DB); checkErr != nil {
+		if checkErr := ensureNoActiveChannelIDWriters(db); checkErr != nil {
 			preview.Blockers = append(preview.Blockers, checkErr.Error())
 		}
 	}
@@ -664,8 +666,13 @@ func rewriteChannelJSONObject(values map[string]common.RawMessage, mapping map[i
 }
 
 func rewriteChannelJSONValue(raw common.RawMessage, mapping map[int]int, path string) (common.RawMessage, bool, []ChannelIDReorderIssue, error) {
-	var object map[string]common.RawMessage
-	if err := common.Unmarshal(raw, &object); err == nil && object != nil {
+	// 日志中的绝大部分字段是标量，只有容器才可能嵌套渠道引用。
+	kind := common.GetJsonType(raw)
+	if kind == "object" {
+		var object map[string]common.RawMessage
+		if err := common.Unmarshal(raw, &object); err != nil {
+			return raw, false, nil, err
+		}
 		changed, issues, err := rewriteChannelJSONObject(object, mapping, path)
 		if err != nil || !changed {
 			return raw, false, issues, err
@@ -673,9 +680,12 @@ func rewriteChannelJSONValue(raw common.RawMessage, mapping map[int]int, path st
 		encoded, err := common.Marshal(object)
 		return encoded, true, issues, err
 	}
-	var array []common.RawMessage
-	if err := common.Unmarshal(raw, &array); err != nil || array == nil {
+	if kind != "array" {
 		return raw, false, nil, nil
+	}
+	var array []common.RawMessage
+	if err := common.Unmarshal(raw, &array); err != nil {
+		return raw, false, nil, err
 	}
 	changed := false
 	issues := []ChannelIDReorderIssue{}

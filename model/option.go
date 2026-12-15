@@ -245,6 +245,9 @@ func validateOptionValue(key string, value string) error {
 	if key == operation_setting.SystemTaskRetentionDaysOptionKey {
 		return operation_setting.ValidateSystemTaskRetentionDays(value)
 	}
+	if key == operation_setting.ModelSyncIntervalKey {
+		return operation_setting.ValidateModelSyncInterval(value)
+	}
 	if key == operation_setting.GlobalConcurrencyCapacityOptionKey {
 		return operation_setting.ValidateGlobalConcurrencyCapacity(value)
 	}

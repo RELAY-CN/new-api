@@ -195,6 +195,18 @@ export function useUsersColumns(): ColumnDef<User>[] {
         meta: { mobileOrder: 40 },
       },
       {
+        accessorKey: 'concurrency',
+        header: t('Concurrency'),
+        cell: ({ row }) => (
+          <span className='whitespace-nowrap tabular-nums'>
+            {row.getValue<string>('concurrency') ?? '—'}
+          </span>
+        ),
+        enableSorting: false,
+        size: 140,
+        meta: { mobileOrder: 45 },
+      },
+      {
         accessorKey: 'group',
         header: t('User Group'),
         cell: ({ row }) => {

@@ -30,6 +30,7 @@ import {
 import {
   STATUS_QUERY_KEY,
   ensureStatus,
+  checkSetupStatus,
   statusQueryOptions,
 } from '@/lib/status-query'
 import { useSystemConfigStore } from '@/stores/system-config-store'
@@ -90,6 +91,31 @@ afterEach(() => {
 })
 
 describe('shared status query deduplication', () => {
+  test.each([
+    [true, true],
+    [false, false],
+    [false, true],
+    [undefined, true],
+  ])(
+    'checks initialization with cached setup=%s and current setup=%s',
+    async (setup, current) => {
+      const client = createQueryClient()
+      apiClient.get = async (url) => {
+        statusRequests.push(url)
+        return {
+          data: {
+            success: true,
+            data: url === '/api/status' ? { setup } : { status: current },
+          },
+        }
+      }
+      await client.ensureQueryData(statusQueryOptions)
+      expect(await checkSetupStatus(client)).toBe(current)
+      expect(statusRequests).toEqual(
+        setup ? ['/api/status'] : ['/api/status', '/api/setup']
+      )
+    }
+  )
   test.each(['cold', 'stale'] as const)(
     'deduplicates %s cache requests across guards and hook consumers',
     async (cacheState) => {

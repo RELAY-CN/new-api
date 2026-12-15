@@ -30,6 +30,7 @@ import {
 } from '@/components/data-table'
 import { useMediaQuery } from '@/hooks'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
+import { useUserConcurrency } from '@/hooks/use-user-concurrency'
 import {
   createServerError,
   requireServerSuccess,
@@ -64,7 +65,6 @@ function isDisabledUserRow(user: User) {
 
 export function UsersTable() {
   const { t } = useTranslation()
-  const columns = useUsersColumns()
   const { refreshTrigger } = useUsers()
   const isMobile = useMediaQuery('(max-width: 640px)')
   const [sorting, setSorting] = useState<SortingState>([])
@@ -180,7 +180,18 @@ export function UsersTable() {
     placeholderData: (previousData) => previousData,
   })
 
-  const users = data?.items || []
+  const concurrency = useUserConcurrency(
+    data?.items.map((user) => user.id) ?? []
+  )
+  const columns = useUsersColumns()
+  const users = useMemo(
+    () =>
+      data?.items.map((user) => ({
+        ...user,
+        concurrency: concurrency[user.id],
+      })) ?? [],
+    [data, concurrency]
+  )
 
   const { table } = useDataTable({
     data: users,

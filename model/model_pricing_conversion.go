@@ -1,6 +1,7 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"maps"
 	"math"
@@ -319,6 +320,44 @@ func PreviewModelPricingConversion(name string, draft PricingValues) (*ModelPric
 			}
 		}
 	}
+	return buildLegacyExpression(name, draft, preview)
+}
+
+// TokenPriceLookup 为一次统计固定一份定价，不在遍历日志时逐条访问主库。
+func TokenPriceLookup(ctx context.Context) (func(string) string, error) {
+	prices, _, _, err := readModelPricingMaps(DB.WithContext(ctx))
+	if err != nil {
+		return nil, err
+	}
+	return func(name string) string {
+		effective := effectiveModelPricing(prices, name)
+		if effective["billing_setting.billing_mode"] == billing_setting.BillingModeTieredExpr {
+			expr, _ := effective["billing_setting.billing_expr"].(string)
+			return expr
+		}
+		// 自用模式的虚拟倍率并非配置价格。按次价格也没有可还原的 token 单价。
+		if _, exists := prices["ModelRatio"][ratio_setting.FormatMatchingModelName(name)]; !exists || effective["ModelPrice"] != nil {
+			return ""
+		}
+		configured := modelPricingValues(prices, name)
+		if ValidateModelPricing(name, effective) != nil {
+			return ""
+		}
+		details := ResolveLegacyBillingDetails(name, effective, configured)
+		if details.InvalidAudioPrice || details.ConflictingAudioPrices {
+			return ""
+		}
+		preview, err := buildLegacyExpression(name, configured, &ModelPricingConversion{ModelPricingDescription: ModelPricingDescription{Effective: effective, BillingDetails: details}})
+		if err != nil {
+			return ""
+		}
+		return preview.Expression
+	}, nil
+}
+
+func buildLegacyExpression(name string, draft PricingValues, preview *ModelPricingConversion) (*ModelPricingConversion, error) {
+	effective := preview.Effective
+	_, fixedPrice := effective["ModelPrice"]
 	var expression string
 	if fixedPrice {
 		price := effective["ModelPrice"].(float64)

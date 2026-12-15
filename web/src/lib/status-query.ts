@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { queryOptions, type QueryClient } from '@tanstack/react-query'
 
+import { getSetupStatus } from '@/features/setup/api'
 import { getStatus } from '@/lib/api'
 import { DEFAULT_SYSTEM_NAME, DEFAULT_LOGO } from '@/lib/constants'
 import {
@@ -157,6 +158,16 @@ export const statusQueryOptions = queryOptions({
   // Cache expires after 30 minutes
   gcTime: 30 * 60 * 1000,
 })
+
+export async function checkSetupStatus(
+  client: QueryClient
+): Promise<boolean | null> {
+  // 初始化向导保存后缓存中的 false 可能已过期，与旧服务端缺少标记的情况一样要重新核对。
+  const status = await client.fetchQuery(statusQueryOptions).catch(() => null)
+  if (status?.setup === true) return true
+  const result = await getSetupStatus()
+  return result.success ? (result.data?.status ?? null) : null
+}
 
 /**
  * Await status from the shared cache.

@@ -43,6 +43,64 @@ afterEach(() => {
   vi.restoreAllMocks()
 })
 
+it('saves selected models together using their own versions and provider overrides', async () => {
+  useAuthStore.getState().auth.setUser({ id: 1, username: 'admin', role: 100 })
+  usePricingPreferencesStore.setState({ currency: 'USD' })
+  const values = {
+    'billing_setting.billing_mode': 'tiered_expr',
+    'billing_setting.billing_expr': 'tier("standard", p * 1 + c * 2)',
+  }
+  const overrides = { plugin: 'u("seconds") * 2' }
+  const snapshot: ModelPricingConfig = {
+    entries: [
+      {
+        model_name: 'a',
+        version: 'a1',
+        configured: { 'billing_setting.plugin_billing_expr': overrides },
+        effective: {},
+      },
+      { model_name: 'b', version: 'b1', configured: values, effective: values },
+    ],
+    options: pricingOptions({}),
+    empty_version: 'empty',
+  }
+  vi.spyOn(api, 'get').mockResolvedValue({
+    data: { success: true, data: snapshot },
+  })
+  const patch = vi
+    .spyOn(api, 'patch')
+    .mockResolvedValue({ data: { success: true } })
+  client = createAppQueryClient()
+  render(
+    <QueryClientProvider client={client}>
+      <ModelPricingPanel modelName='b' batchNames={['b', 'a']} />
+    </QueryClientProvider>
+  )
+  const user = userEvent.setup()
+  const price = await screen.findByRole('textbox', { name: 'Input price' })
+  await user.clear(price)
+  await user.type(price, '3')
+  await user.click(screen.getByRole('button', { name: 'Save model prices' }))
+  await waitFor(() => expect(patch).toHaveBeenCalledTimes(1))
+  const pricing = {
+    ...values,
+    'billing_setting.billing_expr': expect.stringContaining('p * 3'),
+  }
+  expect(patch).toHaveBeenCalledWith('/api/option/model_pricing', {
+    changes: [
+      {
+        model_name: 'a',
+        expected_version: 'a1',
+        pricing: {
+          ...pricing,
+          'billing_setting.plugin_billing_expr': overrides,
+        },
+      },
+      { model_name: 'b', expected_version: 'b1', pricing },
+    ],
+  })
+})
+
 it.each([200, 400])(
   'shows the backend pricing error once, preserves the draft, and reports a new attempt separately (HTTP %i)',
   async (status) => {
