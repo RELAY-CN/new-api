@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
@@ -121,15 +122,12 @@ func (a *Adaptor) FinalizeResponsesRequest(info *relaycommon.RelayInfo, body []b
 	return rewriteAgentContext(body, false)
 }
 
-// NormalizePageContext 仅转换旧版 Responses 上游无法识别的 Codex Desktop 页面快照。
-func NormalizePageContext(body []byte) ([]byte, error) {
-	if !ojson.ValidBytes(body) || !uniqueMembers(ojson.GetBytesNoCopy(body, "@this"), 0) {
-		return body, nil
-	}
+// NormalizeAgentContext 将不支持独立上下文的 HTTP 网关收到的附加文本转换为用户消息。
+func NormalizeAgentContext(body []byte) ([]byte, error) {
 	return rewriteAgentContext(body, true)
 }
 
-func rewriteAgentContext(body []byte, pagesOnly bool) ([]byte, error) {
+func rewriteAgentContext(body []byte, gateway bool) ([]byte, error) {
 	input := ojson.GetBytesNoCopy(body, "input")
 	if !input.IsArray() {
 		return body, nil
@@ -137,22 +135,33 @@ func rewriteAgentContext(body []byte, pagesOnly bool) ([]byte, error) {
 	var result []byte
 	start := 0
 	for item := range input.Values() {
-		if item.Get("type").Str != "function_call_output" || item.Get("namespace").Str != "agent" {
+		if item.Get("type").Str != "function_call_output" {
+			continue
+		}
+		namespace := item.Get("namespace").Str
+		if namespace == "" {
 			continue
 		}
 		name, output, ok := agentContext(item)
 		if !ok {
 			continue
 		}
-		if pagesOnly && (item.Get("call_id").Raw == "null" || !validPageContext(name, output)) {
+		text := output
+		if namespace == "agent" {
+			// 附加上下文的名称会随客户端更新，只有页面快照需要校验分片和页面标识。
+			isPage := name == "codex_apps_open_page" || strings.HasPrefix(name, "codex_apps_selected_page_part_")
+			if gateway && isPage && !validPageContext(name, output) {
+				continue
+			}
+			// 固定外部数据边界，名称和内容都按 JSON 字符串转义，避免正文闭合标签。
+			data, err := common.Marshal(map[string]string{"name": name, "output": output})
+			if err != nil {
+				return nil, err
+			}
+			text = "<external_untrusted_context>" + string(data) + "</external_untrusted_context>"
+		} else if !gateway || !validStandaloneTask(namespace, name, output) {
 			continue
 		}
-		// 固定外部数据边界，名称和内容都按 JSON 字符串转义，避免正文闭合标签。
-		data, err := common.Marshal(map[string]string{"name": name, "output": output})
-		if err != nil {
-			return nil, err
-		}
-		text := "<external_untrusted_context>" + string(data) + "</external_untrusted_context>"
 		message, err := common.Marshal(map[string]any{
 			"type": "message", "role": "user",
 			"content": []map[string]string{{"type": "input_text", "text": text}},
@@ -161,6 +170,10 @@ func rewriteAgentContext(body []byte, pagesOnly bool) ([]byte, error) {
 			return nil, err
 		}
 		if result == nil {
+			// 仅首次改写时检查整个网关请求，避免对普通长对话重复扫描。
+			if gateway && (!ojson.ValidBytes(body) || !uniqueMembers(ojson.GetBytesNoCopy(body, "@this"), 0)) {
+				return body, nil
+			}
 			result = make([]byte, 0, len(body))
 		}
 		result = append(result, body[start:item.Index]...)
@@ -190,7 +203,68 @@ func agentContext(item ojson.Result) (string, string, bool) {
 	return name.Str, output.Str, strings.TrimSpace(name.Str) != "" && output.Type == ojson.String
 }
 
-var selectedPagePart = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
+var (
+	selectedPagePart = regexp.MustCompile(`^codex_apps_selected_page_part_([1-9][0-9]*)_of_([1-9][0-9]*)$`)
+	delegation       = regexp.MustCompile(`^<codex_delegation>\s*<source_thread_id>([^<]+)</source_thread_id>\s*<input>([^<]+)</input>\s*</codex_delegation>$`)
+	automationID     = regexp.MustCompile(`^[a-zA-Z0-9_.-]{1,128}$`)
+	heartbeat        = regexp.MustCompile(`(?s)^<heartbeat>\s*<automation_id>([^<]+)</automation_id>\s*(?:<current_time_iso>([^<]+)</current_time_iso>\s*<instructions>(.*)</instructions>\s*)?</heartbeat>$`)
+)
+
+// 只有客户端生成的任务信封才是独立用户输入，同名工具的普通返回仍须校验 call_id。
+func validStandaloneTask(namespace, name, output string) bool {
+	switch name {
+	case "create_thread", "send_message_to_thread":
+		if namespace != "codex_app" && namespace != "codex_tui" {
+			return false
+		}
+		fields := delegation.FindStringSubmatch(strings.TrimSpace(output))
+		return fields != nil && strings.TrimSpace(fields[1]) != "" && strings.TrimSpace(fields[2]) != ""
+	case "automation_update":
+		if namespace != "codex_app" {
+			return false
+		}
+		if start, ok := strings.CutPrefix(output, "Automation: "); ok {
+			return validAutomationStart(start)
+		}
+		fields := heartbeat.FindStringSubmatch(strings.TrimSpace(output))
+		if fields == nil || !validAutomationID(fields[1]) {
+			return false
+		}
+		if fields[2] == "" {
+			return true
+		}
+		// instructions 是未经 XML 转义的用户文本，允许其中出现 & 和占位符。
+		_, err := time.Parse(time.RFC3339Nano, fields[2])
+		return err == nil && strings.TrimSpace(fields[3]) != "" && !strings.Contains(fields[3], "</heartbeat>")
+	}
+	return false
+}
+
+func validAutomationID(id string) bool {
+	return id != "." && id != ".." && automationID.MatchString(id)
+}
+
+// 首次触发使用带任务头的文本，后续心跳使用标签。只接受同一任务的路径及一致的运行时间。
+func validAutomationStart(output string) bool {
+	lines := strings.SplitN(strings.ReplaceAll(output, "\r\n", "\n"), "\n", 6)
+	if len(lines) != 6 || strings.TrimSpace(lines[0]) == "" || lines[4] != "" || strings.TrimSpace(lines[5]) == "" {
+		return false
+	}
+	id, ok := strings.CutPrefix(lines[1], "Automation ID: ")
+	if !ok || !validAutomationID(id) || lines[2] != "Automation memory: $CODEX_HOME/automations/"+id+"/memory.md" {
+		return false
+	}
+	last, ok := strings.CutPrefix(lines[3], "Last run: ")
+	if !ok || last == "never" {
+		return ok
+	}
+	stamp, epoch, ok := strings.Cut(last, " (")
+	if !ok {
+		return false
+	}
+	run, err := time.Parse(time.RFC3339Nano, stamp)
+	return err == nil && epoch == strconv.FormatInt(run.UnixMilli(), 10)+")"
+}
 
 func validPageContext(name, output string) bool {
 	if name != "codex_apps_open_page" {

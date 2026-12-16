@@ -17,6 +17,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 )
 
 func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin.Context, *httptest.ResponseRecorder, *http.Response, *relaycommon.RelayInfo) {
@@ -40,6 +41,51 @@ func newResponsesChatTestContext(t *testing.T, body string, isStream bool) (*gin
 		DisablePing:        true,
 	}
 	return c, recorder, resp, info
+}
+
+func TestGatewayThinkingViaResponses(t *testing.T) {
+	timeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = timeout })
+	const response = `{"status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"<thinking>plan</thinking>\nanswer"}]}],"usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}`
+	const events = "data: " + `{"type":"response.output_text.delta","delta":"<thi"}` + "\n\n" +
+		"data: " + `{"type":"response.output_text.delta","delta":"nking>plan</thinking>\nanswer"}` + "\n\n" +
+		"data: " + `{"type":"response.completed","response":` + response + "}\n\n"
+	for _, tc := range []struct {
+		name, body string
+		channel    int
+		handler    func(*gin.Context, *relaycommon.RelayInfo, *http.Response) (*dto.Usage, *types.NewAPIError)
+	}{
+		{"json", response, constant.ChannelTypeSub2API, OaiResponsesToChatHandler},
+		{"buffered", events, constant.ChannelTypeSub2API, OaiResponsesToChatBufferedStreamHandler},
+		{"stream", events, constant.ChannelTypeSub2API, OaiResponsesToChatStreamHandler},
+		{"unrelated", response, constant.ChannelTypeOpenAI, OaiResponsesToChatHandler},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, recorder, resp, info := newResponsesChatTestContext(t, tc.body, tc.name == "stream")
+			info.ChannelType = tc.channel
+			usage, apiErr := tc.handler(c, info, resp)
+			require.Nil(t, apiErr)
+			require.Equal(t, 5, usage.TotalTokens)
+			var text, reasoning string
+			for line := range strings.SplitSeq(recorder.Body.String(), "\n") {
+				choice := gjson.Get(strings.TrimPrefix(line, "data: "), "choices.0")
+				message := choice.Get("message")
+				if info.IsStream {
+					message = choice.Get("delta")
+				}
+				text += message.Get("content").Str
+				reasoning += message.Get("reasoning_content").Str
+			}
+			if tc.channel == constant.ChannelTypeOpenAI {
+				assert.Equal(t, "<thinking>plan</thinking>\nanswer", text)
+				assert.Empty(t, reasoning)
+				return
+			}
+			assert.Equal(t, "answer", text)
+			assert.Equal(t, "plan", reasoning)
+		})
+	}
 }
 
 func TestOaiResponsesToChatStreamHandlerConvertsSSEOrderAndUsage(t *testing.T) {

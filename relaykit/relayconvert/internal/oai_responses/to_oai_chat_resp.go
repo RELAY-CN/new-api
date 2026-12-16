@@ -61,7 +61,7 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 		return nil, nil, errors.New("response is nil")
 	}
 
-	text := ExtractOutputTextFromResponses(resp)
+	text := extractOutputTextFromResponses(resp, false)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -246,6 +246,11 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 }
 
 func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
+	// 用量估算仍需统计只有推理、尚未生成可见回答的响应。
+	return extractOutputTextFromResponses(resp, true)
+}
+
+func extractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse, includeReasoning bool) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -272,6 +277,9 @@ func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 		return sb.String()
 	}
 	for _, out := range resp.Output {
+		if !includeReasoning && out.Type == responsesOutputTypeReasoning {
+			continue
+		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
 			if c.Text != "" {

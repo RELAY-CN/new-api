@@ -100,11 +100,13 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	return adaptor, body, closer, nil
 }
 
-func preparePageContextFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+func prepareAgentContextFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
 	// 只有转换后的请求持有独立的出站存储。透传使用客户端存储，不允许改写。
 	storage, ok := closer.(common.BodyStorage)
-	if !ok || info.RelayMode != relayconstant.RelayModeResponses || info.GetFinalRequestRelayFormat() != types.RelayFormatOpenAIResponses ||
-		info.ClientWs != nil || c.Writer.Written() || c.Request.Context().Err() != nil {
+	format := info.GetFinalRequestRelayFormat()
+	if !ok || info.ClientWs != nil || c.Writer.Written() || c.Request.Context().Err() != nil ||
+		(info.RelayMode != relayconstant.RelayModeResponses && info.RelayMode != relayconstant.RelayModeResponsesCompact) ||
+		(format != types.RelayFormatOpenAIResponses && format != types.RelayFormatOpenAIResponsesCompaction) {
 		return nil, nil, nil
 	}
 	// 重读实际发出的请求，保留模型映射、出站插件和参数覆盖的结果。
@@ -112,7 +114,7 @@ func preparePageContextFallback(c *gin.Context, info *relaycommon.RelayInfo, clo
 	if err != nil {
 		return nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 	}
-	normalized, err := codex.NormalizePageContext(raw)
+	normalized, err := codex.NormalizeAgentContext(raw)
 	if err != nil {
 		return nil, nil, newConvertRequestFailedError(c, info, err)
 	}

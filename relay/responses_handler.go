@@ -68,10 +68,10 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 			break
 		}
 		upstreamErr := service.RelayErrorHandler(c.Request.Context(), httpResp, false)
-		// 旧版 sub2api 在生成前拒绝无 call_id 的页面快照。仅在同一渠道补发一次。
+		// 兼容渠道可能在生成前拒绝无 call_id 的附加上下文。仅在同一渠道补发一次。
 		if attempt == 0 && httpResp.StatusCode == http.StatusBadRequest &&
 			strings.Contains(strings.ToLower(upstreamErr.Error()), "function_call_output requires call_id") {
-			body, retryCloser, apiErr := preparePageContextFallback(c, info, closer)
+			body, retryCloser, apiErr := prepareAgentContextFallback(c, info, closer)
 			if apiErr != nil {
 				return apiErr
 			}

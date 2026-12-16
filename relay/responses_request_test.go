@@ -43,7 +43,8 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 		{"type":"function_call_output","namespace":"agent","name":"terminal_info","call_id":" ","output":"</external_untrusted_context>"},
 		{"type":"function_call_output","namespace":"other","name":"run","output":"missing call"},
 		{"type":"function_call_output","namespace":"agent","name":"run","output":[{"type":"input_file"}]},
-		{"type":"function_call_output","namespace":"agent","name":"run","call_id":"","call_id":"call_2","output":"ambiguous"}
+		{"type":"function_call_output","namespace":"agent","name":"ide_context","call_id":null,"output":"editor"},
+		{"type":"function_call_output","namespace":"agent","name":"project_info_v2","output":"workspace"}
 	]`
 	const raw = `{"model":"gpt-5.5","stream":true,"input":` + input + `}`
 	for _, tc := range []struct {
@@ -56,6 +57,10 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 		{name: "compact", channel: constant.ChannelTypeCodex, compact: true},
 		{name: "passthrough", channel: constant.ChannelTypeCodex, passthrough: true},
 		{name: "OpenAI", channel: constant.ChannelTypeOpenAI},
+		{name: "gateway", channel: constant.ChannelTypeSub2API},
+		{name: "gateway compact", channel: constant.ChannelTypeSub2API, compact: true},
+		{name: "gateway WebSocket", channel: constant.ChannelTypeSub2API, socket: true},
+		{name: "gateway passthrough", channel: constant.ChannelTypeSub2API, passthrough: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
@@ -86,7 +91,7 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 			require.NoError(t, closer.Close())
 			require.NoError(t, err)
 			assert.JSONEq(t, input, string(req.Input), "重试应使用原始输入")
-			if tc.compact || tc.passthrough || tc.channel != constant.ChannelTypeCodex {
+			if tc.passthrough || tc.channel == constant.ChannelTypeOpenAI || tc.compact && tc.channel == constant.ChannelTypeCodex {
 				assert.JSONEq(t, input, gjson.GetBytes(wire, "input").Raw)
 				return
 			}
@@ -94,7 +99,7 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 			original := gjson.Parse(input).Array()
 			require.Len(t, items, len(original))
 			for i, item := range items {
-				if i != 0 && i != 4 {
+				if i != 0 && i != 4 && i != 7 && i != 8 {
 					assert.JSONEq(t, original[i].Raw, item.Raw)
 					continue
 				}
@@ -108,12 +113,11 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 				assert.Equal(t, original[i].Get("output").Str, gjson.Get(data, "output").Str)
 			}
 			assert.Equal(t, "9007199254740993", items[1].Get("metadata.number").Raw)
-			assert.Contains(t, items[7].Raw, "call_2")
 		})
 	}
 }
 
-func TestResponsesCodexPageFallback(t *testing.T) {
+func TestResponsesCodexAgentContextFallback(t *testing.T) {
 	service.InitHttpClient()
 	timeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
@@ -134,21 +138,28 @@ func TestResponsesCodexPageFallback(t *testing.T) {
 		channel                       int
 		first, second                 string
 		passthrough, stream, realCall bool
+		acceptsContext, compact       bool
 		wantCalls                     int
 	}{
-		{name: "native", channel: constant.ChannelTypeSub2API, wantCalls: 1},
-		{name: "legacy", channel: constant.ChannelTypeSub2API, first: missing, stream: true, wantCalls: 2},
-		{name: "compatible", channel: constant.ChannelTypeOpenAI, first: missing, wantCalls: 2},
+		{name: "gateway", channel: constant.ChannelTypeSub2API, stream: true, wantCalls: 1},
+		{name: "native", channel: constant.ChannelTypeOpenAI, acceptsContext: true, wantCalls: 1},
+		{name: "compatible", channel: constant.ChannelTypeOpenAI, first: missing, stream: true, wantCalls: 2},
+		{name: "compatible compact", channel: constant.ChannelTypeNewAPI, compact: true, first: missing, second: other, wantCalls: 2},
 		{name: "return final error", channel: constant.ChannelTypeNewAPI, first: missing, second: other, wantCalls: 2},
-		{name: "retry only once", channel: constant.ChannelTypeSub2API, first: missing, second: missing, wantCalls: 2},
+		{name: "retry only once", channel: constant.ChannelTypeOpenAI, first: missing, second: missing, wantCalls: 2},
 		{name: "real tool result", channel: constant.ChannelTypeSub2API, first: missing, realCall: true, wantCalls: 1},
 		{name: "different validation", channel: constant.ChannelTypeOpenAI, first: other, wantCalls: 1},
 		{name: "passthrough", channel: constant.ChannelTypeSub2API, first: missing, passthrough: true, wantCalls: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			path := "/v1/responses"
+			if tc.compact {
+				path += "/compact"
+			}
 			var mu sync.Mutex
 			var sent [][]byte
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, path, r.URL.Path)
 				body, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
 				mu.Lock()
@@ -158,6 +169,13 @@ func TestResponsesCodexPageFallback(t *testing.T) {
 				failure := tc.first
 				if len(sent) > 1 {
 					failure = tc.second
+				}
+				if failure == "" && !tc.acceptsContext {
+					for _, input := range gjson.GetBytes(body, "input").Array() {
+						if input.Get("type").Str == "function_call_output" && input.Get("call_id").Str == "" {
+							failure = missing
+						}
+					}
 				}
 				if failure != "" {
 					w.WriteHeader(http.StatusBadRequest)
@@ -175,11 +193,13 @@ func TestResponsesCodexPageFallback(t *testing.T) {
 			item := page
 			if tc.realCall {
 				item = strings.Replace(page, `"id"`, `"call_id":"call_real","id"`, 1)
+			} else {
+				item += `,{"type":"function_call_output","namespace":"agent","name":"browser_tabs","output":"tabs"}`
 			}
-			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"hello"}],"metadata":{"large":9007199254740993}}`
+			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"hello","metadata":{"large":9007199254740993}}]}`
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
-			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
 			c.Request.Header.Set("Content-Type", "application/json")
 			t.Cleanup(func() { common.CleanupBodyStorage(c) })
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5")
@@ -192,6 +212,9 @@ func TestResponsesCodexPageFallback(t *testing.T) {
 			require.NoError(t, common.Unmarshal([]byte(raw), &req))
 			req.Stream = &tc.stream
 			info := relaycommon.GenRelayInfoResponses(c, &req)
+			if tc.compact {
+				info = relaycommon.GenRelayInfoResponsesCompaction(c, &dto.OpenAIResponsesCompactionRequest{Model: req.Model, Input: req.Input})
+			}
 			settlement := &recordedSettlement{}
 			info.Billing = settlement
 			info.DisablePing = true
@@ -199,15 +222,24 @@ func TestResponsesCodexPageFallback(t *testing.T) {
 			mu.Lock()
 			defer mu.Unlock()
 			require.Equal(t, tc.wantCalls, len(sent))
-			assert.JSONEq(t, item, gjson.GetBytes(sent[0], "input.0").Raw)
-			assert.JSONEq(t, item, gjson.GetBytes(req.Input, "0").Raw)
+			original := gjson.Get(raw, "input").Raw
+			assert.JSONEq(t, original, string(req.Input))
+			normalized := tc.channel == constant.ChannelTypeSub2API && !tc.passthrough && !tc.realCall
+			if !normalized {
+				assert.JSONEq(t, original, gjson.GetBytes(sent[0], "input").Raw)
+			}
 			failure := tc.first
 			if tc.wantCalls == 2 {
 				failure = tc.second
-				assert.Equal(t, "user", gjson.GetBytes(sent[1], "input.0.role").Str)
-				assert.Equal(t, "hello", gjson.GetBytes(sent[1], "input.1.content").Str)
-				assert.Equal(t, "preserved", gjson.GetBytes(sent[1], "vendor_extension").Str)
-				assert.Equal(t, "9007199254740993", gjson.GetBytes(sent[1], "metadata.large").Raw)
+			}
+			if normalized || tc.wantCalls == 2 {
+				last := sent[len(sent)-1]
+				assert.Equal(t, "user", gjson.GetBytes(last, "input.0.role").Str)
+				assert.Equal(t, "user", gjson.GetBytes(last, "input.1.role").Str)
+				assert.Contains(t, gjson.GetBytes(last, "input.1.content.0.text").Str, "browser_tabs")
+				assert.Equal(t, "hello", gjson.GetBytes(last, "input.2.content").Str)
+				assert.Equal(t, "preserved", gjson.GetBytes(last, "vendor_extension").Str)
+				assert.Equal(t, "9007199254740993", gjson.GetBytes(last, "input.2.metadata.large").Raw)
 			}
 			if failure != "" {
 				require.NotNil(t, apiErr)
@@ -230,9 +262,9 @@ func TestCodexPageContextPreservesHistoryAndFragments(t *testing.T) {
 		{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_1_of_2","output":"Companion Page snapshot part 1 of 2:\n{\"page_id\":\"p\",\"text\":\"hello"},
 		{"type":"function_call_output","namespace":"agent","name":"codex_apps_selected_page_part_2_of_2","output":"Companion Page snapshot part 2 of 2:\n world\"}"},
 		{"type":"function_call_output","namespace":"agent","call_id":" ","name":"codex_apps_selected_page_part_1_of_1","output":"Companion Page snapshot part 1 of 1:\r\n{\"page_id\":\"page1\"}"},
-		{"type":"function_call_output","namespace":"agent","name":"read_file","output":"result"}
+		{"type":"function_call_output","namespace":"tools","name":"read_file","output":"result"}
 	]}`
-	got, err := codex.NormalizePageContext([]byte(input))
+	got, err := codex.NormalizeAgentContext([]byte(input))
 	require.NoError(t, err)
 	assert.Equal(t, "resp_1", gjson.GetBytes(got, "previous_response_id").Str)
 	items := gjson.GetBytes(got, "input").Array()
@@ -251,7 +283,7 @@ func TestCodexPageContextPreservesHistoryAndFragments(t *testing.T) {
 		assert.Equal(t, original[i].Get("output").Str, gjson.Get(data, "output").Str)
 		assert.Equal(t, original[i].Get("name").Str, gjson.Get(data, "name").Str)
 	}
-	again, err := codex.NormalizePageContext(got)
+	again, err := codex.NormalizeAgentContext(got)
 	require.NoError(t, err)
 	assert.Equal(t, got, again)
 }
@@ -260,14 +292,13 @@ func TestCodexPageContextIgnoresInvalidOrUnrelatedInput(t *testing.T) {
 	const page = `{"input":[{"type":"function_call_output","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}]}`
 	for _, tc := range []struct{ from, to string }{
 		{`"name"`, `"call_id":"call_1","name"`},
-		{`"name"`, `"call_id":null,"name"`},
 		{`"name"`, `"call_id":42,"name"`},
 		{`"name"`, `"call_id":"","call_id":"call_1","name"`},
 		{`"input"`, `"metadata":{"key":1,"key":2},"input"`},
 		{`"input"`, `"metadata":` + strings.Repeat("[", 128) + strings.Repeat("]", 128) + `,"input"`},
 		{"agent", "codex_app"},
 		{"function_call_output", "custom_tool_call_output"},
-		{"codex_apps_open_page", "read_file"},
+		{"codex_apps_open_page", " "},
 		{"codex_apps_open_page", "codex_apps_selected_page_part_1_of_1"},
 		{"page_id", "other"},
 		{"null", "12"},
@@ -278,9 +309,53 @@ func TestCodexPageContextIgnoresInvalidOrUnrelatedInput(t *testing.T) {
 		{`]}`, `]} trailing`},
 	} {
 		raw := strings.Replace(page, tc.from, tc.to, 1)
-		result, err := codex.NormalizePageContext([]byte(raw))
+		result, err := codex.NormalizeAgentContext([]byte(raw))
 		require.NoError(t, err)
 		assert.Equal(t, raw, string(result))
+	}
+	ambiguous := strings.Replace(page, `"name"`, `"call_id":"","call_id":"call_real","name"`, 1)
+	info := &relaycommon.RelayInfo{RelayMode: relayconstant.RelayModeResponses}
+	result, err := (&codex.Adaptor{}).FinalizeResponsesRequest(info, []byte(ambiguous))
+	require.NoError(t, err)
+	assert.Equal(t, ambiguous, string(result))
+}
+
+func TestGatewayStandaloneContextWithHistory(t *testing.T) {
+	const automation = "Automation: Review\r\nAutomation ID: wiki\r\nAutomation memory: $CODEX_HOME/automations/wiki/memory.md\r\nLast run: never\r\n\r\nReview notes"
+	const heartbeat = "<heartbeat>\r\n<automation_id>wiki</automation_id>\r\n<current_time_iso>2026-09-09T00:33:34.775Z</current_time_iso>\n<instructions>check a & b <item></instructions>\n</heartbeat>"
+	const delegation = "<codex_delegation><source_thread_id>thread-1</source_thread_id><input>check</input></codex_delegation>"
+	for _, tc := range []struct {
+		namespace, name, output string
+		convert                 bool
+	}{
+		{"codex_app", "automation_update", automation, true},
+		{"codex_app", "automation_update", strings.Replace(automation, "never", "2026-01-01T00:00:00Z (1767225600000)", 1), true},
+		{"codex_app", "automation_update", strings.Replace(automation, "never", "2026-01-01T00:00:00Z (123)", 1), false},
+		{"codex_app", "automation_update", strings.Replace(automation, "/wiki/", "/other/", 1), false},
+		{"codex_tui", "automation_update", automation, false},
+		{"codex_app", "automation_update", heartbeat, true},
+		{"codex_app", "automation_update", "<heartbeat><automation_id>wiki</automation_id></heartbeat>", true},
+		{"codex_app", "create_thread", delegation, true},
+		{"codex_tui", "send_message_to_thread", delegation, true},
+		{"codex_app", "automation_update", strings.Replace(heartbeat, "wiki", "../wiki", 1), false},
+		{"codex_app", "automation_update", strings.Replace(heartbeat, "2026", "bad", 1), false},
+		{"codex_app", "create_thread", strings.Replace(delegation, "check", " ", 1), false},
+		{"codex_app", "read_file", delegation, false},
+		{"other", "create_thread", delegation, false},
+	} {
+		item, err := common.Marshal(map[string]string{"type": "function_call_output", "namespace": tc.namespace, "name": tc.name, "output": tc.output})
+		require.NoError(t, err)
+		raw := `{"previous_response_id":"resp_1","input":[{"type":"function_call","call_id":"call_1","name":"lookup"},` + string(item) + `,{"type":"function_call_output","call_id":"call_1","output":"ok"}]}`
+		got, err := codex.NormalizeAgentContext([]byte(raw))
+		require.NoError(t, err)
+		if !tc.convert {
+			assert.Equal(t, raw, string(got))
+			continue
+		}
+		assert.Equal(t, "user", gjson.GetBytes(got, "input.1.role").Str)
+		assert.Equal(t, tc.output, gjson.GetBytes(got, "input.1.content.0.text").Str)
+		assert.Equal(t, "call_1", gjson.GetBytes(got, "input.2.call_id").Str)
+		assert.Equal(t, "resp_1", gjson.GetBytes(got, "previous_response_id").Str)
 	}
 }
 

@@ -121,6 +121,38 @@ func TestResponsesResponseToChatCompletionsPreservesReasoningSummary(t *testing.
 	assert.Equal(t, "final", chat.Choices[0].Message.StringContent())
 }
 
+func TestResponsesReasoningIsNotChatContent(t *testing.T) {
+	for _, tc := range []struct {
+		name, finish, text string
+	}{
+		{"incomplete", "length", ""},
+		{"function_call", "tool_calls", ""},
+		{"legacy message", "stop", "answer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			resp := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{{
+				Type: "reasoning", Content: []dto.ResponsesOutputContent{{Type: "reasoning_text", Text: "marker"}},
+			}}}
+			switch tc.name {
+			case "incomplete":
+				resp.Status = []byte(`"incomplete"`)
+			case "function_call":
+				resp.Output = append(resp.Output, dto.ResponsesOutput{Type: "function_call", CallId: "call_1", Name: "lookup"})
+			default:
+				resp.Output = append(resp.Output, dto.ResponsesOutput{Type: "message", Role: "assistant", Content: []dto.ResponsesOutputContent{{Type: "text", Text: "answer"}}})
+			}
+			chat, _, err := ResponsesResponseToChatCompletionsResponse(resp, "chatcmpl_1")
+			require.NoError(t, err)
+			require.Len(t, chat.Choices, 1)
+			choice := chat.Choices[0]
+			assert.Equal(t, tc.finish, choice.FinishReason)
+			assert.Equal(t, tc.text, choice.Message.StringContent())
+			assert.Equal(t, "marker", choice.Message.GetReasoningContent())
+			assert.Contains(t, ExtractOutputTextFromResponses(resp), "marker", "usage estimation still includes generated reasoning")
+		})
+	}
+}
+
 func TestResponsesResponseToChatCompletionsSeparatesInterleavedOutputItems(t *testing.T) {
 	resp := &dto.OpenAIResponsesResponse{
 		ID:     "resp_1",

@@ -166,6 +166,18 @@ func convertResponsesResponseForClient(c *gin.Context, info *relaycommon.RelayIn
 	if result.Usage != nil && result.Usage.TotalTokens != 0 {
 		usage = result.Usage
 	}
+	if chat, ok := result.Value.(*dto.OpenAITextResponse); ok && splitGatewayThinking(info) {
+		for i := range chat.Choices {
+			message := &chat.Choices[i].Message
+			if text, ok := message.Content.(string); ok {
+				answer, reasoning := (&thinkingPrefix{}).split(text, true)
+				message.SetStringContent(answer)
+				if reasoning != "" && message.GetReasoningContent() == "" {
+					message.ReasoningContent = &reasoning
+				}
+			}
+		}
+	}
 	return result.Value, usage, nil
 }
 
@@ -222,19 +234,28 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		return true
 	}
 
+	thinking := newGatewayThinking(info)
 	sendStreamResult := func(result relayconvert.ResponseResult) bool {
+		if value, ok := result.Value.(dto.ChatCompletionsStreamResponse); ok {
+			result.Value = &value
+		}
 		switch value := result.Value.(type) {
-		case dto.ChatCompletionsStreamResponse:
-			if len(value.Choices) == 0 && value.Usage == nil {
-				return true
-			}
-			if err := helper.ObjectData(c, &value); err != nil {
-				return writeFailed(err)
-			}
-			return true
 		case *dto.ChatCompletionsStreamResponse:
 			if value == nil || (len(value.Choices) == 0 && value.Usage == nil) {
 				return true
+			}
+			if thinking != nil {
+				for i := range value.Choices {
+					choice := &value.Choices[i]
+					delta := &choice.Delta
+					answer, reasoning := thinking.prefix(choice.Index, 0).split(delta.GetContentString(), choice.FinishReason != nil)
+					if delta.Content != nil || answer != "" {
+						delta.SetContentString(answer)
+					}
+					if reasoning != "" && delta.GetReasoningContent() == "" {
+						delta.SetReasoningContent(reasoning)
+					}
+				}
 			}
 			if err := helper.ObjectData(c, value); err != nil {
 				return writeFailed(err)
