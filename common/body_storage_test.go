@@ -17,6 +17,31 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBodyStorageReadLimits(t *testing.T) {
+	for _, n := range []int64{-1, 0, 2, 5, 8} {
+		storage, err := CreateBodyStorageFromReader(strings.NewReader("hello"), n, 5)
+		require.NoError(t, err)
+		data, err := storage.Bytes()
+		require.NoError(t, err)
+		assert.Equal(t, "hello", string(data))
+		require.NoError(t, storage.Close())
+		_, err = CreateBodyStorageFromReader(strings.NewReader("hello!"), n, 5)
+		assert.ErrorIs(t, err, ErrRequestBodyTooLarge)
+	}
+}
+
+func BenchmarkLargeBodyStorage(b *testing.B) {
+	body := bytes.Repeat([]byte("a"), 10<<20)
+	b.ReportAllocs()
+	b.SetBytes(int64(len(body)))
+	b.ResetTimer()
+	for b.Loop() {
+		storage, err := CreateBodyStorageFromReader(bytes.NewReader(body), int64(len(body)), 128<<20)
+		require.NoError(b, err)
+		require.NoError(b, storage.Close())
+	}
+}
+
 func TestReplayableBodiesOverOneStorageKeepOwnCursors(t *testing.T) {
 	previous := GetDiskCacheConfig()
 	t.Cleanup(func() { SetDiskCacheConfig(previous) })

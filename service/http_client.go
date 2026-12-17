@@ -94,6 +94,9 @@ func newRelayHTTPTransport() *http.Transport {
 		}
 	}
 	transport.MaxIdleConns = common.RelayMaxIdleConns
+	// HTTP/1 每个上游连接各持有两个缓冲，正文和长响应头仍可分段读写。
+	transport.ReadBufferSize = 1024
+	transport.WriteBufferSize = 1024
 	transport.MaxIdleConnsPerHost = common.RelayMaxIdleConnsPerHost
 	transport.IdleConnTimeout = time.Duration(common.RelayIdleConnTimeout) * time.Second
 	if seconds := common.RelayHTTP2PingIdleTimeout; seconds > 0 {

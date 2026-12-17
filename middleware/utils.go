@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -35,9 +36,11 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
 }
 
-// invalidRequestStatus is the status of a request whose body could not be
-// read or parsed: 413 when the body exceeds MAX_REQUEST_BODY_MB, else 400.
+// 原文预算等待超时返回 429，超过请求体积上限返回 413，其余读取或解析错误返回 400。
 func invalidRequestStatus(err error) int {
+	if errors.Is(err, errBodyQueueFull) {
+		return http.StatusTooManyRequests
+	}
 	if common.IsRequestBodyTooLargeError(err) {
 		return http.StatusRequestEntityTooLarge
 	}

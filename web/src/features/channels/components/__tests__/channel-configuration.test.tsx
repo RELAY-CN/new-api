@@ -159,6 +159,14 @@ beforeEach(() => {
     },
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
+    if (url === '/api/channel/priority/order') {
+      return {
+        data: {
+          success: true,
+          data: [{ ...editingChannel, id: 43, weight: 1, priority: 0 }],
+        },
+      }
+    }
     if (url === '/api/channel/42') {
       return { data: { success: true, data: editingChannel } }
     }
@@ -356,6 +364,20 @@ test('an unavailable default URL endpoint keeps the fallback placeholder and all
   })
   expect(api.get).toHaveBeenCalledWith('/api/channel/default_base_urls')
   expect(onInternalServerError).not.toHaveBeenCalled()
+})
+
+test('routing preview follows weight and priority changes before saving', async () => {
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('tab', { name: /Routing & Mapping/ }))
+  fireEvent.change(screen.getByLabelText('Weight'), { target: { value: '3' } })
+  expect(await screen.findByText('75%')).toBeVisible()
+  const priority = screen.getByLabelText('Priority')
+  fireEvent.change(priority, { target: { value: '1' } })
+  expect(await screen.findByText('100%')).toBeVisible()
+  fireEvent.change(priority, { target: { value: '-1' } })
+  expect(await screen.findByText('0%')).toBeVisible()
 })
 
 test('model mapping help opens on click, stays open after pointer exit, and closes without dismissing the channel', async () => {

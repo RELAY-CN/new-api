@@ -206,14 +206,19 @@ curl --fail-with-body http://localhost:3000/v1/responses \
 
 ### Docker Compose
 
-仓库的 [Compose 配置](./docker-compose.yml) 默认启动 **New API + PostgreSQL + Redis**，并提供 MySQL 和独立 ClickHouse 日志库的配置示例。
+仓库的 [Compose 配置](./docker-compose.yml) 默认运行单个 **New API** 实例，使用 SQLite WAL、进程内缓存和批量更新，无需 Redis。保留原数据目录和日志挂载，运行日志由 Docker 轮转，消费和错误记录仍写入数据库。已有外部数据库的实例请保留原连接配置，切换存储前先备份。
 
 ```bash
 git clone https://github.com/QuantumNous/new-api.git
 cd new-api
 ```
 
-启动前编辑 `docker-compose.yml`：同时替换数据库、Redis 服务及对应连接串中的示例密码，并设置固定的随机 `SESSION_SECRET`（可用 `openssl rand -hex 32` 生成）。通过 HTTPS 访问控制台时，设置 `SESSION_COOKIE_SECURE=true`，并在 `SESSION_COOKIE_TRUSTED_URL` 中填写控制台对外的精确 HTTPS Origin。
+使用下节本仓库构建的镜像以启用以下优化。启动前确认 `/home/rocky/data` 可写，设置固定的随机 `SESSION_SECRET`（可用 `openssl rand -hex 32` 生成）。通过 HTTPS 访问控制台时，设置 `SESSION_COOKIE_SECURE=true`，并在 `SESSION_COOKIE_TRUSTED_URL` 中填写控制台对外的精确 HTTPS Origin。
+
+- 用户达到并发上限、所有符合条件的渠道满载时分别等待最多 30 秒，每用户最多 20 个、每渠道最多 100 个等待请求。队满或超时仍返回 429。
+- 开启 `BATCH_UPDATE_ENABLED=true` 时，同时到达的 SQLite 消费日志每批最多合并 32 条，调用方等待写入结果，单笔写入无需等候凑批。
+- 同分组、同模型的新会话优先使用最高可用优先级，同级按权重轮转。若有零权重，同级全部加 1。命中会话规则时复用绑定，允许重试时排除已失败的渠道。轮转进度保存在进程内，重启后重置。
+- `RELAY_MAX_SMALL_REQUESTS=256` 允许同时处理 256 个不超过 8 KiB 的中转 POST，超出后最多等待 30 秒。`REQUEST_BODY_BUDGET_MB=12` 限制同时读取和保留的大请求原文，单个超预算请求独占，等待最多两分钟。提高预算可让更多长上下文并行。解析、转码和连接另占内存，`GOMEMLIMIT` 为 Go 软目标，实际峰值取决于负载。
 
 ```bash
 docker compose up -d

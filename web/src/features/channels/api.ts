@@ -26,6 +26,7 @@ import type { LocalizedTextValue } from '@/lib/localized-text'
 import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { PriorityMove, PriorityOrder } from './lib/channel-priority-order'
+import type { ChannelRouting } from './lib/channel-routing'
 import type { InferenceStatus } from './lib/inference-status'
 import type {
   PluginCredentialSummary,
@@ -65,6 +66,14 @@ export async function getChannelPriorityOrder(): Promise<PriorityOrder> {
   const response = await api.get<{ success: boolean; data: PriorityOrder }>(
     '/api/channel/priority/order',
     { disableDuplicate: true }
+  )
+  return requireServerSuccess(response.data).data
+}
+
+export async function getChannelRouting(): Promise<ChannelRouting[]> {
+  const response = await api.get<{ success: boolean; data: ChannelRouting[] }>(
+    '/api/channel/priority/order',
+    { params: { routing: true }, disableDuplicate: true }
   )
   return requireServerSuccess(response.data).data
 }

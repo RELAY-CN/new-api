@@ -689,6 +689,9 @@ func (user *User) Insert(inviterId int) error {
 }
 
 func (user *User) finishInsert(inviterId int) {
+	if concurrencyValue(user.MaxConcurrency) > 0 || concurrencyValue(user.ReservedConcurrency) > 0 {
+		InvalidateConcurrencyConfig()
+	}
 	// 用户创建成功后，根据角色初始化边栏配置
 	// 需要重新获取用户以确保有正确的ID和Role
 	var createdUser User
@@ -898,6 +901,7 @@ func UpdateUserConcurrency(userID int, maxConcurrency, reservedConcurrency *int)
 	if err != nil {
 		return nil, err
 	}
+	InvalidateConcurrencyConfig()
 	return &user, nil
 }
 
@@ -950,6 +954,7 @@ func (user *User) Edit(updatePassword bool) error {
 	}); err != nil {
 		return err
 	}
+	InvalidateConcurrencyConfig()
 	if err := updateUserCache(*user); err != nil {
 		return err
 	}
@@ -1109,6 +1114,7 @@ func (user *User) delete(identity *AuthSessionIdentity) (int64, error) {
 	}); err != nil {
 		return 0, err
 	}
+	InvalidateConcurrencyConfig()
 	if err := publishCommittedUserAuthVersion(user.Id, nextAuthVersion); err != nil {
 		return revokedAccessTokens, err
 	}
@@ -1154,6 +1160,7 @@ func (user *User) HardDelete() (int64, error) {
 	if err != nil {
 		return 0, err
 	}
+	InvalidateConcurrencyConfig()
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(common.LogText("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

@@ -25,6 +25,7 @@ import { cn } from '@/lib/utils'
 interface NumericSpinnerInputProps {
   value: number | null | undefined
   onChange: (value: number) => void
+  onPreview?: (value: number | null) => void
   onCommit?: () => void
   min?: number
   max?: number
@@ -37,6 +38,7 @@ interface NumericSpinnerInputProps {
 export function NumericSpinnerInput({
   value,
   onChange,
+  onPreview,
   onCommit,
   min = 0,
   max,
@@ -89,10 +91,12 @@ export function NumericSpinnerInput({
     const raw = e.target.value
     if (raw === '' || raw === '-') {
       setLocalValue(raw)
+      onPreview?.(null)
       return
     }
     if (!/^-?\d+$/.test(raw)) return
     setLocalValue(raw)
+    onPreview?.(clamp(Number(raw)))
   }
 
   const commitValue = () => {
@@ -128,6 +132,7 @@ export function NumericSpinnerInput({
       inputRef.current?.blur()
     } else if (e.key === 'Escape') {
       setEditing(false)
+      onPreview?.(null)
       setLocalValue(String(value ?? 0))
     }
   }

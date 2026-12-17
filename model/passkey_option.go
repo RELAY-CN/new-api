@@ -9,6 +9,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
@@ -242,6 +243,9 @@ func UpdatePasskeyDomainOptions(values map[string]string, preview bool, confirma
 	}
 	if err != nil {
 		return change, err
+	}
+	if _, changed := values[operation_setting.GlobalConcurrencyCapacityOptionKey]; changed {
+		InvalidateConcurrencyConfig()
 	}
 	BumpSyncTopic(SyncTopicOptions)
 	applyPasskeyDomainOptions(values)

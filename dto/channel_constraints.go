@@ -40,10 +40,12 @@ const (
 	FilterTaskPluginEndpoint ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket ChannelFilterKind = "responses_websocket"
+	FilterFailedChannels     ChannelFilterKind = "failed_channels"
 )
 
 type ChannelFilter struct {
 	Kind                   ChannelFilterKind
+	FailedChannelID        int
 	RequestPath            string
 	TaskPluginKey          string
 	TaskPluginKeys         []string

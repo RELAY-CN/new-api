@@ -25,8 +25,8 @@ import (
 )
 
 const (
-	InitialScannerBufferSize    = 64 << 10  // 64KB (64*1024)
-	DefaultMaxScannerBufferSize = 128 << 20 // 64MB (64*1024*1024) default SSE buffer size
+	InitialScannerBufferSize    = 2 << 10 // 常规增量事件很短，长行由 Scanner 按需扩容。
+	DefaultMaxScannerBufferSize = 128 << 20
 	DefaultPingInterval         = 10 * time.Second
 	// streamWriteTimeout bounds a write blocked on a client that stopped
 	// reading so the unconditional wg.Wait() in cleanup can always finish.

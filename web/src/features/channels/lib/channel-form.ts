@@ -221,8 +221,8 @@ export const channelFormSchema = z
         isOptionalModelMapping,
         'Model mapping must be a JSON object with string values'
       ),
-    priority: z.number().optional(),
-    weight: z.number().optional(),
+    priority: z.number().int().optional(),
+    weight: z.number().int().min(0).optional(),
     max_concurrency: z.number().int().min(0).optional(),
     test_model: z.string().optional(),
     auto_ban: z.number().optional(),

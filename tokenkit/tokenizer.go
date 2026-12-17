@@ -1,8 +1,10 @@
 package tokenkit
 
 import (
+	"crypto/sha256"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -22,6 +24,43 @@ var (
 // runs, and a cut changes the count only inside the run (under 0.5% for CJK).
 const maxRunBytes = 1024
 
+// 长会话重复提交历史前缀，只缓存分块摘要和计数，不保存用户正文。
+const countBlockBytes = 64 << 10
+
+type blockCount struct {
+	hash   [sha256.Size]byte
+	cl100k bool
+	count  int
+}
+
+var blockCounts [8192]atomic.Pointer[blockCount]
+
+func countBlock(encoder tokenizer.Codec, cl100k bool, text string) int {
+	if len(text) < countBlockBytes {
+		n, _ := encoder.Count(text)
+		return n
+	}
+	// 避免把整段 string 复制成同样大小的临时 []byte。
+	h := sha256.New()
+	var buf [4096]byte
+	for remaining := text; len(remaining) > 0; {
+		n := copy(buf[:], remaining)
+		h.Write(buf[:n])
+		remaining = remaining[n:]
+	}
+	var key [sha256.Size]byte
+	h.Sum(key[:0])
+	slot := &blockCounts[(int(key[0])<<8|int(key[1]))%len(blockCounts)]
+	if cached := slot.Load(); cached != nil && cached.hash == key && cached.cl100k == cl100k {
+		return cached.count
+	}
+	n, err := encoder.Count(text)
+	if err == nil {
+		slot.Store(&blockCount{key, cl100k, n})
+	}
+	return n
+}
+
 // Count returns the token count of text for model. GPT and o-series models
 // are counted with their tiktoken encoding; other models use Estimate.
 func Count(model, text string) int {
@@ -32,15 +71,23 @@ func Count(model, text string) int {
 	if ModelFamily(model) != FamilyOpenAI {
 		return Estimate(model, text)
 	}
-	encoder := o200kBase()
-	if usesCl100k(model) {
+	cl100k := usesCl100k(model)
+	var encoder tokenizer.Codec
+	if cl100k {
 		encoder = cl100kBase()
+	} else {
+		encoder = o200kBase()
 	}
 
 	total, start := 0, 0
 	runClass, runStart := runNone, 0
 	for i, r := range text {
 		class := runClassOf(r)
+		// 两种编码都把单空格和后面的英文单词合成一段，切在空格前不会拆开一个 token。
+		if i-start >= countBlockBytes && r == ' ' && runClass != runSpace && i+1 < len(text) && runClassOf(rune(text[i+1])) == runLetter && text[i+1] < utf8.RuneSelf {
+			total += countBlock(encoder, cl100k, text[start:i])
+			start = i
+		}
 		if class != runClass {
 			runClass, runStart = class, i
 			continue
@@ -51,8 +98,7 @@ func Count(model, text string) int {
 			start, runStart = i, i
 		}
 	}
-	n, _ := encoder.Count(text[start:])
-	return total + n
+	return total + countBlock(encoder, cl100k, text[start:])
 }
 
 type runClass int

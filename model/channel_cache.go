@@ -169,7 +169,7 @@ func GetRandomSatisfiedChannel(
 	}
 	channelSyncLock.RUnlock()
 	// Redis 准入可能等待网络，不能持有全局渠道缓存读锁。
-	return selectAdmittedChannel(candidates, retry, false, admission)
+	return selectAdmittedChannel(group, model, candidates, retry, admission)
 }
 
 func CacheGetChannel(id int) (*Channel, error) {

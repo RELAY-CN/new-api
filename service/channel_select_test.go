@@ -21,6 +21,97 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestSessionWeightedRouting(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, cached := range []bool{false, true} {
+		t.Run(fmt.Sprint(cached), func(t *testing.T) {
+			db := setupChannelSelectAutoGroupsTest(t)
+			common.MemoryCacheEnabled = cached
+			name := t.Name()
+			for _, id := range []int{1, 2, 3, 4} {
+				createChannelSelectAutoGroupsChannel(t, db, id, "default", name)
+			}
+			set := func(id, priority, weight int) {
+				fields := map[string]any{"priority": priority, "weight": weight}
+				require.NoError(t, db.Model(&model.Channel{}).Where("id = ?", id).Updates(fields).Error)
+				require.NoError(t, db.Model(&model.Ability{}).Where("channel_id = ?", id).Updates(fields).Error)
+			}
+			pick := func(failed ...int) int {
+				c := newCapacityRequest(t, 1)
+				for _, id := range failed {
+					AppendUsedChannel(c, id)
+					GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterFailedChannels, FailedChannelID: id})
+				}
+				ch, _, err := CacheGetRandomSatisfiedChannel(&RetryParam{Ctx: c, TokenGroup: "default", ModelName: name, Retry: common.GetPointer(len(failed))})
+				require.NoError(t, err)
+				require.NotNil(t, ch)
+				return ch.Id
+			}
+			for _, id := range []int{1, 2, 3} {
+				set(id, 2, 0)
+			}
+			set(4, 1, 999)
+			model.InitChannelCache()
+			assert.Equal(t, []int{1, 2, 3, 1, 2, 3}, []int{pick(), pick(), pick(), pick(), pick(), pick()})
+			assert.Equal(t, 3, pick(1, 2))
+			assert.Equal(t, 4, pick(1, 2, 3))
+			for i, weight := range []int{4, 1, 4} {
+				set(i+1, 2, weight)
+			}
+			model.InitChannelCache()
+			var counts [5]int
+			for range 90 {
+				counts[pick()]++
+			}
+			assert.Equal(t, [5]int{0, 40, 10, 40, 0}, counts)
+			set(1, 2, 0)
+			set(3, 1, 0)
+			model.InitChannelCache()
+			assert.Equal(t, []int{2, 1, 2}, []int{pick(), pick(), pick()})
+		})
+	}
+}
+
+func TestSessionWeightedRoutingOverlappingRequests(t *testing.T) {
+	db := setupChannelSelectAutoGroupsTest(t)
+	name := t.Name()
+	for _, id := range []int{601, 602, 603} {
+		createChannelSelectAutoGroupsChannel(t, db, id, "default", name)
+	}
+	model.InitChannelCache()
+	affinity := operation_setting.GetChannelAffinitySetting()
+	previous := *affinity
+	t.Cleanup(func() { *affinity = previous })
+	*affinity = operation_setting.ChannelAffinitySetting{Enabled: true, DefaultTTLSeconds: 60, MaxEntries: 100,
+		Rules: []operation_setting.ChannelAffinityRule{{Name: name, ModelRegex: []string{name}, SessionMode: "prefer", KeySources: []operation_setting.ChannelAffinityKeySource{{Type: "request_header", Key: "X-Session"}}}}}
+	pick := func(session string) (*gin.Context, int) {
+		c := newCapacityRequest(t, 1)
+		c.Request.Header.Set("X-Session", name+session)
+		ch, _, err := WaitForChannel(c, name, &RetryParam{Ctx: c, TokenGroup: "default", ModelName: name})
+		require.Nil(t, err)
+		require.NotNil(t, ch)
+		t.Cleanup(func() { ClearCurrentChannelAffinityCache(c) })
+		return c, ch.Id
+	}
+	first, a := pick("a")
+	second, again := pick("a")
+	third, b := pick("b")
+	assert.Equal(t, a, again, "同一会话的第二个请求早于第一个响应")
+	assert.Equal(t, 601+(a-601+1)%3, b)
+	RecordChannelAffinity(third, b)
+	ReleaseChannelCapacity(third)
+	resumed, bound := pick("b")
+	assert.Equal(t, b, bound, "首个响应成功后应使用持久绑定，不能再消耗轮转份额")
+	ReleaseChannelCapacity(resumed)
+	ReleaseChannelCapacity(second)
+	ReleaseChannelCapacity(first)
+	policy := RequestPolicy(first)
+	policy.OutcomeRecorded = true
+	RecordChannelAffinity(first, a)
+	_, ok := GetPreferredChannelByAffinity(first, name, "default")
+	assert.False(t, ok, "流式响应失败不能持久绑定渠道")
+}
+
 func TestChannelCapacityRouting(t *testing.T) {
 	db := setupChannelSelectAutoGroupsTest(t)
 	previousRedis := common.RedisEnabled
@@ -75,6 +166,18 @@ func TestChannelCapacityRouting(t *testing.T) {
 	_, _, selectErr = SelectChannelForRequest(blocked, modelName, &RetryParam{Ctx: blocked, TokenGroup: "default", ModelName: modelName})
 	require.NotNil(t, selectErr)
 	assert.Equal(t, http.StatusTooManyRequests, selectErr.StatusCode, "固定渠道也受容量限制")
+	waiting := newRequest()
+	result := make(chan *model.Channel, 1)
+	go func() {
+		ch, _, _ := WaitForChannel(waiting, modelName, &RetryParam{Ctx: waiting, TokenGroup: "default", ModelName: modelName})
+		result <- ch
+	}()
+	require.Eventually(t, func() bool { return channelWaiters.count(502) == 1 }, time.Second, time.Millisecond)
+	ReleaseChannelCapacity(next)
+	resumed := <-result
+	require.NotNil(t, resumed)
+	assert.Equal(t, 502, resumed.Id)
+	assert.Zero(t, channelWaiters.count(501))
 	ReleaseChannelCapacity(first)
 	selected, _, selectErr = SelectChannelForRequest(blocked, modelName, &RetryParam{Ctx: blocked, TokenGroup: "default", ModelName: modelName})
 	require.Nil(t, selectErr)

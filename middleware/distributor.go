@@ -53,6 +53,16 @@ func Distribute() func(c *gin.Context) {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
 		}
+		// 压缩或分块传输只在解析后知道原文长度，未读正文的协议不提前消费流。
+		if smallRelayLimit > 0 && c.Request.Method == http.MethodPost && c.Request.ContentLength < 0 {
+			value, _ := c.Get(common.KeyBodyStorage)
+			if storage, ok := value.(common.BodyStorage); ok && storage.Size() <= smallBodyBytes {
+				if !acquireSmallRelaySlot(c) {
+					return
+				}
+				defer smallRelaySlots.Release(1)
+			}
+		}
 		_, pinned, _ := constraints.ResolvedPin()
 		if !pinned {
 			// Select a channel for the user
@@ -103,7 +113,7 @@ func Distribute() func(c *gin.Context) {
 		if pinned || shouldSelectChannel {
 			// 用户租约必须先于渠道租约建立，渠道重试释放当前渠道时仍保留用户名额。
 			if userID := c.GetInt("id"); userID > 0 {
-				if err := service.AcquireUserConcurrency(c, userID); err != nil {
+				if err := service.WaitForUserConcurrency(c, userID); err != nil {
 					apiErr := service.UserConcurrencyAPIError(err)
 					if errors.Is(err, service.ErrUserConcurrencyStore) {
 						common.SysError(fmt.Sprintf("acquire user concurrency lease: %v", err))
@@ -126,8 +136,8 @@ func Distribute() func(c *gin.Context) {
 					}
 				}
 			}
-			if channel == nil {
-				channel, _, selectErr = service.SelectChannelForRequest(c, modelRequest.Model, &service.RetryParam{
+			if channel == nil && selectErr == nil {
+				channel, _, selectErr = service.WaitForChannel(c, modelRequest.Model, &service.RetryParam{
 					Ctx:         c,
 					ModelName:   modelRequest.Model,
 					TokenGroup:  usingGroup,
@@ -150,7 +160,10 @@ func Distribute() func(c *gin.Context) {
 			}
 		}
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
-		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
+		if setupErr := SetupContextForSelectedChannel(c, channel, modelRequest.Model); channel != nil && setupErr != nil {
+			abortWithOpenAiMessage(c, setupErr.StatusCode, setupErr.Error(), setupErr.GetErrorCode())
+			return
+		}
 		c.Next()
 		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)

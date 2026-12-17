@@ -22,6 +22,23 @@ type ChannelPriority struct {
 	Priority *int64 `json:"priority"`
 }
 
+// ChannelRouting 仅含管理台计算新会话占比所需的字段，避免加载或返回渠道密钥。
+type ChannelRouting struct {
+	ID       int     `json:"id"`
+	Group    string  `json:"group"`
+	Models   string  `json:"models"`
+	Status   int     `json:"status"`
+	Priority *int64  `json:"priority"`
+	Weight   *uint   `json:"weight"`
+	Tag      *string `json:"tag"`
+}
+
+func GetChannelRouting() ([]ChannelRouting, error) {
+	var routes []ChannelRouting
+	err := DB.Model(&Channel{}).Select("id", "group", "models", "status", "priority", "weight", "tag").Order("id").Find(&routes).Error
+	return routes, err
+}
+
 func (item ChannelPriority) value() int64 {
 	if item.Priority == nil {
 		return 0

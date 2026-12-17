@@ -85,6 +85,8 @@ func TestRelayClientCancellationDoesNotBlameChannel(t *testing.T) {
 	// 活跃客户端的真实上游故障仍应重试。
 	channel.BaseURL = &h.upstream.URL
 	h.install(t, channel)
+	require.NoError(t, h.newChannel(channel.Type, "alternate").Insert())
+	model.InitChannelCache()
 	h.upstream.respond = func(w http.ResponseWriter, attempt int, request capturedRequest) {
 		if attempt == 1 {
 			w.WriteHeader(http.StatusInternalServerError)

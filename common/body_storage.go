@@ -330,6 +330,9 @@ func CreateBodyStorage(data []byte) (BodyStorage, error) {
 	return newMemoryStorage(data), nil
 }
 
+// SmallRequestBodyBytes 以下的请求无需等待原文预算，可直接分配。
+const SmallRequestBodyBytes = 8 << 10
+
 // CreateBodyStorageFromReader 从 Reader 创建存储（用于大请求的流式处理）
 func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes int64) (BodyStorage, error) {
 	threshold := GetDiskCacheThresholdBytes()
@@ -352,10 +355,36 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 		return storage, nil
 	}
 
-	// 使用内存读取
-	data, err := io.ReadAll(io.LimitReader(reader, maxBytes+1))
-	if err != nil {
-		return nil, err
+	// 已知长度一次分配，仍以实际读取量执行上限。限制预分配，避免仅凭请求头占用大块内存。
+	limited := io.LimitReader(reader, maxBytes+1)
+	var data []byte
+	if contentLength > 0 && contentLength <= min(maxBytes, 16<<20) {
+		// 首次 Read 触发中间件的内存准入，等待中的连接只持有一个字节。
+		var first [1]byte
+		n := 0
+		if contentLength > SmallRequestBodyBytes {
+			var err error
+			n, err = limited.Read(first[:])
+			if err != nil && err != io.EOF {
+				return nil, err
+			}
+			if err == io.EOF {
+				contentLength = int64(n)
+			}
+		}
+		// ReadFrom 检查 EOF 前至少需要 MinRead 个空位，预留尾部以免容量翻倍。
+		buf := bytes.NewBuffer(make([]byte, 0, contentLength+bytes.MinRead))
+		buf.Write(first[:n])
+		if _, err := buf.ReadFrom(limited); err != nil {
+			return nil, err
+		}
+		data = buf.Bytes()
+	} else {
+		var err error
+		data, err = io.ReadAll(limited)
+		if err != nil {
+			return nil, err
+		}
 	}
 	if int64(len(data)) > maxBytes {
 		return nil, ErrRequestBodyTooLarge

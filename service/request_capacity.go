@@ -148,6 +148,7 @@ func stopRequestCapacityLease(lease *requestCapacityLease, generation uint64) {
 	}
 	if stop != nil {
 		stop()
+		notifyCapacityRelease(lease)
 	}
 }
 

@@ -96,6 +96,7 @@ import {
 import { parseUpstreamUpdateMeta } from '../lib/upstream-update-utils'
 import type { Channel } from '../types'
 import { ChannelBalanceDetails } from './channel-balance-details'
+import { ChannelRoutingPreview } from './channel-routing-preview'
 import { ChannelRowActionsLayoutContext } from './channel-row-actions-context'
 import { TaskPluginChannelBadge } from './channel-type-badge'
 import { useChannels } from './channels-provider'
@@ -243,7 +244,11 @@ function TagPriorityCell({ channel }: { channel: TagRow }) {
           }
           setConfirmOpen(false)
         }}
-      />
+      >
+        {confirmOpen && pendingValue !== null && (
+          <ChannelRoutingPreview draft={{ tag, priority: pendingValue }} />
+        )}
+      </ConfirmDialog>
     </>
   )
 }
@@ -260,6 +265,7 @@ function ChannelFieldCell({
   min: number
 }) {
   const queryClient = useQueryClient()
+  const [preview, setPreview] = useState<number | null>(null)
   const fieldUpdateScheduler = useMemo(
     () =>
       createChannelFieldUpdateScheduler((nextValue) => {
@@ -271,12 +277,29 @@ function ChannelFieldCell({
   useEffect(() => () => fieldUpdateScheduler.flush(), [fieldUpdateScheduler])
 
   return (
-    <NumericSpinnerInput
-      value={value ?? 0}
-      onChange={fieldUpdateScheduler.schedule}
-      onCommit={fieldUpdateScheduler.flush}
-      min={min}
-    />
+    <Tooltip
+      onOpenChange={(open) => {
+        if (!open) setPreview(null)
+      }}
+    >
+      <TooltipTrigger render={<div className='inline-flex' />}>
+        <NumericSpinnerInput
+          value={value ?? 0}
+          onPreview={setPreview}
+          onChange={(next) => {
+            setPreview(next)
+            fieldUpdateScheduler.schedule(next)
+          }}
+          onCommit={fieldUpdateScheduler.flush}
+          min={min}
+        />
+      </TooltipTrigger>
+      <TooltipContent className='max-w-sm'>
+        <ChannelRoutingPreview
+          draft={{ id: channelId, [field]: preview ?? value ?? 0 }}
+        />
+      </TooltipContent>
+    </Tooltip>
   )
 }
 
@@ -332,7 +355,11 @@ function TagWeightCell({ channel }: { channel: TagRow }) {
           }
           setConfirmOpen(false)
         }}
-      />
+      >
+        {confirmOpen && pendingValue !== null && (
+          <ChannelRoutingPreview draft={{ tag, weight: pendingValue }} />
+        )}
+      </ConfirmDialog>
     </>
   )
 }

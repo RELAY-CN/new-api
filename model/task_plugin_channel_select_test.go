@@ -10,6 +10,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestChannelCapacityDoesNotAdvanceRotation(t *testing.T) {
+	pick := func(accept bool) *Channel {
+		ch, err := selectAdmittedChannel("default", t.Name(), []*Channel{{Id: 1}, {Id: 2}, {Id: 3}}, 0, []ChannelAdmission{func(*Channel) (bool, error) { return accept, nil }})
+		require.NoError(t, err)
+		return ch
+	}
+	first := pick(true)
+	require.NotNil(t, first)
+	assert.Nil(t, pick(false))
+	next := pick(true)
+	require.NotNil(t, next)
+	assert.Equal(t, first.Id%3+1, next.Id)
+}
+
 func TestTaskPluginChannelSelectionFiltersBothCachePaths(t *testing.T) {
 	truncateTables(t)
 	priority := int64(0)
@@ -63,16 +77,17 @@ func TestSharedPluginKeysFilterBothChannelSources(t *testing.T) {
 	common.MemoryCacheEnabled = true
 	t.Cleanup(func() { common.MemoryCacheEnabled = originalMemoryCache; InitChannelCache() })
 	filters := []dto.ChannelFilter{{Kind: dto.FilterTaskPluginIdentity, TaskPluginKey: "alpha", TaskPluginKeys: []string{"alpha", "beta"}}}
-	var abilities []Ability
 	for index, key := range []string{"alpha", "beta", "unrelated"} {
 		setting := `{"task_plugin_key":"` + key + `"}`
 		channel := Channel{Id: 910001 + index, Type: constant.ChannelTypeTaskPlugin, Status: common.ChannelStatusEnabled, Name: key, Models: "shared", Group: "default", Setting: &setting}
 		require.NoError(t, channel.Insert())
-		abilities = append(abilities, Ability{ChannelId: channel.Id, Model: "shared", Group: "default", Enabled: true})
 		matches, _ := ChannelSatisfiesFilters(&channel, "shared", filters)
 		assert.Equal(t, index < 2, matches)
 	}
-	assert.Equal(t, abilities[:2], filterAbilitiesByConstraints(abilities, "shared", filters))
+	candidates, err := channelCandidates("default", "shared", "shared", filters)
+	require.NoError(t, err)
+	require.Len(t, candidates, 2)
+	assert.ElementsMatch(t, []int{910001, 910002}, []int{candidates[0].Id, candidates[1].Id})
 	InitChannelCache()
 	channelSyncLock.RLock()
 	kept, emptied := filterCandidateIDs([]int{910001, 910002, 910003}, "shared", filters)

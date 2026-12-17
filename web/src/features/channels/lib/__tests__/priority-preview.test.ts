@@ -23,6 +23,59 @@ import {
   applyPriorityPreview,
   previewPriorityDrop,
 } from '../channel-priority-order'
+import { routingShares } from '../channel-routing'
+
+test('new sessions use the highest enabled tier for each group and model', () => {
+  const draft = {
+    id: 1,
+    priority: 1,
+    weight: 4,
+    group: 'a,b',
+    models: 'x,y',
+    status: 1,
+  }
+  const peers = [
+    { ...draft, priority: 10 },
+    { ...draft, id: 2, group: 'a', weight: 1 },
+    { ...draft, id: 3, group: 'a' },
+    { ...draft, id: 4, models: 'y', priority: 2 },
+    { ...draft, id: 5, priority: 3, status: 2 },
+  ]
+  const rows = routingShares(peers, draft)
+  expect(
+    rows.map((r) => [r.group, r.model, r.highest, r.share, r.tierShare])
+  ).toEqual([
+    ['a', 'x', 1, 4 / 9, 4 / 9],
+    ['a', 'y', 2, 0, 4 / 9],
+    ['b', 'x', 1, 1, 1],
+    ['b', 'y', 2, 0, 1],
+  ])
+  expect(routingShares(peers, { ...draft, status: 2 })).toEqual([])
+})
+
+test('zero adjusts all weights in its own tier and tag changes apply together', () => {
+  const first = {
+    id: 1,
+    priority: 0,
+    weight: 4,
+    group: 'a',
+    models: 'x,x',
+    status: 1,
+    tag: 't',
+  }
+  const peers = [
+    first,
+    { ...first, id: 2 },
+    { ...first, id: 3, tag: 'other', weight: 1 },
+  ]
+  expect(
+    routingShares(peers, { tag: 't', weight: 0 }).map((r) => r.share)
+  ).toEqual([1 / 4, 1 / 4])
+  expect(routingShares(peers, { id: 3, priority: 1 })[0].share).toBe(1)
+  expect(routingShares(peers, { ...first, id: 0, group: 'new' })[0].share).toBe(
+    1
+  )
+})
 
 const channels = [
   { id: 4, priority: 100 },

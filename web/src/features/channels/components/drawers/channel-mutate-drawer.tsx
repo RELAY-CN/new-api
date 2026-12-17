@@ -212,6 +212,7 @@ import {
 import type { Channel } from '../../types'
 import { ChannelPluginExtensions } from '../channel-plugin-extensions'
 import { ChannelQuickOptions } from '../channel-quick-options'
+import { ChannelRoutingPreview } from '../channel-routing-preview'
 import { ChannelTypeLogo } from '../channel-type-badge'
 import { useChannels } from '../channels-provider'
 import { AdvancedCustomEditorDialog } from '../dialogs/advanced-custom-editor-dialog'
@@ -2390,6 +2391,7 @@ export function ChannelMutateDrawer({
               <FormControl>
                 <Input
                   type='number'
+                  min={0}
                   placeholder='0'
                   {...field}
                   onChange={(e) => field.onChange(Number(e.target.value))}
@@ -2401,6 +2403,18 @@ export function ChannelMutateDrawer({
           )}
         />
       </div>
+      {open && currentGroups?.length > 0 && currentModels && (
+        <ChannelRoutingPreview
+          draft={{
+            id: channelId ?? 0,
+            group: currentGroups.join(','),
+            models: currentModels,
+            status: currentStatus,
+            priority: formValues.priority ?? 0,
+            weight: formValues.weight ?? 0,
+          }}
+        />
+      )}
 
       <FormField
         control={form.control}

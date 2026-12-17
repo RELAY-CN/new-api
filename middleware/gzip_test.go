@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net/http"
@@ -10,12 +11,74 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/gin-gonic/gin"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/semaphore"
 )
+
+func TestRequestBodyBudget(t *testing.T) {
+	previous, previousSize := bodyBudget, bodyBudgetBytes
+	t.Cleanup(func() { bodyBudget, bodyBudgetBytes = previous, previousSize })
+	bodyBudgetBytes = smallBodyBytes + 1
+	bodyBudget = semaphore.NewWeighted(bodyBudgetBytes)
+	router := gin.New()
+	router.POST("/", RelayRequestBudget(), BodyStorageCleanup(), BodyStorageCleanup(), func(c *gin.Context) {
+		storage, err := common.GetBodyStorage(c)
+		if c.Request.Context().Err() != nil {
+			require.ErrorIs(t, err, context.Canceled)
+			return
+		}
+		require.NoError(t, err)
+		assert.Equal(t, bodyBudgetBytes, storage.Size())
+		assert.False(t, bodyBudget.TryAcquire(1))
+	})
+	payload := bytes.Repeat([]byte("x"), int(bodyBudgetBytes))
+	for _, size := range []int64{bodyBudgetBytes, -1} {
+		request := httptest.NewRequest("POST", "/", bytes.NewReader(payload))
+		request.ContentLength = size
+		router.ServeHTTP(httptest.NewRecorder(), request)
+		require.True(t, bodyBudget.TryAcquire(bodyBudgetBytes))
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		request = httptest.NewRequestWithContext(ctx, "POST", "/", bytes.NewReader(payload))
+		request.ContentLength = size
+		router.ServeHTTP(httptest.NewRecorder(), request)
+		bodyBudget.Release(bodyBudgetBytes)
+	}
+}
+
+func TestRelayCapacityCancellation(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	previous, size := smallRelaySlots, smallRelayLimit
+	t.Cleanup(func() { smallRelaySlots, smallRelayLimit = previous, size })
+	smallRelayLimit, smallRelaySlots = 1, semaphore.NewWeighted(1)
+	router := gin.New()
+	router.POST("/", RelayRequestBudget(), BodyStorageCleanup(), Distribute())
+	require.True(t, smallRelaySlots.TryAcquire(1))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequestWithContext(ctx, "POST", "/", nil))
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	assert.Contains(t, rec.Body.String(), "relay_request_queue_full")
+	chunked := httptest.NewRequestWithContext(ctx, "POST", "/", bytes.NewBufferString(`{"model":"small"}`))
+	chunked.ContentLength = -1
+	chunked.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, chunked)
+	assert.Equal(t, http.StatusTooManyRequests, rec.Code)
+	assert.Contains(t, rec.Body.String(), "relay_request_queue_full")
+	smallRelaySlots.Release(1)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest("POST", "/", nil))
+	assert.Equal(t, http.StatusBadRequest, rec.Code)
+	assert.True(t, smallRelaySlots.TryAcquire(1), "校验失败后应归还名额")
+}
 
 var zstdMagic = []byte{0x28, 0xb5, 0x2f, 0xfd}
 
@@ -29,6 +92,7 @@ func readZstdBody(t *testing.T, body []byte) ([]byte, error) {
 	var data []byte
 	var readErr error
 	router.POST("/v1/chat/completions", DecompressRequestMiddleware(), func(c *gin.Context) {
+		assert.EqualValues(t, -1, c.Request.ContentLength)
 		data, readErr = io.ReadAll(c.Request.Body)
 	})
 	request := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", bytes.NewReader(body))

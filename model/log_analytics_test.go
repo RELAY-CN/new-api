@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,6 +16,39 @@ import (
 	"gorm.io/gorm"
 	"gorm.io/gorm/schema"
 )
+
+func TestSQLiteConcurrentConsumeLogs(t *testing.T) {
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	pool, err := db.DB()
+	require.NoError(t, err)
+	pool.SetMaxOpenConns(1)
+	t.Cleanup(func() { require.NoError(t, pool.Close()) })
+	require.NoError(t, db.AutoMigrate(&Log{}))
+	previous, enabled := LOG_DB, common.BatchUpdateEnabled
+	LOG_DB, common.BatchUpdateEnabled = db, true
+	t.Cleanup(func() { LOG_DB, common.BatchUpdateEnabled = previous, enabled })
+	const count = 65
+	var wg sync.WaitGroup
+	records := make([]Log, count)
+	errs := make([]error, count)
+	for i := range records {
+		records[i] = Log{Type: LogTypeConsume, UserId: i + 1}
+		wg.Go(func() { errs[i] = createLog(&records[i]) })
+	}
+	wg.Wait()
+	for i, record := range records {
+		require.NoError(t, errs[i])
+		require.Positive(t, record.Id)
+		var persisted Log
+		require.NoError(t, db.First(&persisted, record.Id).Error)
+		assert.Equal(t, i+1, persisted.UserId)
+		require.NotEmpty(t, persisted.RequestId)
+		assert.Equal(t, record.RequestId, persisted.RequestId)
+	}
+	require.NoError(t, db.Migrator().DropTable(&Log{}))
+	require.Error(t, createLog(&Log{Type: LogTypeConsume}))
+}
 
 func TestLogAnalyticsAndChannelAdmissionDatabaseMatrix(t *testing.T) {
 	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {

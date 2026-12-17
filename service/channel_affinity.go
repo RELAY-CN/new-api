@@ -27,6 +27,7 @@ const (
 	ginKeyChannelAffinityLogInfo     = "channel_affinity_log_info"
 	ginKeyChannelAffinitySkipRetry   = "channel_affinity_skip_retry_on_failure"
 	ginKeyChannelAffinityRetryOffset = "channel_affinity_retry_offset"
+	ginKeyPendingAffinity            = "pending_channel_affinity"
 
 	channelAffinityCacheNamespace           = "new-api:channel_affinity:v1"
 	channelAffinityUsageCacheStatsNamespace = "new-api:channel_affinity_usage_cache_stats:v1"
@@ -562,6 +563,41 @@ func ApplyChannelAffinityOverrideTemplate(c *gin.Context, paramOverride map[stri
 	return mergedParam, true
 }
 
+// 首次选路到首个成功响应之间，共用临时绑定。只串行化同一会话的选路，不锁住上游或排队。
+type pendingAffinity struct {
+	sync.Mutex
+	key       string
+	channelID int
+	refs      int
+}
+
+var pendingSessions = struct {
+	sync.Mutex
+	byKey map[string]*pendingAffinity
+}{byKey: make(map[string]*pendingAffinity)}
+
+func lockPendingAffinity(key string) *pendingAffinity {
+	pendingSessions.Lock()
+	session := pendingSessions.byKey[key]
+	if session == nil {
+		session = &pendingAffinity{key: key}
+		pendingSessions.byKey[key] = session
+	}
+	session.refs++
+	pendingSessions.Unlock()
+	session.Lock()
+	return session
+}
+
+func (p *pendingAffinity) release() {
+	pendingSessions.Lock()
+	defer pendingSessions.Unlock()
+	p.refs--
+	if p.refs == 0 {
+		delete(pendingSessions.byKey, p.key)
+	}
+}
+
 func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup string) (int, bool) {
 	setting := operation_setting.GetChannelAffinitySetting()
 	state := RequestPolicy(c)
@@ -746,7 +782,7 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		return
 	}
 	setting := operation_setting.GetChannelAffinitySetting()
-	if RequestPolicy(c).SessionMode == "off" {
+	if state := RequestPolicy(c); state.SessionMode == "off" || state.OutcomeRecorded && !state.Successful {
 		return
 	}
 	if setting == nil || !setting.Enabled {

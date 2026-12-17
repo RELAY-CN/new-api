@@ -242,14 +242,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			newAPIError = relayHandler(c, relayInfo)
 		}
 		finishReply()
-		service.ReleaseChannelCapacity(c)
 
 		if newAPIError == nil {
+			// 成功时由分发中间件先写入会话绑定，再释放临时绑定与渠道名额。
 			service.MarkRequestPolicySuccess(c, relayInfo.StreamStatus)
 			relayInfo.LastError = nil
 			return
 		}
 
+		service.ReleaseChannelCapacity(c)
 		newAPIError = service.NormalizeViolationFeeError(newAPIError)
 		relayInfo.LastError = newAPIError
 		// 释放租约后已恢复客户端 context；取消不归咎于渠道，退款仍由 defer 执行。
@@ -328,16 +329,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 		service.RequestPolicy(c).BeginAttempt(channel, info.UsingGroup)
 		return channel, nil
 	}
-	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
-	if err != nil {
-		if errors.Is(err, service.ErrChannelCapacity) || errors.Is(err, service.ErrChannelCapacityStore) {
-			capacityErr := service.ChannelCapacityError(err)
-			return nil, types.NewErrorWithStatusCode(errors.New(capacityErr.Message), capacityErr.Code, capacityErr.StatusCode, types.ErrOptionWithSkipRetry())
+	channel, selectGroup, selectErr := service.WaitForChannel(c, info.OriginModelName, retryParam)
+	if selectErr != nil {
+		if selectErr.NoAvailableChannel && info.LastError != nil {
+			// 排除已失败的候选后没有其他渠道，保留最后一次上游响应。
+			return nil, info.LastError
 		}
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryGetChannelFailed, map[string]any{"Group": selectGroup, "Model": info.OriginModelName, "Error": err.Error()})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-	}
-	if channel == nil {
-		return nil, types.NewError(errors.New(i18n.T(c, i18n.MsgRelayRetryNoAvailableChannel, map[string]any{"Group": selectGroup, "Model": info.OriginModelName})), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+		return nil, selectErr.APIError(c)
 	}
 
 	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
@@ -681,6 +679,9 @@ func executeTaskSubmissionWith(
 			var channelErr *types.NewAPIError
 			channel, channelErr = getChannel(c, relayInfo, retryParam)
 			if channelErr != nil {
+				if channelErr == relayInfo.LastError && taskErr != nil {
+					break
+				}
 				logger.LogError(c, channelErr.Error())
 				taskErr = service.TaskErrorWrapperLocal(channelErr.Err, "get_channel_failed", channelErr.StatusCode)
 				break
@@ -733,6 +734,9 @@ func executeTaskSubmissionWith(
 		diagnostics.attemptFailed(retryParam.GetRetry()+1, channel, taskErr, willRetry)
 		if !willRetry {
 			break
+		}
+		if relayInfo.LockedChannel == nil {
+			service.ReleaseChannelCapacity(c)
 		}
 	}
 

@@ -160,14 +160,71 @@ func TestUserConcurrencyExpiryObservationAndRenewal(t *testing.T) {
 }
 
 func TestUserConcurrencyPoolEnableTracksExistingRequests(t *testing.T) {
-	db, _ := setupUserCapacity(t, false)
+	setupUserCapacity(t, false)
+	previous := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	t.Cleanup(func() { common.OptionMap = previous })
 	first := newCapacityRequest(t, 41)
 	require.NoError(t, AcquireUserConcurrency(first, 41))
-	require.NoError(t, db.Model(&model.Option{}).Where(map[string]any{"key": operation_setting.GlobalConcurrencyCapacityOptionKey}).Update("value", "1").Error)
-	require.NoError(t, db.Model(&model.Option{}).Where(map[string]any{"key": model.ConcurrencyRevisionOptionKey}).Update("value", "2").Error)
+	require.NoError(t, model.UpdateOption(operation_setting.GlobalConcurrencyCapacityOptionKey, "1"))
 	assert.ErrorIs(t, AcquireUserConcurrency(newCapacityRequest(t, 42), 42), ErrUserConcurrencyLimit)
 	ReleaseUserConcurrency(first)
 	require.NoError(t, AcquireUserConcurrency(newCapacityRequest(t, 42), 42))
+}
+
+func TestUserConcurrencyLocalCache(t *testing.T) {
+	db, _ := setupUserCapacity(t, false)
+	require.NoError(t, db.Create(&model.User{Id: 41, Username: "cached", MaxConcurrency: common.GetPointer(1)}).Error)
+	require.NoError(t, RebuildUserConcurrencyReservations())
+	queries := 0
+	require.NoError(t, db.Callback().Query().Before("gorm:query").Register("count_capacity_queries", func(*gorm.DB) { queries++ }))
+	require.NoError(t, AcquireUserConcurrency(newCapacityRequest(t, 41), 41))
+	require.ErrorIs(t, AcquireUserConcurrency(newCapacityRequest(t, 41), 41), ErrUserConcurrencyLimit)
+	assert.Zero(t, queries)
+}
+
+func TestWaitForUserConcurrency(t *testing.T) {
+	db, _ := setupUserCapacity(t, false)
+	require.NoError(t, db.Create(&model.User{Id: 41, Username: "queue", MaxConcurrency: common.GetPointer(1)}).Error)
+	first, second, third := newCapacityRequest(t, 41), newCapacityRequest(t, 41), newCapacityRequest(t, 41)
+	require.NoError(t, WaitForUserConcurrency(first, 41))
+	result := make(chan error, 1)
+	go func() { result <- WaitForUserConcurrency(second, 41) }()
+	require.Eventually(t, func() bool { return userWaiters.count(41) == 1 }, time.Second, time.Millisecond)
+	ReleaseUserConcurrency(first)
+	require.NoError(t, <-result)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	third.Request = third.Request.WithContext(ctx)
+	go func() { result <- WaitForUserConcurrency(third, 41) }()
+	require.Eventually(t, func() bool { return userWaiters.count(41) == 1 }, time.Second, time.Millisecond)
+	cancel()
+	require.ErrorIs(t, <-result, context.Canceled)
+	assert.Zero(t, userWaiters.count(41))
+	_, err := model.UpdateUserConcurrency(41, common.GetPointer(2), nil)
+	require.NoError(t, err)
+	require.NoError(t, AcquireUserConcurrency(first, 41), "配置提交后立即生效")
+}
+
+func (q *capacityQueue) count(id int) int {
+	q.Lock()
+	defer q.Unlock()
+	return len(q.waiters[id])
+}
+
+func TestCapacityQueueBoundAndTimeout(t *testing.T) {
+	q := capacityQueue{limit: 1}
+	done := make(chan error, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	blocked := func() bool { return false }
+	go func() { done <- q.wait(ctx, []int{1}, time.Second, blocked) }()
+	require.Eventually(t, func() bool { return q.count(1) == 1 }, time.Second, time.Millisecond)
+	require.ErrorIs(t, q.wait(t.Context(), []int{1}, time.Second, blocked), errQueueFull)
+	require.ErrorIs(t, q.wait(t.Context(), []int{2}, time.Millisecond, blocked), context.DeadlineExceeded)
+	cancel()
+	require.ErrorIs(t, <-done, context.Canceled)
+	assert.Zero(t, q.count(1))
 }
 
 func TestDetachedSubmissionRetainsConcurrencyAfterClientDisconnect(t *testing.T) {

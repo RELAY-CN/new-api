@@ -81,3 +81,17 @@ func TestCountCutsOnlyLongRuns(t *testing.T) {
 		assert.InEpsilon(t, exact, Count("gpt-5.6-sol", text), 0.005)
 	}
 }
+
+func TestCountLargeConversation(t *testing.T) {
+	text := strings.Repeat("Alice's HTTP input 12345\n中文测试，hello world!  path/to/a. \n", 3200)
+	for _, tc := range []struct {
+		model   string
+		encoder *codec.Codec
+	}{{"gpt-4", codec.NewCl100kBase()}, {"gpt-4o-mini", codec.NewO200kBase()}} {
+		for _, input := range []string{text, text + "next turn"} {
+			want, err := tc.encoder.Count(input)
+			require.NoError(t, err)
+			assert.Equal(t, want, Count(tc.model, input))
+		}
+	}
+}

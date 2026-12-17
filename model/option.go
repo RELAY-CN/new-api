@@ -349,6 +349,9 @@ func UpdateOptionsBulk(values map[string]string) error {
 	if err != nil {
 		return err
 	}
+	if _, changed := values[operation_setting.GlobalConcurrencyCapacityOptionKey]; changed {
+		InvalidateConcurrencyConfig()
+	}
 	BumpSyncTopic(SyncTopicOptions)
 	for k, v := range values {
 		if err := updateOptionMap(k, v); err != nil {

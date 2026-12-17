@@ -18,6 +18,10 @@ const channelLeaseKey = "channel_capacity_lease"
 
 // ReleaseChannelCapacity 释放当前请求持有的渠道容量，可在重试与中间件退出时重复调用。
 func ReleaseChannelCapacity(c *gin.Context) {
+	if value, ok := c.Get(ginKeyPendingAffinity); ok && value != nil {
+		value.(*pendingAffinity).release()
+		c.Set(ginKeyPendingAffinity, nil)
+	}
 	releaseRequestCapacity(c, channelLeaseKey)
 }
 

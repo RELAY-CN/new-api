@@ -10,6 +10,15 @@ import (
 )
 
 func GetChannelPriorityOrder(c *gin.Context) {
+	if c.Query("routing") == "true" {
+		routes, err := model.GetChannelRouting()
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "data": routes})
+		return
+	}
 	order, err := model.GetChannelPriorityOrder()
 	if err != nil {
 		common.ApiError(c, err)

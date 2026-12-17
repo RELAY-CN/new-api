@@ -17,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	appconstant "github.com/QuantumNous/new-api/constant"
 	appdto "github.com/QuantumNous/new-api/dto"
-	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/middleware"
 	appmodel "github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
@@ -280,7 +279,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	if s.lockedModel != "" && modelName != s.lockedModel {
 		return newResponsesWSInvalidRequestError(fmt.Errorf("responses websocket connection is locked to model %q", s.lockedModel))
 	}
-	if err := service.AcquireUserConcurrency(c, c.GetInt("id")); err != nil {
+	if err := service.WaitForUserConcurrency(c, c.GetInt("id")); err != nil {
 		if errors.Is(err, service.ErrUserConcurrencyStore) {
 			common.SysError(fmt.Sprintf("acquire user concurrency lease: %v", err))
 		}
@@ -315,7 +314,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 		}
-		accepted, err := service.AcquireChannelCapacity(c, channel)
+		accepted, err := service.WaitForChannelCapacity(c, channel)
 		if err != nil || !accepted {
 			if err == nil {
 				err = service.ErrChannelCapacity
@@ -351,6 +350,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			var channel *appmodel.Channel
 			channel, apiErr = selectResponsesWSChannel(c, modelName, retry)
 			if apiErr != nil {
+				if info != nil && info.LastError != nil && apiErr.GetErrorCode() == types.ErrorCodeModelNotFound && apiErr.StatusCode == http.StatusNotFound {
+					return info.LastError
+				}
 				return apiErr
 			}
 			service.AppendUsedChannel(c, channel.Id)
@@ -1135,17 +1137,9 @@ func selectResponsesWSChannel(c *gin.Context, modelName string, retryParam *serv
 	}) {
 		constraints.AddFilter(appdto.ChannelFilter{Kind: appdto.FilterResponsesWebSocket})
 	}
-	channel, _, selectErr := service.SelectChannelForRequest(c, modelName, retryParam)
+	channel, _, selectErr := service.WaitForChannel(c, modelName, retryParam)
 	if selectErr != nil {
-		message := selectErr.Message
-		if selectErr.MessageID != "" {
-			message = i18n.T(c, selectErr.MessageID, selectErr.Params)
-		}
-		code := selectErr.Code
-		if code == "" {
-			code = types.ErrorCodeGetChannelFailed
-		}
-		return nil, types.NewErrorWithStatusCode(errors.New(message), code, selectErr.StatusCode, types.ErrOptionWithSkipRetry())
+		return nil, selectErr.APIError(c)
 	}
 	if err := middleware.SetupContextForSelectedChannel(c, channel, modelName); err != nil {
 		return nil, err

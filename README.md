@@ -206,14 +206,19 @@ curl --fail-with-body http://localhost:3000/v1/responses \
 
 ### Docker Compose
 
-The repository's [Compose configuration](./docker-compose.yml) starts **New API + PostgreSQL + Redis** by default. It also contains examples for MySQL and a separate ClickHouse log database.
+The [Compose configuration](./docker-compose.yml) runs one **New API** instance with SQLite WAL, in-process caching and batched updates. Redis is optional. The existing data and log mounts are preserved. Docker rotates runtime logs, and usage and error records still go to the database. Keep existing external database settings on upgrades and back up before switching storage.
 
 ```bash
 git clone https://github.com/QuantumNous/new-api.git
 cd new-api
 ```
 
-Before starting, edit `docker-compose.yml`: replace the database and Redis example passwords in both the services and connection strings, and set a persistent random `SESSION_SECRET` (generate one with `openssl rand -hex 32`). For an HTTPS console, configure `SESSION_COOKIE_SECURE=true` and `SESSION_COOKIE_TRUSTED_URL` with its exact public HTTPS origin.
+Use an image built from this repository for the following optimizations. Make sure `/home/rocky/data` is writable and set a persistent random `SESSION_SECRET` (generate one with `openssl rand -hex 32`). For an HTTPS console, configure `SESSION_COOKIE_SECURE=true` and `SESSION_COOKIE_TRUSTED_URL` with its exact public HTTPS origin.
+
+- Requests wait up to 30 seconds each for user capacity and for a free eligible channel. Queues hold up to 20 requests per user and 100 per channel. A full queue or timeout returns 429.
+- With `BATCH_UPDATE_ENABLED=true`, concurrent SQLite usage log writes share a commit in batches of up to 32 rows. Each caller waits for the result. A single write incurs no batching delay.
+- For each group and model, new sessions rotate by weight at the highest available priority. If any weight is zero, all weights at that priority increase by one. Matching sessions reuse their binding. Eligible retries exclude failed channels. Rotation state resets on restart.
+- `RELAY_MAX_SMALL_REQUESTS=256` lets up to 256 small relay POST requests (up to 8 KiB) proceed at once. Additional requests wait up to 30 seconds. `REQUEST_BODY_BUDGET_MB=12` limits concurrent large request bodies. A larger request uses the budget exclusively. Requests wait up to two minutes. Raise the budget to process more large contexts in parallel. Parsing, conversion and connections need additional memory. `GOMEMLIMIT` is a soft Go target, and peak memory depends on the workload.
 
 ```bash
 docker compose up -d

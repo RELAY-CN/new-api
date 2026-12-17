@@ -244,7 +244,8 @@ func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
 	require.NoError(t, err)
 	require.NoError(t, service.RebuildUserConcurrencyReservations())
 	finish := make(chan struct{})
-	defer func() { close(finish); h.waitIdle(t) }()
+	release := sync.OnceFunc(func() { close(finish) })
+	defer func() { release(); h.waitIdle(t) }()
 	h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hello\"}\n\n")
@@ -253,19 +254,18 @@ func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
 		_, _ = io.WriteString(w, "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n")
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
-	// 前三条流都收到正文且尚未结束时，第四个请求才应被拒绝。
-	for i := range 4 {
+	// 前三条流都已返回正文，第四条流必须等名额释放才发往上游。
+	newRequest := func() *http.Request {
 		req, err := http.NewRequest(http.MethodPost, h.gateway.URL+"/v1/responses", strings.NewReader(`{"model":"`+relayTestModel+`","input":"hello","stream":true}`))
 		require.NoError(t, err)
 		req.Header.Set("Authorization", "Bearer "+relayTestToken)
 		req.Header.Set("Content-Type", "application/json")
-		res, err := client.Do(req)
+		return req
+	}
+	for i := range 3 {
+		res, err := client.Do(newRequest())
 		require.NoError(t, err, "request %d", i+1)
 		defer res.Body.Close()
-		if i == 3 {
-			require.Equal(t, http.StatusTooManyRequests, res.StatusCode)
-			break
-		}
 		require.Equal(t, http.StatusOK, res.StatusCode)
 		scanner := bufio.NewScanner(res.Body)
 		for scanner.Scan() && !strings.Contains(scanner.Text(), "hello") {
@@ -273,6 +273,19 @@ func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
 		require.NoError(t, scanner.Err())
 		require.Contains(t, scanner.Text(), "hello")
 	}
+	fourth := newRequest()
+	result := make(chan int, 1)
+	go func() {
+		res, err := client.Do(fourth)
+		if err != nil {
+			result <- 0
+			return
+		}
+		defer res.Body.Close()
+		_, _ = io.Copy(io.Discard, res.Body)
+		result <- res.StatusCode
+	}()
+	require.Eventually(t, func() bool { return h.active.Load() == 4 }, time.Second, time.Millisecond)
 	assert.Len(t, h.upstream.captured(), 3)
 
 	id := strconv.Itoa(h.userID)
@@ -296,6 +309,9 @@ func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
 			assert.JSONEq(t, `{"current_concurrency":3,"max_concurrency":3}`, gjson.Get(rec.Body.String(), tc.path).Raw)
 		}
 	}
+	release()
+	assert.Equal(t, http.StatusOK, <-result)
+	assert.Len(t, h.upstream.captured(), 4)
 }
 
 // A relay-only plugin is an Advanced Custom channel under another name: the
@@ -1241,6 +1257,8 @@ func TestPluginConverterMapsVendorErrors(t *testing.T) {
 			registerRelayPlugin(t, strings.ReplaceAll(vendorPlugin, "%KEY%", "relay-vendor"))
 			harness.upstream.respond = respondWith(tc.status, "application/json", tc.reply)
 			harness.install(t, harness.pluginChannel("relay-vendor", "sk-static"))
+			require.NoError(t, harness.pluginChannel("relay-vendor", "sk-alternate").Insert())
+			model.InitChannelCache()
 
 			outcome := harness.post(t, "/v1/chat/completions", relayTestBody)
 

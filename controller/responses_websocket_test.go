@@ -1083,6 +1083,12 @@ func TestResponsesHTTPHealthCountsFinalResult(t *testing.T) {
 			}))
 			t.Cleanup(upstream.Close)
 			require.NoError(t, model.DB.Model(&model.Channel{}).Where("name = ?", "responses-ws-upstream").Update("base_url", upstream.URL).Error)
+			if tc.attempts > 1 {
+				var alternate model.Channel
+				require.NoError(t, model.DB.Where("name = ?", "responses-ws-upstream").First(&alternate).Error)
+				alternate.Id, alternate.Name = 0, "responses-ws-alternate"
+				require.NoError(t, alternate.Insert())
+			}
 			request, err := http.NewRequest(http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello"}`))
 			require.NoError(t, err)
 			request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)

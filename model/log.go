@@ -3,6 +3,7 @@ package model
 import (
 	"context"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -99,7 +100,57 @@ func ensureLogRequestId(log *Log) {
 
 func createLog(log *Log) error {
 	ensureLogRequestId(log)
+	if common.BatchUpdateEnabled && log.Type == LogTypeConsume && common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		return writeSQLiteConsumeLog(log)
+	}
 	return LOG_DB.Create(log).Error
+}
+
+type consumeLogBatch struct {
+	rows []*Log
+	done chan struct{}
+	err  error
+}
+
+var sqliteLogWriter struct {
+	sync.Mutex
+	tail *consumeLogBatch
+}
+
+// SQLite 同时只有一个写者。仅合并上一笔提交期间到达的消费记录，所有调用方等到提交完成。
+func writeSQLiteConsumeLog(log *Log) error {
+	const maxRows = 32 // 每条记录的参数总数需兼容 SQLite 的 999 参数限制。
+	sqliteLogWriter.Lock()
+	previous := sqliteLogWriter.tail
+	if previous != nil && previous.rows != nil && len(previous.rows) < maxRows {
+		previous.rows = append(previous.rows, log)
+		sqliteLogWriter.Unlock()
+		<-previous.done
+		return previous.err
+	}
+	batch := &consumeLogBatch{rows: []*Log{log}, done: make(chan struct{})}
+	sqliteLogWriter.tail = batch
+	sqliteLogWriter.Unlock()
+	if previous != nil {
+		<-previous.done
+	}
+	sqliteLogWriter.Lock()
+	rows := batch.rows
+	// 写入期间封存当前批次，后续请求只向下一个批次追加。
+	batch.rows = nil
+	sqliteLogWriter.Unlock()
+	// 即使数据库回调异常退出，也必须唤醒后续批次，且本批等待者不能收到成功。
+	batch.err = gorm.ErrInvalidTransaction
+	defer func() {
+		sqliteLogWriter.Lock()
+		if sqliteLogWriter.tail == batch {
+			sqliteLogWriter.tail = nil
+		}
+		close(batch.done)
+		sqliteLogWriter.Unlock()
+	}()
+	batch.err = LOG_DB.Create(&rows).Error
+	return batch.err
 }
 
 func clickHouseLogOrder(prefix string) string {
@@ -325,7 +376,9 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	if !common.LogConsumeEnabled {
 		return
 	}
-	logger.LogInfo(c, common.LogText("record consume log: userId=%d, params=%s", userId, common.GetJsonString(params)))
+	if common.DebugEnabled {
+		logger.LogDebug(c, "record consume log: userId=%d, params=%s", userId, common.GetJsonString(params))
+	}
 	username := c.GetString("username")
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)

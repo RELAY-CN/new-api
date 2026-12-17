@@ -102,12 +102,22 @@ func TestChannelPriorityDatabaseMatrix(t *testing.T) {
 			high, low, zero := int64(100), int64(99), int64(0)
 			w1, w2, w3, w4 := uint(11), uint(22), uint(33), uint(44)
 			channels := []Channel{
-				{Name: "high", Priority: &high, Weight: &w1, Key: "preserved", Status: 1},
+				{Name: "high", Priority: &high, Weight: &w1, Key: "preserved", Status: 1, Group: "default,second", Models: "test"},
 				{Name: "low", Priority: &low, Weight: &w2, Status: 1},
 				{Name: "peer", Priority: &low, Weight: &w3, Status: 1},
 				{Name: "moving", Priority: &zero, Weight: &w4, Status: 1},
 			}
 			require.NoError(t, db.Create(&channels).Error)
+			routes, err := GetChannelRouting()
+			require.NoError(t, err)
+			require.Len(t, routes, len(channels))
+			assert.Equal(t, "default,second", routes[0].Group)
+			assert.Equal(t, "test", routes[0].Models)
+			assert.Equal(t, &w1, routes[0].Weight)
+			data, err := common.Marshal(routes)
+			require.NoError(t, err)
+			assert.NotContains(t, string(data), "preserved")
+			assert.NotContains(t, string(data), `"key"`)
 			for _, channel := range channels {
 				for _, group := range []string{"default", "second"} {
 					require.NoError(t, db.Create(&Ability{Group: group, Model: "test", ChannelId: channel.Id, Priority: channel.Priority, Weight: uint(*channel.Weight), Enabled: true}).Error)

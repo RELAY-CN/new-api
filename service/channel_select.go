@@ -53,6 +53,7 @@ type RetryParam struct {
 	RequestPath  string
 	Retry        *int
 	resetNextTry bool
+	fullChannels []int
 }
 
 func (p *RetryParam) GetRetry() int {
@@ -81,48 +82,21 @@ func (p *RetryParam) ResetRetryNextTry() {
 	p.resetNextTry = true
 }
 
-// CacheGetRandomSatisfiedChannel tries to get a random channel that satisfies the requirements.
-// 尝试获取一个满足要求的随机渠道。
-//
-// For "auto" tokenGroup with cross-group Retry enabled:
-// 对于启用了跨分组重试的 "auto" tokenGroup：
-//
-//   - Each group will exhaust all its priorities before moving to the next group.
-//     每个分组会用完所有优先级后才会切换到下一个分组。
-//
-//   - Uses ContextKeyAutoGroupIndex to track current group index.
-//     使用 ContextKeyAutoGroupIndex 跟踪当前分组索引。
-//
-//   - Uses ContextKeyAutoGroupRetryIndex to track the global Retry count when current group started.
-//     使用 ContextKeyAutoGroupRetryIndex 跟踪当前分组开始时的全局重试次数。
-//
-//   - priorityRetry = Retry - startRetryIndex, represents the priority level within current group.
-//     priorityRetry = Retry - startRetryIndex，表示当前分组内的优先级级别。
-//
-//   - When GetRandomSatisfiedChannel returns nil (priorities exhausted), moves to next group.
-//     当 GetRandomSatisfiedChannel 返回 nil（优先级用完）时，切换到下一个分组。
-//
-// Example flow (2 groups, each with 2 priorities, RetryTimes=3):
-// 示例流程（2个分组，每个有2个优先级，RetryTimes=3）：
-//
-//	Retry=0: GroupA, priority0 (startRetryIndex=0, priorityRetry=0)
-//	         分组A, 优先级0
-//
-//	Retry=1: GroupA, priority1 (startRetryIndex=0, priorityRetry=1)
-//	         分组A, 优先级1
-//
-//	Retry=2: GroupA exhausted → GroupB, priority0 (startRetryIndex=2, priorityRetry=0)
-//	         分组A用完 → 分组B, 优先级0
-//
-//	Retry=3: GroupB, priority1 (startRetryIndex=2, priorityRetry=1)
-//	         分组B, 优先级1
+// CacheGetRandomSatisfiedChannel 在可用的最高优先级内按会话权重轮转。
+// 自动分组在当前组没有可用候选时继续下探，保留组下标供重试使用。
 func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, error) {
 	filters := GetChannelConstraints(param.Ctx).Filters
 	affinityRetryOffset := param.Ctx.GetInt(ginKeyChannelAffinityRetryOffset)
-	full := false
+	// 重绑从最高优先级重新选，排除本请求已经失败的渠道。
+	if len(param.Ctx.GetStringSlice("use_channel")) > 0 {
+		affinityRetryOffset = param.GetRetry()
+	}
+	param.fullChannels = param.fullChannels[:0]
 	admit := func(channel *model.Channel) (bool, error) {
 		ok, err := AcquireChannelCapacity(param.Ctx, channel)
-		full = full || !ok && err == nil
+		if !ok && err == nil {
+			param.fullChannels = append(param.fullChannels, channel.Id)
+		}
 		return ok, err
 	}
 
@@ -209,7 +183,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			return candidate, autoGroup, nil
 		}
-		if full {
+		if len(param.fullChannels) > 0 {
 			return nil, param.TokenGroup, ErrChannelCapacity
 		}
 		return nil, param.TokenGroup, lookupErr
@@ -225,7 +199,7 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	if err != nil {
 		return nil, param.TokenGroup, err
 	}
-	if channel == nil && full {
+	if channel == nil && len(param.fullChannels) > 0 {
 		return nil, param.TokenGroup, ErrChannelCapacity
 	}
 	return channel, param.TokenGroup, nil
@@ -312,13 +286,26 @@ type ChannelSelectError struct {
 	NoAvailableChannel bool
 }
 
+func (e *ChannelSelectError) APIError(c *gin.Context) *types.NewAPIError {
+	message := e.Message
+	if e.MessageID != "" {
+		message = i18n.T(c, e.MessageID, e.Params)
+	}
+	code := e.Code
+	if code == "" {
+		code = types.ErrorCodeGetChannelFailed
+	}
+	return types.NewErrorWithStatusCode(errors.New(message), code, e.StatusCode, types.ErrOptionWithSkipRetry())
+}
+
 // SelectChannelForRequest resolves the channel for one attempt with the rules
 // shared by the HTTP distributor and the Responses WebSocket relay: a pinned
-// channel wins, then session affinity (first attempt only), then a random
+// channel wins, then session affinity (first attempt only), then a weighted
 // eligible channel; every candidate must satisfy the request's channel
 // filters. The group the channel was chosen from is returned for auto-group
 // callers. The caller still applies SetupContextForSelectedChannel.
-func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (*model.Channel, string, *ChannelSelectError) {
+func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam) (channel *model.Channel, selectGroup string, selectionErr *ChannelSelectError) {
+	retry.fullChannels = retry.fullChannels[:0]
 	constraints := GetChannelConstraints(c)
 	if pin, found, overridden := constraints.ResolvedPin(); found {
 		for _, lost := range overridden {
@@ -346,16 +333,36 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 			return nil, "", ChannelCapacityError(capacityErr)
 		}
 		if !accepted {
+			retry.fullChannels = append(retry.fullChannels, channel.Id)
 			return nil, "", ChannelCapacityError(ErrChannelCapacity)
 		}
 		return channel, "", nil
 	}
 
 	usingGroup := retry.TokenGroup
-	var channel *model.Channel
-	var selectGroup string
-	if retry.GetRetry() == 0 {
-		if preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup); found {
+	if len(c.GetStringSlice("use_channel")) == 0 && retry.GetRetry() == 0 {
+		preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup)
+		if key, _, matched := getChannelAffinityContext(c); !found && matched && RequestPolicy(c).SessionMode != "off" {
+			session := lockPendingAffinity(key)
+			// 前一请求可能在首次缓存查询后完成，再读一次消除交接空窗。
+			if session.channelID > 0 {
+				preferredChannelID, found = session.channelID, true
+			} else if id, ok, err := getChannelAffinityCache().Get(key); err != nil {
+				common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", key, err))
+			} else if ok {
+				preferredChannelID, found = id, true
+			}
+			defer func() {
+				if selectionErr == nil && channel != nil && (session.channelID == 0 || session.channelID == channel.Id) {
+					session.channelID = channel.Id
+					c.Set(ginKeyPendingAffinity, session)
+				} else {
+					session.release()
+				}
+				session.Unlock()
+			}()
+		}
+		if found {
 			affinityUsable := false
 			preferred, err := model.CacheGetChannel(preferredChannelID)
 			affinitySatisfied := false
@@ -387,6 +394,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				}
 				if !accepted {
 					if RequestPolicy(c).SessionMode == "strict" {
+						retry.fullChannels = append(retry.fullChannels, channel.Id)
 						return nil, selectGroup, ChannelCapacityError(ErrChannelCapacity)
 					}
 					channel = nil
@@ -411,7 +419,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		if errors.Is(err, ErrChannelCapacity) || errors.Is(err, ErrChannelCapacityStore) {
 			return nil, selectGroup, ChannelCapacityError(err)
 		}
-		if channel == nil && err == nil {
+		if channel == nil && err == nil && len(c.GetStringSlice("use_channel")) == 0 {
 			groups := []string{usingGroup}
 			if usingGroup == "auto" {
 				groups = GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))

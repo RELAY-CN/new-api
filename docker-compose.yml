@@ -13,12 +13,27 @@ services:
       - TZ=Asia/Shanghai
       - SQL_DSN=
       - SQLITE_PATH=/data/one-api.db
+      - SQL_MAX_IDLE_CONNS=4
+      - SQL_MAX_OPEN_CONNS=4
+      - SQL_MAX_LIFETIME=0
+      - MEMORY_CACHE_ENABLED=true
       - HOST=0.0.0.0
       - PORT=3000
       - ERROR_LOG_ENABLED=true
       - BATCH_UPDATE_ENABLED=true
+      - REQUEST_BODY_BUDGET_MB=12
+      - RELAY_MAX_SMALL_REQUESTS=256
+      - GOMEMLIMIT=110MiB
+      - RELAY_MAX_IDLE_CONNS=128
+      - RELAY_MAX_IDLE_CONNS_PER_HOST=32
       - NODE_NAME=new-api-node-1
-    command: --log-dir /app/logs
+    # 只写一份运行日志，原日志挂载和数据库中的审计记录保留。
+    command: ["--log-dir="]
+    logging:
+      driver: local
+      options:
+        max-size: "10m"
+        max-file: "3"
     healthcheck:
       test: ["CMD-SHELL", "wget -q -O - http://localhost:3000/api/status | grep -o '\"success\":\\s*true' || exit 1"]
       interval: 30s

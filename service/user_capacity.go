@@ -15,6 +15,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/go-redis/redis/v8"
 	"github.com/google/uuid"
+	"gorm.io/gorm"
 )
 
 var ErrUserConcurrencyLimit = errors.New("user concurrency limit reached")
@@ -36,12 +37,15 @@ const (
 
 var globalConcurrencyState = struct {
 	sync.Mutex
-	active       int
-	users        map[string]int
-	reservations map[string]int
-	limits       map[string]int
-	capacity     int
-	revision     int64
+	active         int
+	users          map[string]int
+	reservations   map[string]int
+	limits         map[string]int
+	capacity       int
+	revision       int64
+	unusedReserved int
+	generation     uint64
+	db             *gorm.DB
 }{
 	users:        make(map[string]int),
 	reservations: make(map[string]int),
@@ -235,18 +239,13 @@ func acquireSharedUserCapacityLocal(c *gin.Context, owner string) (bool, error) 
 		globalConcurrencyState.Unlock()
 		return false, nil
 	}
-	unmetOther := 0
-	for otherOwner, otherReserved := range globalConcurrencyState.reservations {
-		if otherOwner == owner {
-			continue
-		}
-		if remaining := otherReserved - globalConcurrencyState.users[otherOwner]; remaining > 0 {
-			unmetOther += remaining
-		}
-	}
-	if global > 0 && globalConcurrencyState.active >= global-unmetOther && userActive >= reserved {
+	// 只有本用户保底已用完才检查公共池，未使用保底随租约增减，准入不扫描其他用户。
+	if global > 0 && userActive >= reserved && globalConcurrencyState.active >= global-globalConcurrencyState.unusedReserved {
 		globalConcurrencyState.Unlock()
 		return false, nil
+	}
+	if userActive < reserved {
+		globalConcurrencyState.unusedReserved--
 	}
 	globalConcurrencyState.active++
 	globalConcurrencyState.users[owner] = userActive + 1
@@ -258,6 +257,9 @@ func acquireSharedUserCapacityLocal(c *gin.Context, owner string) (bool, error) 
 		defer globalConcurrencyState.Unlock()
 		if globalConcurrencyState.active > 0 {
 			globalConcurrencyState.active--
+		}
+		if globalConcurrencyState.users[owner] <= globalConcurrencyState.reservations[owner] {
+			globalConcurrencyState.unusedReserved++
 		}
 		if count := globalConcurrencyState.users[owner] - 1; count > 0 {
 			globalConcurrencyState.users[owner] = count
@@ -330,32 +332,37 @@ end
 redis.call('HSET', KEYS[1], 'revision', ARGV[1], 'capacity', ARGV[2])
 return 1`)
 
-// 每次准入核对持久化版本，写库后即使缓存发布失败，下个请求也会先恢复配置。
+var concurrencyReload sync.Mutex
+
+func localConfigCurrent(generation uint64) bool {
+	globalConcurrencyState.Lock()
+	defer globalConcurrencyState.Unlock()
+	return globalConcurrencyState.db == model.DB && globalConcurrencyState.revision > 0 && globalConcurrencyState.generation == generation
+}
+
+// 单机仅在提交变更后重新加载，加载失败不更新代数，下次请求仍会尝试恢复。
 func ensureConcurrencyConfig() error {
+	if !common.RedisEnabled {
+		if localConfigCurrent(model.ConcurrencyGeneration()) {
+			return nil
+		}
+		return rebuildConcurrencyConfig(false)
+	}
 	revision, err := model.ConcurrencyRevision()
 	if err != nil {
 		return err
 	}
-	if common.RedisEnabled {
-		if common.RDB == nil {
-			return ErrRequestCapacityStore
-		}
-		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		cached, err := common.RDB.HGet(ctx, sharedConcurrencyConfigKey, "revision").Int64()
-		if err != nil && !errors.Is(err, redis.Nil) {
-			return err
-		}
-		if err == nil && cached >= revision && cached > 0 {
-			return nil
-		}
-	} else {
-		globalConcurrencyState.Lock()
-		cached := globalConcurrencyState.revision
-		globalConcurrencyState.Unlock()
-		if cached >= revision && cached > 0 {
-			return nil
-		}
+	if common.RDB == nil {
+		return ErrRequestCapacityStore
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	cached, err := common.RDB.HGet(ctx, sharedConcurrencyConfigKey, "revision").Int64()
+	if err != nil && !errors.Is(err, redis.Nil) {
+		return err
+	}
+	if err == nil && cached >= revision && cached > 0 {
+		return nil
 	}
 	return RebuildUserConcurrencyReservations()
 }
@@ -363,6 +370,16 @@ func ensureConcurrencyConfig() error {
 // RebuildUserConcurrencyReservations 从数据库重建共享池保底名额。
 // Redis 重启或新节点启动后，保底配置仍以 users 表为准，不能依赖管理员再次保存。
 func RebuildUserConcurrencyReservations() error {
+	return rebuildConcurrencyConfig(true)
+}
+
+func rebuildConcurrencyConfig(force bool) error {
+	concurrencyReload.Lock()
+	defer concurrencyReload.Unlock()
+	generation := model.ConcurrencyGeneration()
+	if !force && localConfigCurrent(generation) {
+		return nil
+	}
 	if model.DB == nil {
 		return fmt.Errorf("main database is unavailable")
 	}
@@ -373,15 +390,22 @@ func RebuildUserConcurrencyReservations() error {
 	if !common.RedisEnabled {
 		globalConcurrencyState.Lock()
 		defer globalConcurrencyState.Unlock()
-		if config.Revision < globalConcurrencyState.revision {
+		if globalConcurrencyState.db == model.DB && config.Revision < globalConcurrencyState.revision {
 			return nil
 		}
+		globalConcurrencyState.db, globalConcurrencyState.generation = model.DB, generation
+		globalConcurrencyState.unusedReserved = 0
 		globalConcurrencyState.reservations = make(map[string]int)
 		globalConcurrencyState.limits = make(map[string]int)
 		for _, user := range config.Users {
 			owner := strconv.Itoa(user.ID)
-			globalConcurrencyState.reservations[owner] = user.Reserved
-			globalConcurrencyState.limits[owner] = user.Maximum
+			if user.Reserved > 0 {
+				globalConcurrencyState.reservations[owner] = user.Reserved
+				globalConcurrencyState.unusedReserved += max(0, user.Reserved-globalConcurrencyState.users[owner])
+			}
+			if user.Maximum > 0 {
+				globalConcurrencyState.limits[owner] = user.Maximum
+			}
 		}
 		globalConcurrencyState.capacity = config.Capacity
 		globalConcurrencyState.revision = config.Revision

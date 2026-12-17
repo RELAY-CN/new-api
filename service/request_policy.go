@@ -8,6 +8,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -36,9 +37,7 @@ type PolicyEvent struct {
 	Health      string         `json:"health,omitempty"`
 }
 
-// RequestPolicyState records how one request was routed so administrators can
-// read the decision flow in the log details. Channel selection and the retry
-// decision stay in the relay flows; this state only records them.
+// RequestPolicyState 保存请求的会话策略和选路记录，供重试和管理日志使用。
 type RequestPolicyState struct {
 	FinalLogged       bool
 	StartedAt         time.Time
@@ -131,6 +130,10 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 		return
 	}
 	source := RelayErrorSource(err)
+	// 单个失效凭据已被停用，多密钥渠道仍可以使用其他密钥。
+	if decision.Action == "retry" && !(common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) && errors.Is(err, ErrPluginCredentialNeedsLogin)) {
+		GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterFailedChannels, FailedChannelID: channelID})
+	}
 	state := RequestPolicy(c)
 	event := PolicyEvent{ChannelID: channelID, Status: err.StatusCode, ErrorCode: string(err.GetErrorCode()), ErrorSource: source, Decision: PolicyDecision{Action: "failure", Reason: "upstream_failure", Source: source}}
 	if source == "local" {

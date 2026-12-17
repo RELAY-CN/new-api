@@ -3,6 +3,7 @@ package model
 import (
 	"errors"
 	"strconv"
+	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -11,6 +12,13 @@ import (
 )
 
 const ConcurrencyRevisionOptionKey = "concurrency_setting.revision"
+
+// 事务成功提交后才通知单机准入缓存，避免用未提交的新版本标记旧快照。
+var concurrencyGeneration atomic.Uint64
+
+func ConcurrencyGeneration() uint64 { return concurrencyGeneration.Load() }
+
+func InvalidateConcurrencyConfig() { concurrencyGeneration.Add(1) }
 
 type UserConcurrencyConfig struct {
 	ID       int `gorm:"column:id"`

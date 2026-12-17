@@ -170,97 +170,51 @@ func GetChannel(
 	filters []dto.ChannelFilter,
 	admission ...ChannelAdmission,
 ) (*Channel, error) {
-	var abilities []Ability
-	err := DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, model, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	candidates, err := channelCandidates(group, model, model, filters)
 	if err != nil {
 		return nil, err
 	}
-	abilities = filterAbilitiesByConstraints(abilities, model, filters)
-	// Like the memory cache, retry with the routing name (for example without
-	// @ modifiers) when no channel serves the exact name.
-	if normalized := ratio_setting.RoutingMatchModelName(model); len(abilities) == 0 && normalized != "" && normalized != model {
-		err = DB.Where(commonGroupCol+" = ? and model = ? and enabled = ?", group, normalized, true).Order("priority DESC, weight DESC").Find(&abilities).Error
+	if normalized := ratio_setting.RoutingMatchModelName(model); len(candidates) == 0 && normalized != "" && normalized != model {
+		candidates, err = channelCandidates(group, normalized, model, filters)
 		if err != nil {
 			return nil, err
 		}
-		abilities = filterAbilitiesByConstraints(abilities, model, filters)
 	}
-	if len(abilities) == 0 {
-		return nil, nil
+	return selectAdmittedChannel(group, model, candidates, retry, admission)
+}
+
+// 过滤和准入复用同一批渠道，避免重复读取渠道配置。权重以分组能力记录为准。
+func channelCandidates(group, routingName, modelName string, filters []dto.ChannelFilter) ([]*Channel, error) {
+	var abilities []Ability
+	err := DB.Select("channel_id", "priority", "weight").Where(map[string]any{"group": group, "model": routingName, "enabled": true}).Find(&abilities).Error
+	if err != nil || len(abilities) == 0 {
+		return nil, err
 	}
-	ids := make([]int, 0, len(abilities))
-	for _, ability := range abilities {
-		ids = append(ids, ability.ChannelId)
+	ids := make([]int, len(abilities))
+	byID := make(map[int]*Ability, len(abilities))
+	for i := range abilities {
+		ids[i] = abilities[i].ChannelId
+		byID[ids[i]] = &abilities[i]
 	}
 	var channels []*Channel
 	if err := DB.Where("id IN ?", ids).Find(&channels).Error; err != nil {
 		return nil, err
 	}
-	byID := make(map[int]*Channel, len(channels))
+	if len(channels) != len(abilities) {
+		return nil, gorm.ErrRecordNotFound
+	}
+	filtered := channels[:0]
 	for _, channel := range channels {
-		byID[channel.Id] = channel
-	}
-	candidates := make([]*Channel, 0, len(abilities))
-	for _, ability := range abilities {
-		channel := byID[ability.ChannelId]
-		if channel == nil {
-			return nil, gorm.ErrRecordNotFound
-		}
-		// 数据库选路以 ability 的优先级和权重为准，保持原有选路来源。
-		channel.Priority, channel.Weight = ability.Priority, &ability.Weight
-		candidates = append(candidates, channel)
-	}
-	return selectAdmittedChannel(candidates, retry, true, admission)
-}
-
-// filterAbilitiesByConstraints applies the same ChannelSatisfiesFilters
-// predicate used by the memory-cache path. A failed channel lookup fails
-// closed when a task-plugin identity is required and fails open otherwise.
-func filterAbilitiesByConstraints(abilities []Ability, modelName string, filters []dto.ChannelFilter) []Ability {
-	if len(abilities) == 0 {
-		return nil
-	}
-
-	channelIds := make([]int, 0, len(abilities))
-	seen := make(map[int]struct{}, len(abilities))
-	for _, ability := range abilities {
-		if _, ok := seen[ability.ChannelId]; ok {
+		if channel.Status != common.ChannelStatusEnabled {
 			continue
 		}
-		seen[ability.ChannelId] = struct{}{}
-		channelIds = append(channelIds, ability.ChannelId)
-	}
-
-	var channels []*Channel
-	if err := DB.Where("id IN ?", channelIds).Find(&channels).Error; err != nil {
-		if identityFilterRequiresKey(filters) {
-			return nil
-		}
-		return abilities
-	}
-
-	channelsByID := make(map[int]*Channel, len(channels))
-	for _, channel := range channels {
-		channelsByID[channel.Id] = channel
-	}
-
-	filtered := make([]Ability, 0, len(abilities))
-	for _, ability := range abilities {
-		channel := channelsByID[ability.ChannelId]
 		if ok, _ := ChannelSatisfiesFilters(channel, modelName, filters); ok {
-			filtered = append(filtered, ability)
+			ability := byID[channel.Id]
+			channel.Priority, channel.Weight = ability.Priority, &ability.Weight
+			filtered = append(filtered, channel)
 		}
 	}
-	return filtered
-}
-
-func identityFilterRequiresKey(filters []dto.ChannelFilter) bool {
-	for _, filter := range filters {
-		if filter.Kind == dto.FilterTaskPluginIdentity && filter.TaskPluginKey != "" {
-			return true
-		}
-	}
-	return false
+	return filtered, nil
 }
 
 func (channel *Channel) AddAbilities(tx *gorm.DB) error {
