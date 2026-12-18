@@ -300,6 +300,36 @@ func TestCleanupAuthArtifactsRemovesOnlyExpiredRecords(t *testing.T) {
 	assert.Equal(t, []string{"within-retention", "never-expires"}, kept)
 }
 
+func TestCleanupAuthArtifactsRevokesSessionsIdleFor25Hours(t *testing.T) {
+	setupAuthSessionTestDB(t)
+	now := time.Now()
+	rows := []model.UserSession{
+		{
+			SID: "idle-session", UserID: 1, Version: 1, UserAuthVersion: 1,
+			Status: model.UserSessionStatusActive, RefreshHash: "idle-hash", LoginMethod: "password",
+			CreatedAt: now.Add(-26 * time.Hour).Unix(), LastActiveAt: now.Add(-26 * time.Hour).Unix(),
+			ExpiresAt: now.Add(time.Hour).Unix(),
+		},
+		{
+			SID: "recent-session", UserID: 1, Version: 1, UserAuthVersion: 1,
+			Status: model.UserSessionStatusActive, RefreshHash: "recent-hash", LoginMethod: "password",
+			CreatedAt: now.Add(-24 * time.Hour).Unix(), LastActiveAt: now.Add(-24 * time.Hour).Unix(),
+			ExpiresAt: now.Add(time.Hour).Unix(),
+		},
+	}
+	require.NoError(t, model.DB.Create(&rows).Error)
+
+	cleanupAuthArtifacts()
+
+	var idle model.UserSession
+	require.NoError(t, model.DB.First(&idle, "sid = ?", "idle-session").Error)
+	assert.Equal(t, model.UserSessionStatusRevoked, idle.Status)
+	assert.Equal(t, "idle_timeout", idle.RevokedReason)
+	var recent model.UserSession
+	require.NoError(t, model.DB.First(&recent, "sid = ?", "recent-session").Error)
+	assert.Equal(t, model.UserSessionStatusActive, recent.Status)
+}
+
 func TestCleanupAuthArtifactsContinuesWithRevokedCleanupAfterExpiredBatchFailure(t *testing.T) {
 	setupAuthSessionTestDB(t)
 	now := time.Now()

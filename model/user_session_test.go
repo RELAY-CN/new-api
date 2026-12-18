@@ -179,6 +179,26 @@ func TestStaleActiveSessionCacheFillCannotRestartWindowAfterDenyExpires(t *testi
 	assert.False(t, server.Exists(cacheKey), "a delayed pre-revoke active snapshot must not restart a fresh cache window")
 }
 
+func TestClearUserSessionDenyFenceRequiresMatchingFence(t *testing.T) {
+	setupUserSessionTest(t)
+	server := useUserCacheMiniRedis(t)
+	now := time.Now().Unix()
+	session := newTestUserSession("clear-deny-fence", 1201, now)
+	reason := "idle_timeout"
+
+	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, reason))
+	cleared, err := clearUserSessionDenyFence(session.SID, session.Version, now, reason)
+	require.NoError(t, err)
+	assert.True(t, cleared)
+	assert.False(t, server.Exists(userSessionCacheKey(session.SID)))
+
+	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, reason))
+	cleared, err = clearUserSessionDenyFence(session.SID, session.Version+1, now, reason)
+	require.NoError(t, err)
+	assert.False(t, cleared)
+	assert.True(t, server.Exists(userSessionCacheKey(session.SID)))
+}
+
 func TestActiveSessionCacheFillUsesRemainingObservationWindow(t *testing.T) {
 	setupUserSessionTest(t)
 	server := useUserCacheMiniRedis(t)

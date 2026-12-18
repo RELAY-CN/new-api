@@ -9,9 +9,12 @@ import (
 
 const authArtifactCleanupInterval = time.Hour
 
-// StartAuthArtifactCleanup removes expired dashboard Sessions, old one-time
-// authentication flows and access tokens that expired beyond the revoked
-// session retention. Only the master instance performs cleanup.
+// 自动清理 25 小时未活跃的设备，避免长期闲置会话继续占用登录设备。
+const authSessionIdleTimeout = 25 * time.Hour
+
+// StartAuthArtifactCleanup revokes idle dashboard sessions and removes expired
+// sessions, old one-time authentication flows and access tokens beyond the
+// revoked session retention. Only the master instance performs cleanup.
 func StartAuthArtifactCleanup() {
 	if !common.IsMasterNode {
 		return
@@ -41,6 +44,9 @@ func cleanupAuthArtifacts() {
 	}
 	if err := model.DeleteExpiredUserSessions(now.Unix()); err != nil {
 		common.SysError(common.LogText("failed to delete expired user sessions: %s", err.Error()))
+	}
+	if _, err := model.RevokeInactiveUserSessions(now.Unix(), authSessionIdleTimeout); err != nil {
+		common.SysError(common.LogText("failed to revoke inactive user sessions: %s", err.Error()))
 	}
 	if err := model.DeleteOldRevokedUserSessions(now.Unix()); err != nil {
 		common.SysError(common.LogText("failed to delete old revoked user sessions: %s", err.Error()))

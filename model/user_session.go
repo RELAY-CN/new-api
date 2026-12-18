@@ -414,6 +414,37 @@ func writeUserSessionDenyFence(session *UserSession, status string, now int64, r
 	return writeUserSessionCache(entry, time.Time{})
 }
 
+// clearUserSessionDenyFence 只清除仍匹配本次批量撤销的 deny fence，避免覆盖更新后的撤销状态。
+func clearUserSessionDenyFence(sid string, version, revokedAt int64, reason string) (bool, error) {
+	if !common.RedisEnabled {
+		return true, nil
+	}
+	const script = `
+local status = redis.call('HGET', KEYS[1], 'Status')
+if not status or status == 'active' then
+  return 1
+end
+if status ~= 'revoking' then
+  return 0
+end
+if tonumber(redis.call('HGET', KEYS[1], 'Version') or '0') ~= tonumber(ARGV[1]) then
+  return 0
+end
+if tonumber(redis.call('HGET', KEYS[1], 'RevokedAt') or '0') ~= tonumber(ARGV[2]) then
+  return 0
+end
+if (redis.call('HGET', KEYS[1], 'RevokedReason') or '') ~= ARGV[3] then
+  return 0
+end
+redis.call('DEL', KEYS[1])
+return 1`
+	result, err := common.RDB.Eval(context.Background(), script, []string{userSessionCacheKey(sid)}, version, revokedAt, reason).Int()
+	if err != nil {
+		return false, err
+	}
+	return result == 1, nil
+}
+
 func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSession, error) {
 	if userID <= 0 {
 		return nil, ErrUserSessionInvalid
@@ -736,14 +767,44 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 		return 0, ErrUserSessionInvalid
 	}
 	now := time.Now().Unix()
+	predicate := "user_id = ? AND status = ? AND expires_at > ?"
+	args := []any{userID, UserSessionStatusActive, now}
+	if excludedSID != "" {
+		predicate += " AND sid <> ?"
+		args = append(args, excludedSID)
+	}
+	return revokeUserSessionsWhere(predicate, args, "status = ?", []any{UserSessionStatusActive}, now, reason)
+}
+
+// RevokeInactiveUserSessions 撤销超过空闲阈值的设备会话。
+func RevokeInactiveUserSessions(now int64, idleFor time.Duration) (int64, error) {
+	if idleFor <= 0 {
+		return 0, ErrUserSessionInvalid
+	}
+	if now <= 0 {
+		now = time.Now().Unix()
+	}
+	idleSeconds := int64(idleFor / time.Second)
+	if idleSeconds <= 0 {
+		return 0, ErrUserSessionInvalid
+	}
+	predicate := "status = ? AND expires_at > ? AND last_active_at < ?"
+	args := []any{UserSessionStatusActive, now, now - idleSeconds}
+	return revokeUserSessionsWhere(
+		predicate,
+		args,
+		predicate,
+		args,
+		now,
+		"idle_timeout",
+	)
+}
+
+func revokeUserSessionsWhere(predicate string, args []any, recheckPredicate string, recheckArgs []any, now int64, reason string) (int64, error) {
 	var totalAffected int64
 	for {
-		query := DB.Where("user_id = ? AND status = ? AND expires_at > ?", userID, UserSessionStatusActive, now)
-		if excludedSID != "" {
-			query = query.Where("sid <> ?", excludedSID)
-		}
 		var candidates []UserSession
-		if err := query.Order("sid").Limit(userSessionRevokeBatchSize).Find(&candidates).Error; err != nil {
+		if err := DB.Where(predicate, args...).Order("sid").Limit(userSessionRevokeBatchSize).Find(&candidates).Error; err != nil {
 			return totalAffected, err
 		}
 		if len(candidates) == 0 {
@@ -762,7 +823,7 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 		var affected int64
 		var revoked []UserSession
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			if err := lockForUpdate(tx).Where("sid IN ? AND status = ?", sids, UserSessionStatusActive).Find(&revoked).Error; err != nil {
+			if err := lockForUpdate(tx).Where("sid IN ?", sids).Where(recheckPredicate, recheckArgs...).Find(&revoked).Error; err != nil {
 				return err
 			}
 			if len(revoked) == 0 {
@@ -772,7 +833,7 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 			for i := range revoked {
 				lockedSIDs = append(lockedSIDs, revoked[i].SID)
 			}
-			result := tx.Model(&UserSession{}).Where("sid IN ? AND status = ?", lockedSIDs, UserSessionStatusActive).Updates(map[string]any{
+			result := tx.Model(&UserSession{}).Where("sid IN ?", lockedSIDs).Where(recheckPredicate, recheckArgs...).Updates(map[string]any{
 				"status":         UserSessionStatusRevoked,
 				"revoked_at":     now,
 				"revoked_reason": reason,
@@ -790,6 +851,36 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 			revoked[i].RevokedReason = reason
 			if err := writeUserSessionCache(revoked[i].cacheEntry(), time.Time{}); err != nil {
 				common.SysLog(common.LogText("failed to finalize bulk user session revoke tombstone: %s", err.Error()))
+			}
+		}
+		// 事务重检可能排除已刷新的会话，只撤销本批次留下的 fence。
+		if len(revoked) < len(candidates) {
+			revokedSIDs := make(map[string]struct{}, len(revoked))
+			for i := range revoked {
+				revokedSIDs[revoked[i].SID] = struct{}{}
+			}
+			for i := range candidates {
+				if _, ok := revokedSIDs[candidates[i].SID]; ok {
+					continue
+				}
+				var current UserSession
+				if err := DB.Where("sid = ?", candidates[i].SID).First(&current).Error; err != nil {
+					if !errors.Is(err, gorm.ErrRecordNotFound) {
+						return totalAffected, err
+					}
+					continue
+				}
+				if current.Status != UserSessionStatusActive || current.RevokedAt != 0 || current.ExpiresAt <= now {
+					continue
+				}
+				cleared, err := clearUserSessionDenyFence(candidates[i].SID, candidates[i].Version, now, reason)
+				if err != nil {
+					common.SysLog(common.LogText("failed to clear raced user session deny fence: %s", err.Error()))
+					continue
+				}
+				if !cleared {
+					continue
+				}
 			}
 		}
 	}
