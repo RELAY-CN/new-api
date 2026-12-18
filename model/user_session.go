@@ -331,10 +331,18 @@ func writeUserSessionCache(entry *userSessionCacheEntry, cacheDeadline time.Time
 	if err != nil {
 		return err
 	}
+	// 仅允许已经提交的新活跃时间覆盖闲置清理留下的临时 fence，其他撤销原因继续拒绝 active 快照。
 	const script = `
 local current_status = redis.call('HGET', KEYS[1], 'Status')
 local current_version = tonumber(redis.call('HGET', KEYS[1], 'Version') or '0')
-if ARGV[5] == 'active' and (current_status == 'revoking' or current_status == 'revoked') then
+if ARGV[5] == 'active' and current_status == 'revoking' then
+  local current_reason = redis.call('HGET', KEYS[1], 'RevokedReason') or ''
+  local current_last_active = tonumber(redis.call('HGET', KEYS[1], 'LastActiveAt') or '0')
+  if current_reason ~= 'idle_timeout' or current_last_active >= tonumber(ARGV[10]) then
+    return 0
+  end
+end
+if ARGV[5] == 'active' and current_status == 'revoked' then
   return 0
 end
 if current_version > tonumber(ARGV[3]) then

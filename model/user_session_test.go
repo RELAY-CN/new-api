@@ -199,6 +199,38 @@ func TestClearUserSessionDenyFenceRequiresMatchingFence(t *testing.T) {
 	assert.True(t, server.Exists(userSessionCacheKey(session.SID)))
 }
 
+func TestRefreshCanReplaceStaleIdleCleanupFence(t *testing.T) {
+	setupUserSessionTest(t)
+	useUserCacheMiniRedis(t)
+	now := time.Now().Unix()
+	session := newTestUserSession("refresh-idle-fence", 1202, now-26*60*60)
+	session.ExpiresAt = now + 3600
+	require.NoError(t, DB.Create(session).Error)
+	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, "idle_timeout"))
+
+	rotated, err := RotateUserSessionRefresh(session.UserID, session.SID, session.RefreshHash, "next-refresh-hash", now, 30*time.Second)
+	require.NoError(t, err)
+	assert.Equal(t, "next-refresh-hash", rotated.RefreshHash)
+	var stored UserSession
+	require.NoError(t, DB.First(&stored, "sid = ?", session.SID).Error)
+	assert.Equal(t, "next-refresh-hash", stored.RefreshHash)
+
+	cached, err := GetUserSessionCached(session.SID)
+	require.NoError(t, err)
+	assert.Equal(t, UserSessionStatusActive, cached.Status)
+	assert.Equal(t, now, cached.LastActiveAt)
+
+	require.NoError(t, writeUserSessionDenyFence(cached, UserSessionStatusRevoking, now, "idle_timeout"))
+	err = writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline())
+	assert.ErrorIs(t, err, ErrUserSessionInactive)
+	cached.LastActiveAt = now + 1
+	require.NoError(t, writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline()))
+	require.NoError(t, writeUserSessionDenyFence(cached, UserSessionStatusRevoking, now, "user_revoked"))
+	cached.LastActiveAt++
+	err = writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline())
+	assert.ErrorIs(t, err, ErrUserSessionInactive)
+}
+
 func TestActiveSessionCacheFillUsesRemainingObservationWindow(t *testing.T) {
 	setupUserSessionTest(t)
 	server := useUserCacheMiniRedis(t)
