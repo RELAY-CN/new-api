@@ -158,19 +158,24 @@ func (e *NewAPIError) source(forClient bool) string {
 	return "local"
 }
 
-// ErrorMessage labels a public message after masking it. A nested gateway's
-// own label cannot identify which side of this gateway sent the error.
-func ErrorMessage(message string, upstream bool) string {
-	const localLabel, upstreamLabel = "[NEW-API]", "[上游]"
+const localLabel, upstreamLabel = "[NEW-API]", "[上游]"
+
+// 上游可能也是网关。先去掉它的标签，再由当前网关标注来源。
+func stripErrorSource(message string) string {
 	for {
 		if rest, ok := strings.CutPrefix(message, localLabel); ok {
 			message = strings.TrimLeft(rest, " ")
 		} else if rest, ok := strings.CutPrefix(message, upstreamLabel); ok {
 			message = strings.TrimLeft(rest, " ")
 		} else {
-			break
+			return message
 		}
 	}
+}
+
+// ErrorMessage labels a public message after masking it.
+func ErrorMessage(message string, upstream bool) string {
+	message = stripErrorSource(message)
 	if upstream {
 		return upstreamLabel + " " + message
 	}
@@ -285,7 +290,8 @@ func (e *NewAPIError) MaskSensitiveErrorWithStatusCode(upstreamURLs ...string) s
 	if e == nil {
 		return ""
 	}
-	msg := e.MaskSensitiveError(upstreamURLs...)
+	// 拼入状态码后，原始标签就不在消息开头了。
+	msg := stripErrorSource(e.MaskSensitiveError(upstreamURLs...))
 	if e.StatusCode == 0 {
 		return msg
 	}
