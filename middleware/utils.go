@@ -33,7 +33,7 @@ func abortWithOpenAiMessage(c *gin.Context, statusCode int, message string, code
 		})
 	}
 	c.Abort()
-	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, message))
+	logger.LogError(c.Request.Context(), common.LogText("user %d | %s", userId, types.ErrorMessage(common.PublicErrorText(message), false)))
 }
 
 // 原文预算等待超时返回 429，超过请求体积上限返回 413，其余读取或解析错误返回 400。
