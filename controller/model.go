@@ -384,7 +384,7 @@ func RetrieveModel(c *gin.Context, modelType int) {
 		}
 	} else {
 		openAIError := types.OpenAIError{
-			Message: fmt.Sprintf("The model '%s' does not exist", modelId),
+			Message: types.ErrorMessage(fmt.Sprintf("The model '%s' does not exist", modelId), false),
 			Type:    "invalid_request_error",
 			Param:   "model",
 			Code:    "model_not_found",

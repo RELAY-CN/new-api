@@ -34,7 +34,7 @@ func GetSubscription(c *gin.Context) {
 	}
 	if err != nil {
 		openAIError := types.OpenAIError{
-			Message: common.PublicError(err).Error(),
+			Message: types.ErrorMessage(common.PublicError(err).Error(), false),
 			Type:    "upstream_error",
 		}
 		c.JSON(200, gin.H{
@@ -88,7 +88,7 @@ func GetUsage(c *gin.Context) {
 	}
 	if err != nil {
 		openAIError := types.OpenAIError{
-			Message: common.PublicError(err).Error(),
+			Message: types.ErrorMessage(common.PublicError(err).Error(), false),
 			Type:    "new_api_error",
 		}
 		c.JSON(200, gin.H{

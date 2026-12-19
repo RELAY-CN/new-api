@@ -20,6 +20,7 @@ import (
 	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -431,7 +432,7 @@ func pluginRouteRecovery() gin.HandlerFunc {
 			if !c.Writer.Written() {
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"error": gin.H{
-						"message": "internal plugin route error",
+						"message": types.ErrorMessage("internal plugin route error", false),
 						"type":    "plugin_route_error",
 					},
 				})

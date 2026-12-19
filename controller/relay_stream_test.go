@@ -286,7 +286,7 @@ func TestRelayStreamErrorAfterKeepAlive(t *testing.T) {
 			helper.StreamErrorData(c, format, apiError)
 			require.Equal(t, http.StatusOK, recorder.Code)
 			require.Equal(t, "text/event-stream", recorder.Header().Get("Content-Type"))
-			require.Contains(t, recorder.Body.String(), "upstream rejected input")
+			require.Contains(t, recorder.Body.String(), `"message":"[上游] upstream rejected input`)
 			require.NotContains(t, recorder.Body.String(), "provider.example")
 			status, ok := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			require.True(t, ok)

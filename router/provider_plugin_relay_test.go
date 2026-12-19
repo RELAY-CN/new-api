@@ -237,6 +237,31 @@ func normalizedReply(text string) string {
 	return volatileReplyFields.ReplaceAllString(text, `"$1":0`)
 }
 
+func TestRelayErrorOrigin(t *testing.T) {
+	h := newRelayHarness(t)
+	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, relayTestToken))
+	for _, tc := range []struct {
+		status                    int
+		body, message, kind, code string
+	}{
+		{200, `{"error":{"message":"[NEW-API] [上游] queue full","code":"queue_full"}}`, "[上游] queue full", "", "queue_full"},
+		{429, `{"error":{"type":"rate_limit_exceeded","message":"user requests-per-minute limit exceeded"}}`, "[上游] user requests-per-minute limit exceeded", "rate_limit_exceeded", ""},
+		{429, `{"error":{"type":"rate_limit_error","code":"gateway_queue_full","message":"Too many pending requests, please retry later"}}`, "[上游] Too many pending requests, please retry later", "rate_limit_error", "gateway_queue_full"},
+		{502, `{"error":{"type":"gateway_error","message":"[NEW-API] Bad Gateway"}}`, "[上游] Bad Gateway", "gateway_error", ""},
+		{502, `<html>private upstream details</html>`, "[上游] bad response status code 502", "bad_response_status_code", "bad_response_status_code"},
+	} {
+		h.upstream.respond = func(w http.ResponseWriter, _ int, _ capturedRequest) {
+			w.WriteHeader(tc.status)
+			_, _ = io.WriteString(w, tc.body)
+		}
+		result := h.post(t, "/v1/chat/completions", relayTestBody)
+		require.Equal(t, tc.status, result.status, result.body)
+		assert.Equal(t, tc.message, gjson.Get(result.body, "error.message").String())
+		assert.Equal(t, tc.kind, gjson.Get(result.body, "error.type").String())
+		assert.Equal(t, tc.code, gjson.Get(result.body, "error.code").String())
+	}
+}
+
 func TestResponsesConcurrencyThreeLiveStreams(t *testing.T) {
 	h := newRelayHarness(t)
 	h.install(t, h.newChannel(constant.ChannelTypeSub2API, relayTestToken))

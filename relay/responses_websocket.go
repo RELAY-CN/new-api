@@ -191,7 +191,7 @@ func (s *responsesWSSession) runRequest(state *responsesWSCallState, message []b
 	var upstreamURLs []string
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			apiErr = types.NewError(fmt.Errorf("responses websocket request panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			apiErr = types.NewError(fmt.Errorf("responses websocket request panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionLocal(), types.ErrOptionWithSkipRetry())
 			state.closeCode = websocket.CloseInternalServerErr
 		}
 		// Finish the middleware count before publishing the terminal event. Hold
@@ -256,7 +256,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	var stopErr *types.NewAPIError
 	defer func() {
 		if recovered := recover(); recovered != nil {
-			apiErr = types.NewError(fmt.Errorf("responses websocket call panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+			apiErr = types.NewError(fmt.Errorf("responses websocket call panic: %v", recovered), types.ErrorCodeBadResponse, types.ErrOptionLocal(), types.ErrOptionWithSkipRetry())
 			state.closeCode = websocket.CloseInternalServerErr
 		}
 		if info == nil && modelName != "" {
@@ -397,7 +397,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return apiErr
 			}
 			if !s.setTarget(target) {
-				return types.NewError(context.Canceled, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+				return types.NewError(context.Canceled, types.ErrorCodeBadResponse, types.ErrOptionLocal(), types.ErrOptionWithSkipRetry())
 			}
 			defer watchWebSocketTarget(c.Request.Context(), target)()
 			if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
@@ -421,7 +421,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				}
 			}
 			s.registerChannelClose(channel.Id)
-			s.startTargetReader(target)
+			s.startTargetReader(target, common.UpstreamAddresses(c))
 			apiErr = nil
 			break
 		}
@@ -452,7 +452,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if stopErr == nil {
 			return &incoming
 		}
-		openAIErr := stopErr.ToOpenAIError(common.UpstreamAddresses(c)...)
+		openAIErr := stopErr.ClientOpenAIError(common.UpstreamAddresses(c)...)
 		body, _ := common.Marshal(&responsesWSErrorEvent{Type: "error", Status: stopErr.StatusCode, EventID: create.EventID, StreamID: create.StreamID, ResponseID: responseID, Error: &openAIErr})
 		return &responsesWSMessage{kind: websocket.TextMessage, body: body}
 	}
@@ -499,6 +499,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			if err := common.Unmarshal(incoming.body, &event); err != nil {
 				info.StreamStatus.RecordError("invalid upstream websocket event")
 			} else {
+				if service.IsErrorEvent(event.Type, incoming.body) && (event.Type != "error" || accepted) {
+					incoming.body = service.UpstreamErrorEvent(incoming.body, common.UpstreamAddresses(c)...)
+				}
 				if event.Type != "error" && event.StreamID != "" && event.StreamID != create.StreamID {
 					if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 						s.shutdown(websocket.CloseInternalServerErr, "")
@@ -524,6 +527,9 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 								sentControl = nil
 							}
 							continue
+						}
+						if !accepted {
+							incoming.body = service.UpstreamErrorEvent(incoming.body, common.UpstreamAddresses(c)...)
 						}
 						if err := s.writeClient(incoming.kind, incoming.body); err != nil {
 							s.shutdown(websocket.CloseInternalServerErr, "")
@@ -812,7 +818,7 @@ func buildResponsesWSCreatePayload(c *gin.Context, info *relaycommon.RelayInfo, 
 	return event, nil
 }
 
-func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
+func (s *responsesWSSession) startTargetReader(target *websocket.Conn, upstreamURLs []string) {
 	limit := int64(helper.DefaultMaxScannerBufferSize)
 	if appconstant.StreamScannerMaxBufferMB > 0 {
 		limit = int64(appconstant.StreamScannerMaxBufferMB) << 20
@@ -843,6 +849,9 @@ func (s *responsesWSSession) startTargetReader(target *websocket.Conn) {
 				}
 				s.shutdown(code, "upstream connection closed")
 				return
+			}
+			if service.IsErrorEvent(ojson.GetBytes(body, "type").Str, body) {
+				body = service.UpstreamErrorEvent(body, upstreamURLs...)
 			}
 			if writeErr := s.writeClient(kind, body); writeErr != nil {
 				s.shutdown(websocket.CloseInternalServerErr, "")
@@ -1095,7 +1104,7 @@ func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPI
 	if status == 0 {
 		status = http.StatusInternalServerError
 	}
-	openaiErr := apiErr.ToOpenAIError(upstreamURLs...)
+	openaiErr := apiErr.ClientOpenAIError(upstreamURLs...)
 	return common.Marshal(&responsesWSErrorEvent{
 		Type:     "error",
 		Status:   status,

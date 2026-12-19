@@ -160,7 +160,7 @@ func GeminiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, r
 	}
 	if info.StreamStatus != nil && !info.StreamStatus.IsNormalEnd() {
 		if info.StreamStatus.EndReason != relaycommon.StreamEndReasonClientGone {
-			failResponsesStream(fmt.Errorf("gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()))
+			failResponsesStream(types.NewError(fmt.Errorf("gemini stream ended unexpectedly: %s", info.StreamStatus.Summary()), types.ErrorCodeBadResponseBody))
 		}
 		return usage, nil
 	}

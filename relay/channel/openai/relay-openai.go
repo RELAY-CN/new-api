@@ -26,6 +26,9 @@ func sendStreamData(c *gin.Context, info *relaycommon.RelayInfo, data string, fo
 		return nil
 	}
 
+	if raw := common.StringToByteSlice(data); service.IsErrorEvent("", raw) {
+		return helper.StringData(c, string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...)))
+	}
 	if !forceFormat && !thinkToContent {
 		return helper.StringData(c, data)
 	}

@@ -98,6 +98,9 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	helper.SetEventStreamHeaders(c)
 
 	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
+		if raw := common.StringToByteSlice(data); service.IsErrorEvent("", raw) {
+			data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
+		}
 		err := helper.StringData(c, data)
 		if err != nil {
 			logger.LogError(c, common.LogText("failed to write stream data: %s", err.Error()))

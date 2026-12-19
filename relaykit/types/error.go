@@ -97,6 +97,7 @@ type NewAPIError struct {
 	recordErrorLog *bool
 	errorType      ErrorType
 	errorCode      ErrorCode
+	clientSource   string
 	StatusCode     int
 	Metadata       json.RawMessage
 }
@@ -121,6 +122,84 @@ func (e *NewAPIError) GetErrorType() ErrorType {
 		return ""
 	}
 	return e.errorType
+}
+
+// Source reports whether the failure came from local processing, the channel
+// configuration, the transport, or an upstream response.
+func (e *NewAPIError) Source() string {
+	return e.source(false)
+}
+
+func (e *NewAPIError) source(forClient bool) string {
+	switch {
+	case e == nil:
+		return "local"
+	case forClient && e.clientSource != "":
+		return e.clientSource
+	case forClient && (e.errorType == ErrorTypeOpenAIError || e.errorType == ErrorTypeClaudeError):
+		// 上游也可能使用 channel: 前缀，不能让它的错误码决定展示来源。
+		return "upstream"
+	case IsChannelError(e):
+		return "channel"
+	case e.errorCode == ErrorCodeDoRequestFailed:
+		return "transport"
+	case e.errorType != ErrorTypeNewAPIError:
+		return "upstream"
+	}
+	switch e.errorCode {
+	case ErrorCodeReadResponseBodyFailed, ErrorCodeBadResponseStatusCode, ErrorCodeBadResponse,
+		ErrorCodeBadResponseBody, ErrorCodeEmptyResponse, ErrorCodeAwsInvokeError:
+		return "upstream"
+	}
+	var inner *NewAPIError
+	if errors.As(e.Err, &inner) && inner != e {
+		return inner.source(forClient)
+	}
+	return "local"
+}
+
+// ErrorMessage labels a public message after masking it. A nested gateway's
+// own label cannot identify which side of this gateway sent the error.
+func ErrorMessage(message string, upstream bool) string {
+	const localLabel, upstreamLabel = "[NEW-API]", "[上游]"
+	for {
+		if rest, ok := strings.CutPrefix(message, localLabel); ok {
+			message = strings.TrimLeft(rest, " ")
+		} else if rest, ok := strings.CutPrefix(message, upstreamLabel); ok {
+			message = strings.TrimLeft(rest, " ")
+		} else {
+			break
+		}
+	}
+	if upstream {
+		return upstreamLabel + " " + message
+	}
+	return localLabel + " " + message
+}
+
+// IsUpstream 判断对外展示的来源，展示标记不参与重试和自动停用决策。
+func (e *NewAPIError) IsUpstream() bool {
+	source := e.source(true)
+	return source == "upstream" || source == "transport"
+}
+
+// ClientMessage labels the already sanitized text for a client or error log.
+func (e *NewAPIError) ClientMessage(message string) string {
+	return ErrorMessage(message, e.IsUpstream())
+}
+
+// ClientOpenAIError keeps the internal error intact for retry and billing.
+func (e *NewAPIError) ClientOpenAIError(upstreamURLs ...string) OpenAIError {
+	result := e.ToOpenAIError(upstreamURLs...)
+	result.Message = e.ClientMessage(result.Message)
+	return result
+}
+
+// ClientClaudeError applies the same label after Claude error conversion.
+func (e *NewAPIError) ClientClaudeError(upstreamURLs ...string) ClaudeError {
+	result := e.ToClaudeError(upstreamURLs...)
+	result.Message = e.ClientMessage(result.Message)
+	return result
 }
 
 func (e *NewAPIError) Error() string {
@@ -217,6 +296,8 @@ func (e *NewAPIError) MaskSensitiveErrorWithStatusCode(upstreamURLs ...string) s
 }
 
 func (e *NewAPIError) SetMessage(message string) {
+	// 附加请求 ID 会替换原始错误，先保留被包装错误的来源。
+	e.clientSource = e.source(true)
 	e.Err = errors.New(message)
 }
 
@@ -346,7 +427,11 @@ func NewOpenAIError(err error, errorCode ErrorCode, statusCode int, ops ...NewAP
 		Type:    string(errorCode),
 		Code:    errorCode,
 	}
-	return WithOpenAIError(openaiError, statusCode, ops...)
+	e := WithOpenAIError(openaiError, statusCode, ops...)
+	if e.clientSource == "" && (errorCode == ErrorCodeInvalidRequest || errorCode == ErrorCodeJsonMarshalFailed) {
+		e.clientSource = "local"
+	}
+	return e
 }
 
 func InitOpenAIError(errorCode ErrorCode, statusCode int, ops ...NewAPIErrorOptions) *NewAPIError {
@@ -437,6 +522,16 @@ func IsSkipRetryError(err *NewAPIError) bool {
 	}
 
 	return err.skipRetry
+}
+
+// ErrOptionLocal marks a gateway-generated error using a provider's wire format.
+func ErrOptionLocal() NewAPIErrorOptions {
+	return func(e *NewAPIError) { e.clientSource = "local" }
+}
+
+// ErrOptionUpstream marks an error whose message came from the provider.
+func ErrOptionUpstream() NewAPIErrorOptions {
+	return func(e *NewAPIError) { e.clientSource = "upstream" }
 }
 
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {

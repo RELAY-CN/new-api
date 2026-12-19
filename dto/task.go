@@ -12,7 +12,9 @@ type TaskError struct {
 	Data       any    `json:"data"`
 	StatusCode int    `json:"-"`
 	LocalError bool   `json:"-"`
-	Error      error  `json:"-"`
+	// LocalError 控制重试，不能据此推断对外展示的错误来源。
+	UpstreamError bool  `json:"-"`
+	Error         error `json:"-"`
 }
 
 type TaskData interface {

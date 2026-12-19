@@ -46,6 +46,10 @@ func IOCopyBytesGracefully(c *gin.Context, src *http.Response, data []byte) {
 		return
 	}
 
+	// 部分上游用 HTTP 200 返回原生错误对象，写入前修正消息与 Content-Length。
+	if src != nil && IsErrorEvent("", data) {
+		data = UpstreamErrorEvent(data, common.UpstreamAddresses(c)...)
+	}
 	body := io.NopCloser(bytes.NewBuffer(data))
 
 	// We shouldn't set the header before we parse the response body, because the parse part may fail.

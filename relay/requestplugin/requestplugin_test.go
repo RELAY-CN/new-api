@@ -930,7 +930,7 @@ func TestReportResponses(t *testing.T) {
 			},
 			apiErr: types.WithOpenAIError(types.OpenAIError{Message: "upstream overloaded", Type: "server_error", Code: "overloaded"}, http.StatusServiceUnavailable),
 			want: `{"status":503,"contentType":"application/json; charset=utf-8","stream":false,"body":{"error":{"message":"upstream overloaded","type":"server_error","code":"overloaded"}},"bytes":BYTES,"truncated":false,
-				"error":{"status":503,"code":"overloaded","type":"server_error","message":"upstream overloaded"},"cost":{"quota":0,"usd":0}}`,
+				"error":{"status":503,"code":"overloaded","type":"server_error","message":"[上游] upstream overloaded"},"cost":{"quota":0,"usd":0}}`,
 		},
 		"stream events": {
 			write: func(c *gin.Context) {
@@ -1213,7 +1213,7 @@ func TestReplyStopsNonStreamAnswers(t *testing.T) {
 
 		assert.Equal(t, http.StatusBadRequest, recorder.Code)
 		assert.Equal(t, "response_rejected", gjson.Get(recorder.Body.String(), "error.code").Str)
-		assert.Equal(t, test.message, gjson.Get(recorder.Body.String(), "error.message").Str)
+		assert.Equal(t, "[NEW-API] "+test.message, gjson.Get(recorder.Body.String(), "error.message").Str)
 		assert.NotContains(t, recorder.Body.String(), test.content)
 		assert.Equal(t, strconv.Itoa(recorder.Body.Len()), recorder.Header().Get("Content-Length"))
 		assert.Equal(t, "stop", stepOf(t, info.RequestPluginSteps, test.instance, StageReply).Action)
@@ -1486,7 +1486,7 @@ func TestReplyStopsStreams(t *testing.T) {
 	require.Len(t, data, 3)
 	assert.Equal(t, "A harmless opening that is long enough to be checked. ", gjson.Get(data[0], "choices.0.delta.content").Str)
 	assert.Equal(t, "response_rejected", gjson.Get(data[1], "error.code").Str)
-	assert.Equal(t, "Response stopped by policy (code: reply.blocked) (request id: req-1)", gjson.Get(data[1], "error.message").Str)
+	assert.Equal(t, "[NEW-API] Response stopped by policy (code: reply.blocked) (request id: req-1)", gjson.Get(data[1], "error.message").Str)
 	assert.Equal(t, "[DONE]", data[2])
 	assert.NotContains(t, body, "forbidden")
 	assert.Equal(t, &relaycommon.RequestPluginRejected{Code: "reply.blocked"}, info.RequestPluginRecord[0].Rejected)

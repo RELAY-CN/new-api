@@ -410,7 +410,11 @@ func TestTokenAuthRejectsKeysOfDeletedUser(t *testing.T) {
 			for _, path := range []string{"/v1/chat/completions", "/api/usage/token"} {
 				response := request(path, key)
 				assert.Equal(t, http.StatusUnauthorized, response.Code, path)
-				assert.Contains(t, response.Body.String(), `"message":"无效的令牌`, path)
+				want := "无效的令牌"
+				if path == "/v1/chat/completions" {
+					want = "[NEW-API] " + want
+				}
+				assert.Contains(t, response.Body.String(), `"message":"`+want, path)
 			}
 		})
 	}

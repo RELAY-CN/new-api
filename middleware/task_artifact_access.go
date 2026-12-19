@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -225,7 +226,7 @@ func writeTaskArtifactAccessNotFound(c *gin.Context) {
 	c.Header("Cache-Control", "private, no-store")
 	c.AbortWithStatusJSON(http.StatusNotFound, gin.H{
 		"error": gin.H{
-			"message": "Task or artifact not found",
+			"message": types.ErrorMessage("Task or artifact not found", false),
 			"type":    "artifact_not_found",
 			"code":    "artifact_not_found",
 		},
@@ -237,7 +238,7 @@ func writeTaskArtifactAccessLimited(c *gin.Context) {
 	c.Header("Retry-After", "60")
 	c.AbortWithStatusJSON(http.StatusTooManyRequests, gin.H{
 		"error": gin.H{
-			"message": "Artifact access limit exceeded",
+			"message": types.ErrorMessage("Artifact access limit exceeded", false),
 			"type":    "rate_limit_error",
 			"code":    "artifact_access_limited",
 		},

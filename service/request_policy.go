@@ -102,24 +102,7 @@ func (s *RequestPolicyState) BeginAttempt(channel *model.Channel, group string) 
 // error values, so the response codes count as upstream, and a local error
 // that wraps another relay error takes that error's source.
 func RelayErrorSource(err *types.NewAPIError) string {
-	switch {
-	case types.IsChannelError(err):
-		return "channel"
-	case err.GetErrorCode() == types.ErrorCodeDoRequestFailed:
-		return "transport"
-	case err.GetErrorType() != types.ErrorTypeNewAPIError:
-		return "upstream"
-	}
-	switch err.GetErrorCode() {
-	case types.ErrorCodeReadResponseBodyFailed, types.ErrorCodeBadResponseStatusCode, types.ErrorCodeBadResponse,
-		types.ErrorCodeBadResponseBody, types.ErrorCodeEmptyResponse, types.ErrorCodeAwsInvokeError:
-		return "upstream"
-	}
-	var inner *types.NewAPIError
-	if errors.As(err.Unwrap(), &inner) && inner != err {
-		return RelayErrorSource(inner)
-	}
-	return "local"
+	return err.Source()
 }
 
 // RecordPolicyFailure appends the failed attempt and the retry decision made

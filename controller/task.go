@@ -18,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relay"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relaytypes "github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/types"
 	"github.com/gin-gonic/gin"
@@ -309,7 +310,7 @@ func writeTaskArtifactError(c *gin.Context, status int, code, message string) {
 	}
 	c.JSON(status, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": relaytypes.ErrorMessage(message, strings.HasPrefix(code, "artifact_upstream_")),
 			"type":    code,
 			"code":    code,
 		},

@@ -1,6 +1,7 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -11,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	taskdto "github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
@@ -85,7 +87,7 @@ func ClaudeErrorWrapperLocal(err error, code string, statusCode int) *dto.Claude
 }
 
 func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFail bool) (newApiErr *types.NewAPIError) {
-	newApiErr = types.InitOpenAIError(types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
+	newApiErr = types.NewOpenAIError(fmt.Errorf("bad response status code %d", resp.StatusCode), types.ErrorCodeBadResponseStatusCode, resp.StatusCode)
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
@@ -108,7 +110,6 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 			newApiErr.Err = buildErrWithBody("")
 		} else {
 			logger.LogError(ctx, common.LogText("bad response status code %d, body: %s", resp.StatusCode, responseBodyPreview))
-			newApiErr.Err = fmt.Errorf("bad response status code %d", resp.StatusCode)
 		}
 		return
 	}
@@ -135,6 +136,42 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 		newApiErr.Err = buildErrWithBody(newApiErr.Error())
 	}
 	return
+}
+
+// IsErrorEvent 仅识别协议错误，避免改写普通增量中的模型输出。
+func IsErrorEvent(eventType string, data []byte) bool {
+	switch eventType {
+	case "error", "upstream_error", "response.failed", "response.error":
+		return true
+	case "response.done", "response.completed":
+		return ojson.GetBytes(data, "response.error").Type != ojson.Null ||
+			ojson.GetBytes(data, "response.status_details.error").Type != ojson.Null
+	case "":
+		// 原生响应和 Chat 分片可能没有 type，先快速排除无错误字段的响应。
+		if bytes.HasPrefix(bytes.TrimSpace(data), []byte("{")) && bytes.Contains(data, []byte(`"error"`)) {
+			return ojson.GetBytes(data, "error").Type != ojson.Null || ojson.GetBytes(data, "type").Str == "error"
+		}
+	}
+	return false
+}
+
+// UpstreamErrorEvent 只替换原始上游帧的错误文本，保留序列号精度和其他字段的原始编码。
+func UpstreamErrorEvent(data []byte, upstreamURLs ...string) []byte {
+	for _, path := range []string{"message", "error", "error.message", "response.error", "response.error.message", "response.status_details.error.message"} {
+		value := ojson.GetBytes(data, path)
+		if value.Type != ojson.String {
+			continue
+		}
+		message := common.MaskSensitiveInfo(common.PublicErrorText(value.Str), upstreamURLs...)
+		patched, err := ojson.SetBytes(data, path, types.ErrorMessage(message, true))
+		if err != nil {
+			// 无法替换时禁止回传未经脱敏的原文。
+			common.SysError(common.LogText("failed to mask upstream error field %s: %s", path, err.Error()))
+			return []byte(`{"type":"error","message":"[上游] Invalid error event"}`)
+		}
+		data = patched
+	}
+	return data
 }
 
 func ResetStatusCode(newApiErr *types.NewAPIError, statusCodeMappingStr string) {
@@ -209,13 +246,32 @@ func TaskErrorWrapper(err error, code string, statusCode int, upstreamURLs ...st
 	}
 	//避免暴露内部错误
 	taskError := &taskdto.TaskError{
-		Code:       code,
-		Message:    text,
-		StatusCode: statusCode,
-		Error:      err,
+		Code:          code,
+		Message:       text,
+		StatusCode:    statusCode,
+		UpstreamError: taskErrorCodeIsUpstream(code),
+		Error:         err,
 	}
 
 	return taskError
+}
+
+func taskErrorCodeIsUpstream(code string) bool {
+	switch code {
+	case "do_request_failed", "fail_to_fetch_task", "read_response_body_failed", "image_generation_failed":
+		return true
+	default:
+		return false
+	}
+}
+
+// TaskErrorMessage applies the public source label after the task error has
+// been sanitized. The label is kept out of the internal TaskError fields.
+func TaskErrorMessage(taskErr *taskdto.TaskError) string {
+	if taskErr == nil {
+		return ""
+	}
+	return types.ErrorMessage(common.PublicErrorText(taskErr.Message), taskErr.UpstreamError)
 }
 
 // TaskErrorFromAPIError 将 PreConsumeBilling 返回的 NewAPIError 转换为 TaskError。
@@ -224,9 +280,10 @@ func TaskErrorFromAPIError(apiErr *types.NewAPIError) *taskdto.TaskError {
 		return nil
 	}
 	return &taskdto.TaskError{
-		Code:       string(apiErr.GetErrorCode()),
-		Message:    common.PublicError(apiErr.Err).Error(),
-		StatusCode: apiErr.StatusCode,
-		Error:      apiErr.Err,
+		Code:          string(apiErr.GetErrorCode()),
+		Message:       common.PublicError(apiErr.Err).Error(),
+		StatusCode:    apiErr.StatusCode,
+		UpstreamError: apiErr.IsUpstream(),
+		Error:         apiErr.Err,
 	}
 }

@@ -382,7 +382,7 @@ func (e errRealtimeMember) Error() string {
 // realtimeError is a Realtime error event for a client event the instances
 // stopped, or for a response they stopped (eventID "").
 func realtimeError(apiErr *types.NewAPIError, eventID string) []byte {
-	openAIErr := apiErr.ToOpenAIError()
+	openAIErr := apiErr.ClientOpenAIError()
 	errorObject := gin.H{"type": openAIErr.Type, "code": openAIErr.Code, "message": openAIErr.Message, "param": openAIErr.Param}
 	if eventID != "" {
 		errorObject["event_id"] = eventID
