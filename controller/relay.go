@@ -84,7 +84,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		var err error
 		ws, err = upgrader.Upgrade(c.Writer, c.Request, nil)
 		if err != nil {
-			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ToOpenAIError())
+			helper.WssError(c, ws, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry()).ClientOpenAIError())
 			return
 		}
 		defer ws.Close()
@@ -102,9 +102,9 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
-			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			upstreamURLs := common.UpstreamAddresses(c)
+			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.ClientMessage(newAPIError.MaskSensitiveError(upstreamURLs...)))))
+			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
 				helper.StreamErrorData(c, relayFormat, newAPIError)
@@ -115,15 +115,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, newAPIError.ClientOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
 				c.JSON(newAPIError.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ToClaudeError(upstreamURLs...),
+					"error": newAPIError.ClientClaudeError(upstreamURLs...),
 				})
 			default:
 				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(upstreamURLs...),
+					"error": newAPIError.ClientOpenAIError(upstreamURLs...),
 				})
 			}
 		}
@@ -284,7 +284,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "invalid_request_error",
-				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
+				"message": types.ErrorMessage(common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)), false),
 			},
 		})
 		return
@@ -297,7 +297,7 @@ func CountClaudeTokens(c *gin.Context) {
 			"type": "error",
 			"error": gin.H{
 				"type":    "api_error",
-				"message": common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)),
+				"message": types.ErrorMessage(common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)), false),
 			},
 		})
 		return
@@ -447,7 +447,7 @@ func midjourneyRequestPlugins(c *gin.Context, relayInfo *relaycommon.RelayInfo) 
 
 func RelayNotImplemented(c *gin.Context) {
 	err := types.OpenAIError{
-		Message: "API not implemented",
+		Message: types.ErrorMessage("API not implemented", false),
 		Type:    "new_api_error",
 		Param:   "",
 		Code:    "api_not_implemented",
@@ -464,7 +464,7 @@ func RelayNotFound(c *gin.Context) {
 	c.Header("Pragma", "no-cache")
 	c.Header("Expires", "0")
 	err := types.OpenAIError{
-		Message: fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path),
+		Message: types.ErrorMessage(fmt.Sprintf("Invalid URL (%s %s)", c.Request.Method, c.Request.URL.Path), false),
 		Type:    "invalid_request_error",
 		Param:   "",
 		Code:    "",
@@ -485,13 +485,7 @@ func RelayTaskPluginEndpoint(c *gin.Context, fallback gin.HandlerFunc) {
 	}
 	pinned, ok := pinnedValue.(pluginruntime.PinnedEndpoint)
 	if !ok || pinned.Plugin == nil || pinned.Generation == nil {
-		c.JSON(http.StatusInternalServerError, gin.H{
-			"error": gin.H{
-				"message": "Task protocol request failed",
-				"type":    "new_api_error",
-				"code":    "task_protocol_error",
-			},
-		})
+		respondPluginProtocolError(c, http.StatusInternalServerError, "task_protocol_error", "Task protocol request failed")
 		return
 	}
 	switch pinned.Protocol {
@@ -574,7 +568,14 @@ func taskReportError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode)
+	return types.NewErrorWithStatusCode(err, types.ErrorCode(taskErr.Code), taskErr.StatusCode, taskErrorSource(taskErr))
+}
+
+func taskErrorSource(taskErr *taskdto.TaskError) types.NewAPIErrorOptions {
+	if taskErr.UpstreamError {
+		return types.ErrOptionUpstream()
+	}
+	return types.ErrOptionLocal()
 }
 
 // executeTaskSubmission owns the retry, billing, and persistence lifecycle.
@@ -959,9 +960,9 @@ func respondTaskSubmissionError(c *gin.Context, taskErr *taskdto.TaskError) {
 // respondTaskError 统一输出 Task 错误响应（含 429 限流提示改写）
 func respondTaskError(c *gin.Context, taskErr *taskdto.TaskError) {
 	public := *taskErr
-	public.Message = common.PublicErrorText(taskErr.Message)
-	if taskErr.StatusCode == http.StatusTooManyRequests {
-		public.Message = i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated)
+	public.Message = service.TaskErrorMessage(taskErr)
+	if taskErr.StatusCode == http.StatusTooManyRequests && taskErr.UpstreamError {
+		public.Message = types.ErrorMessage(i18n.T(c, i18n.MsgRelayGroupUpstreamSaturated), true)
 	}
 	c.JSON(public.StatusCode, &public)
 }
@@ -973,7 +974,7 @@ func taskSubmissionAPIError(taskErr *taskdto.TaskError) *types.NewAPIError {
 	if err == nil {
 		err = errors.New(taskErr.Message)
 	}
-	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)
+	return types.NewOpenAIError(err, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode, taskErrorSource(taskErr))
 }
 
 // decideTaskRetry is the single retry decision for task submissions. The

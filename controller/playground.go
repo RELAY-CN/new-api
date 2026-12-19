@@ -20,7 +20,7 @@ func Playground(c *gin.Context) {
 	defer func() {
 		if newAPIError != nil {
 			c.JSON(newAPIError.StatusCode, gin.H{
-				"error": newAPIError.ToOpenAIError(common.UpstreamAddresses(c)...),
+				"error": newAPIError.ClientOpenAIError(common.UpstreamAddresses(c)...),
 			})
 		}
 	}()

@@ -5,6 +5,7 @@ import (
 	"runtime/debug"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
 )
 
@@ -18,7 +19,7 @@ func RelayPanicRecover() gin.HandlerFunc {
 				common.SysLog(common.LogText("stacktrace from panic: %s", string(debug.Stack())))
 				c.JSON(http.StatusInternalServerError, gin.H{
 					"error": gin.H{
-						"message": panicResponseMessage,
+						"message": types.ErrorMessage(panicResponseMessage, false),
 						"type":    "new_api_panic",
 					},
 				})
@@ -36,7 +37,7 @@ func PanicRecover() gin.HandlerFunc {
 		common.SysLog(common.LogText("panic detected: %v", err))
 		c.JSON(http.StatusInternalServerError, gin.H{
 			"error": gin.H{
-				"message": panicResponseMessage,
+				"message": types.ErrorMessage(panicResponseMessage, false),
 				"type":    "new_api_panic",
 			},
 		})

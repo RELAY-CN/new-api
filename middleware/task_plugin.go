@@ -1673,6 +1673,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		// routes.
 		sanitized.Code, sanitized.Message, sanitized.Retryable = taskErr.Code, common.PublicErrorText(taskErr.Message), false
 	}
+	sanitized.Message = types.ErrorMessage(sanitized.Message, taskErr.UpstreamError)
 	requestID := c.GetString(common.RequestIdKey)
 	hasRenderer, err := pinned.Plugin.Engine.HasCallablePath(c.Request.Context(), "native", "error")
 	requestValue, exists := c.Get(pluginruntime.ContextKeyRouteRequest)
@@ -1715,7 +1716,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 	)
 	message := sanitized.Message
 	if requestID != "" {
-		message = common.MessageWithRequestId(sanitized.Message, requestID)
+		message = common.MessageWithRequestId(message, requestID)
 	}
 	c.JSON(sanitized.HTTPStatus, &dto.TaskError{
 		Code:       sanitized.Code,
@@ -1735,9 +1736,9 @@ func abortTaskPluginRouteErrorDetail(c *gin.Context, status int, detail string) 
 	if RespondTaskPluginError(c, &dto.TaskError{Code: taskErr.Code, Message: detail, StatusCode: taskErr.HTTPStatus}) {
 		return
 	}
-	message := taskErr.Message
+	message := types.ErrorMessage(taskErr.Message, false)
 	if requestID := c.GetString(common.RequestIdKey); requestID != "" {
-		message = common.MessageWithRequestId(taskErr.Message, requestID)
+		message = common.MessageWithRequestId(message, requestID)
 	}
 	c.JSON(taskErr.HTTPStatus, &dto.TaskError{
 		Code:       taskErr.Code,
@@ -1835,7 +1836,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 		generation := pluginruntime.DefaultRegistry.Generation()
 		plugin, ok := generation.Get(pluginKey)
 		if !ok {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "task plugin not found", "type": "invalid_request_error"}})
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": types.ErrorMessage("task plugin not found", false), "type": "invalid_request_error"}})
 			return
 		}
 		c.Set(pluginruntime.ContextKeyPinnedPlugin, pluginruntime.PinnedPlugin{
@@ -1851,12 +1852,12 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 		)
 		var requestBody map[string]any
 		if err := common.UnmarshalBodyReusable(c, &requestBody); err != nil {
-			c.AbortWithStatusJSON(invalidRequestStatus(err), gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+			c.AbortWithStatusJSON(invalidRequestStatus(err), gin.H{"error": gin.H{"message": types.ErrorMessage(err.Error(), false), "type": "invalid_request_error"}})
 			return
 		}
 		modelName, _ := requestBody["model"].(string)
 		if strings.TrimSpace(modelName) == "" {
-			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": "model is required", "type": "invalid_request_error"}})
+			c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": types.ErrorMessage("model is required", false), "type": "invalid_request_error"}})
 			return
 		}
 		exactOwned := slices.Contains(plugin.Meta.Models, modelName)
@@ -1873,7 +1874,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 			}
 			if folded != "" {
 				if rewriteErr := rewriteTaskPluginJSONModel(c, folded); rewriteErr != nil {
-					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": rewriteErr.Error(), "type": "invalid_request_error"}})
+					c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": types.ErrorMessage(rewriteErr.Error(), false), "type": "invalid_request_error"}})
 					return
 				}
 				requestBody["model"] = folded
@@ -1889,7 +1890,7 @@ func PrepareTaskPluginSubmit() gin.HandlerFunc {
 				raw, err = storage.Bytes()
 			}
 			if err != nil {
-				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": err.Error(), "type": "invalid_request_error"}})
+				c.AbortWithStatusJSON(http.StatusBadRequest, gin.H{"error": gin.H{"message": types.ErrorMessage(err.Error(), false), "type": "invalid_request_error"}})
 				return
 			}
 			c.Set(pluginruntime.ContextKeyRequestBodyText, json.RawMessage(raw))

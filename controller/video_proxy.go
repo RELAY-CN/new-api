@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"github.com/gin-gonic/gin"
@@ -56,7 +57,7 @@ func videoProxyError(c *gin.Context, status int, errType, message string) {
 	c.Header("Cache-Control", "private, no-store")
 	c.JSON(status, gin.H{
 		"error": gin.H{
-			"message": message,
+			"message": types.ErrorMessage(message, false),
 			"type":    errType,
 		},
 	})

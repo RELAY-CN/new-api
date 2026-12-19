@@ -262,7 +262,7 @@ func respondTaskPluginImageError(c *gin.Context, taskErr *dto.TaskError) {
 		errorType = "invalid_request_error"
 	}
 	c.JSON(status, gin.H{"error": gin.H{
-		"message": common.MessageWithRequestId(message, c.GetString(common.RequestIdKey)),
+		"message": common.MessageWithRequestId(types.ErrorMessage(common.PublicErrorText(message), taskErr.UpstreamError), c.GetString(common.RequestIdKey)),
 		"type":    errorType,
 		"code":    code,
 	}})

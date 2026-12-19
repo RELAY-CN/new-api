@@ -973,7 +973,7 @@ func TestRequestBodyFailuresReportTheirCause(t *testing.T) {
 			router.ServeHTTP(recorder, request)
 
 			assert.Equal(t, testCase.status, recorder.Code)
-			assert.Contains(t, recorder.Body.String(), `"message":"`+testCase.message)
+			assert.Contains(t, recorder.Body.String(), `"message":"[NEW-API] `+testCase.message)
 		})
 	}
 }
@@ -1464,11 +1464,12 @@ export const native = {error: function(ctx, error) {
 	})
 
 	handled := RespondTaskPluginError(c, &dto.TaskError{
-		Code:       "upstream_credential_failure",
-		Message:    "https://user:password@upstream.invalid?token=secret",
-		Data:       map[string]any{"authorization": "Bearer secret"},
-		StatusCode: http.StatusBadGateway,
-		Error:      assert.AnError,
+		Code:          "upstream_credential_failure",
+		UpstreamError: true,
+		Message:       "https://user:password@upstream.invalid?token=secret",
+		Data:          map[string]any{"authorization": "Bearer secret"},
+		StatusCode:    http.StatusBadGateway,
+		Error:         assert.AnError,
 	})
 
 	assert.True(t, handled)
@@ -1476,7 +1477,7 @@ export const native = {error: function(ctx, error) {
 	assert.JSONEq(t, `{
 	  "path": "/vendor/failure",
 	  "code": "server_error",
-	  "message": "Task request failed",
+	  "message": "[上游] Task request failed",
 	  "status": 502,
 	  "retryable": true,
 	  "keys": ["code", "httpStatus", "message", "requestId", "retryable"]
@@ -1509,7 +1510,7 @@ func TestTaskPluginErrorFallbackIsSanitized(t *testing.T) {
 			abortWithOpenAiMessage(c, http.StatusBadGateway, "https://user:password@upstream.invalid?token=secret")
 
 			assert.Equal(t, http.StatusBadGateway, recorder.Code)
-			assert.JSONEq(t, `{"code":"server_error","message":"Task request failed (request id: fallback-req)","data":null}`, recorder.Body.String())
+			assert.JSONEq(t, `{"code":"server_error","message":"[NEW-API] Task request failed (request id: fallback-req)","data":null}`, recorder.Body.String())
 			assert.NotContains(t, recorder.Body.String(), "upstream.invalid")
 			assert.NotContains(t, recorder.Body.String(), "renderer secret")
 			assert.NotContains(t, recorder.Body.String(), "password")
@@ -1597,7 +1598,7 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "model is required", body.Message)
+	assert.Equal(t, "[NEW-API] model is required", body.Message)
 }
 
 func TestPrepareTaskPluginRouteNativeErrorReceivesHookMessage(t *testing.T) {
@@ -1633,7 +1634,7 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	router.ServeHTTP(recorder, request)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.JSONEq(t, `{"code":"invalid_request","message":"model is required","requestId":"native-error-req"}`, recorder.Body.String())
+	assert.JSONEq(t, `{"code":"invalid_request","message":"[NEW-API] model is required","requestId":"native-error-req"}`, recorder.Body.String())
 }
 
 func TestPrepareTaskPluginRouteRejectsNonObjectResultWithFixedMessage(t *testing.T) {
@@ -1664,7 +1665,7 @@ export function parseTaskResult() { return {status: "SUCCESS"}; }
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "plugin returned an invalid route result", body.Message)
+	assert.Equal(t, "[NEW-API] plugin returned an invalid route result", body.Message)
 }
 
 func TestPrepareTaskPluginRouteSurfacesRequestDecodeDetail(t *testing.T) {
@@ -1727,7 +1728,7 @@ func TestTaskPluginErrorFallbackMessageIncludesRequestID(t *testing.T) {
 	var body dto.TaskError
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &body))
 	assert.Equal(t, "invalid_request", body.Code)
-	assert.Equal(t, "model is required (request id: req-fallback-1)", body.Message)
+	assert.Equal(t, "[NEW-API] model is required (request id: req-fallback-1)", body.Message)
 	assert.True(t, strings.HasSuffix(body.Message, "(request id: req-fallback-1)"))
 }
 
@@ -2453,9 +2454,9 @@ func TestPrepareTaskPluginRouteDecodesEverySharedSubmitCandidate(t *testing.T) {
 		{name: "route models scope each candidate", path: "/probe/v1/jobs/video", body: `{"model":"alpha-only"}`, status: http.StatusAccepted,
 			want: `{"plugin":"share-alpha","candidates":["share-alpha"],"model":"alpha-only","request":{"by":"share-alpha","params":{"kind":"video"}}}`},
 		{name: "every candidate rejects", path: "/probe/v1/jobs/video", body: `{"model":"other-model"}`, status: http.StatusBadRequest,
-			want: `{"code":"invalid_request","message":"share-alpha: model \"other-model\" is not served by this plugin; share-beta: model \"other-model\" is not allowed on this route","data":null}`},
+			want: `{"code":"invalid_request","message":"[NEW-API] share-alpha: model \"other-model\" is not served by this plugin; share-beta: model \"other-model\" is not allowed on this route","data":null}`},
 		{name: "the key address keeps one plugin", path: "/share-beta/probe/v1/jobs/video", body: `{"model":"probe-model","reject":"share-beta"}`, status: http.StatusBadRequest,
-			want: `{"code":"invalid_request","message":"share-beta rejects this job","data":null}`},
+			want: `{"code":"invalid_request","message":"[NEW-API] share-beta rejects this job","data":null}`},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			recorder := performSharedRouteRequest(router, http.MethodPost, testCase.path, testCase.body)
@@ -2508,13 +2509,13 @@ func TestPrepareTaskPluginRouteMatchesChannelAliases(t *testing.T) {
 		{name: "case variant on a shared path", path: "/probe/v1/shared", model: "Shared-Model", status: http.StatusAccepted,
 			want: result{Plugin: "alias-a", Candidates: []string{"alias-a", "alias-b"}, Model: "shared-model"}},
 		{name: "alias of a model outside the route models", path: "/probe/v1/scoped", model: "outside-alias", status: http.StatusBadRequest,
-			want: result{Message: `model "outside-alias" is not allowed on this route`}},
+			want: result{Message: `[NEW-API] model "outside-alias" is not allowed on this route`}},
 		{name: "declared model outside the route models", path: "/probe/v1/scoped", model: "other-model", status: http.StatusBadRequest,
-			want: result{Message: `model "other-model" is not allowed on this route`}},
+			want: result{Message: `[NEW-API] model "other-model" is not allowed on this route`}},
 		{name: "alias of another plugin's model", path: "/probe/v1/single", model: "shared-alias", status: http.StatusBadRequest,
-			want: result{Message: `model "shared-alias" is not served by this plugin`}},
+			want: result{Message: `[NEW-API] model "shared-alias" is not served by this plugin`}},
 		{name: "case variant of another plugin's model", path: "/probe/v1/single", model: "Shared-Model", status: http.StatusBadRequest,
-			want: result{Message: `model "Shared-Model" is not served by this plugin`}},
+			want: result{Message: `[NEW-API] model "Shared-Model" is not served by this plugin`}},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			recorder := performSharedRouteRequest(router, http.MethodPost, testCase.path, fmt.Sprintf(`{"model":%q}`, testCase.model))

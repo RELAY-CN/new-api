@@ -24,6 +24,38 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestClientErrorSourceSurvivesWrapping(t *testing.T) {
+	for _, tc := range []struct {
+		err  *types.NewAPIError
+		want string
+	}{
+		{types.NewErrorWithStatusCode(errors.New("limit"), types.ErrorCodeInvalidRequest, 429), "[NEW-API] limit"},
+		{types.WithOpenAIError(types.OpenAIError{Message: "limit", Code: "channel:limit"}, 429), "[上游] limit"},
+		{types.NewError(errors.New("limit"), types.ErrorCodeDoRequestFailed), "[上游] limit"},
+		{types.NewOpenAIError(errors.New("limit"), types.ErrorCodeInvalidRequest, 429), "[NEW-API] limit"},
+	} {
+		wrapped := types.NewErrorWithStatusCode(tc.err, types.ErrorCodeConvertRequestFailed, 429)
+		wrapped.SetMessage(wrapped.Error())
+		assert.Equal(t, tc.want, wrapped.ClientOpenAIError().Message)
+		assert.Equal(t, tc.want, wrapped.ClientClaudeError().Message)
+		assert.Equal(t, "limit", tc.err.Error())
+	}
+}
+
+func TestUpstreamErrorEventPreservesPayload(t *testing.T) {
+	const raw = `{"type":"response.failed","sequence_number":9007199254740993,"response":{"error":{"code":"quota","message":"[NEW-API] api_key:private-test-value"}}}`
+	require.True(t, IsErrorEvent("response.failed", []byte(raw)))
+	got := UpstreamErrorEvent([]byte(raw))
+	assert.Equal(t, `{"type":"response.failed","sequence_number":9007199254740993,"response":{"error":{"code":"quota","message":"[上游] api_key:***"}}}`, string(got))
+	assert.Equal(t, got, UpstreamErrorEvent(got))
+
+	const success = `{"error":null,"choices":[{"message":{"content":"error"}}]}`
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	IOCopyBytesGracefully(c, &http.Response{StatusCode: http.StatusOK}, []byte(success))
+	assert.Equal(t, success, recorder.Body.String())
+}
+
 func TestShouldRetryRelayErrorHonorsChannelPinOnChannelError(t *testing.T) {
 	err := types.NewError(errors.New("channel failed"), types.ErrorCodeChannelNoAvailableKey)
 	for _, test := range []struct {
@@ -118,7 +150,7 @@ func TestProcessChannelErrorMasksDisableReasonAndNotification(t *testing.T) {
 	loaded, err := model.GetChannelById(channel.Id, true)
 	require.NoError(t, err)
 	assert.Equal(t, common.ChannelStatusAutoDisabled, loaded.Status)
-	wantReason := "status_code=401, upstream https://***.com/***?token=*** api_key:***"
+	wantReason := "[NEW-API] status_code=401, upstream https://***.com/***?token=*** api_key:***"
 	assert.Equal(t, wantReason, loaded.GetOtherInfo()["status_reason"])
 	assert.Contains(t, notification.Content, wantReason)
 	assert.NotContains(t, notification.Content, "review-token")

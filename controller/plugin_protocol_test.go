@@ -428,7 +428,7 @@ func TestServeTaskPluginProtocolPostDurableObservationFailureUsesCanonicalRespon
 	assert.Equal(t, "failed", response.Status)
 	require.NotNil(t, response.Error)
 	assert.Equal(t, "server_error", response.Error.Code)
-	assert.Equal(t, "The task could not be observed.", response.Error.Message)
+	assert.Equal(t, "[NEW-API] The task could not be observed.", response.Error.Message)
 	assert.Equal(t, "queued", response.Metadata["task_status"])
 	assert.Equal(t, "/v1/responses/resp_observation_failure", response.Metadata["retrieval_path"])
 	assert.NotContains(t, recorder.Body.String(), "secret")
@@ -866,7 +866,7 @@ func TestServeTaskPluginProtocolNonStreamTaskFailureSkipsFinalHook(t *testing.T)
 	assert.Equal(t, "failed", response.Status)
 	require.NotNil(t, response.Error)
 	assert.Equal(t, "server_error", response.Error.Code)
-	assert.Equal(t, "The task failed.", response.Error.Message)
+	assert.Equal(t, "[上游] The task failed.", response.Error.Message)
 	assert.Empty(t, response.Output)
 	assert.NotContains(t, recorder.Body.String(), "secret")
 	assert.NotContains(t, recorder.Body.String(), "credential")
@@ -910,7 +910,7 @@ func TestServeTaskPluginProtocolStreamTaskFailureSuppressesPluginAndDatabaseDeta
 
 	assert.Equal(t, []string{"response.created", "response.failed"}, pluginProtocolTestSSEEventTypes(recorder.Body.String()))
 	assert.Contains(t, recorder.Body.String(), `"code":"server_error"`)
-	assert.Contains(t, recorder.Body.String(), `"message":"The task failed."`)
+	assert.Contains(t, recorder.Body.String(), `"message":"[上游] The task failed."`)
 	assert.Contains(t, recorder.Body.String(), `"task_status":"failed"`)
 	assert.NotContains(t, recorder.Body.String(), "secret")
 	assert.NotContains(t, recorder.Body.String(), "invalid")
@@ -1272,7 +1272,7 @@ func TestRetrieveTaskPluginResponseStreamOnlyPendingAndFailureStayHostEnvelopes(
 		require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 		assert.Equal(t, "failed", response.Status)
 		require.NotNil(t, response.Error)
-		assert.Equal(t, "The task failed.", response.Error.Message)
+		assert.Equal(t, "[上游] The task failed.", response.Error.Message)
 	})
 }
 
@@ -1303,7 +1303,7 @@ func TestRetrieveTaskPluginResponseStreamOnlyRenderErrorUsesFailureEnvelope(t *t
 	assert.Equal(t, "failed", response.Status)
 	require.NotNil(t, response.Error)
 	assert.Equal(t, "server_error", response.Error.Code)
-	assert.Equal(t, "The task could not be observed.", response.Error.Message)
+	assert.Equal(t, "[NEW-API] The task could not be observed.", response.Error.Message)
 }
 
 func TestRetrieveTaskPluginResponseFailureUsesFailedEnvelope(t *testing.T) {
@@ -1335,7 +1335,7 @@ func TestRetrieveTaskPluginResponseFailureUsesFailedEnvelope(t *testing.T) {
 	assert.Equal(t, "failed", response.Status)
 	require.NotNil(t, response.Error)
 	assert.Equal(t, "server_error", response.Error.Code)
-	assert.Equal(t, "The task failed.", response.Error.Message)
+	assert.Equal(t, "[上游] The task failed.", response.Error.Message)
 }
 
 func TestRetrieveTaskPluginResponseNotFound(t *testing.T) {
@@ -1415,7 +1415,7 @@ func TestRespondPluginProtocolSubmissionErrorPassesValidationMessage(t *testing.
 	serveTaskPluginProtocol(c, pinned, deps)
 
 	assert.Equal(t, http.StatusBadRequest, recorder.Code)
-	assert.Contains(t, recorder.Body.String(), `"message":"model is required"`)
+	assert.Contains(t, recorder.Body.String(), `"message":"[NEW-API] model is required"`)
 	assert.Contains(t, recorder.Body.String(), `"code":"invalid_request_error"`)
 	assert.NotContains(t, recorder.Body.String(), "Invalid task protocol request")
 }
@@ -2038,8 +2038,8 @@ func TestServeTaskPluginImageProtocolWaitsForAsynchronousTask(t *testing.T) {
 		wantMessage string
 	}{
 		{"success", model.TaskStatusSuccess, http.StatusOK, "", ""},
-		{"failure", model.TaskStatusFailure, http.StatusBadRequest, "image_generation_failed", "DataInspectionFailed"},
-		{"timeout", "", http.StatusGatewayTimeout, "task_timeout", "still running"},
+		{"failure", model.TaskStatusFailure, http.StatusBadRequest, "image_generation_failed", "[上游] DataInspectionFailed"},
+		{"timeout", "", http.StatusGatewayTimeout, "task_timeout", "[NEW-API] image generation is still running"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinned := imageProtocolTestEndpoint(t)
@@ -2098,7 +2098,7 @@ func TestServeTaskPluginImageProtocolSubmissionErrorUsesOpenAIEnvelope(t *testin
 	errorBody := response["error"].(map[string]any)
 	assert.Equal(t, "InvalidParameter", errorBody["code"])
 	assert.Equal(t, "invalid_request_error", errorBody["type"])
-	assert.Contains(t, errorBody["message"], "n must be 1")
+	assert.Contains(t, errorBody["message"], "[上游] n must be 1")
 	assert.NotContains(t, errorBody["message"], "request_id")
 }
 

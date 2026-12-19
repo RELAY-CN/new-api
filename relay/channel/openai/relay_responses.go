@@ -105,6 +105,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 				return
 			}
 		}
+		if raw := common.StringToByteSlice(data); service.IsErrorEvent(streamResponse.Type, raw) {
+			data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
+		}
 		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
 			sr.Stop(err)
 			return

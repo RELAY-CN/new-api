@@ -14,6 +14,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -230,6 +231,9 @@ func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
 }
 
 func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error {
+	if raw := common.StringToByteSlice(data); service.IsErrorEvent(resp.Type, raw) {
+		data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
+	}
 	return writeStreamEvent(c, resp.Type, data)
 }
 
@@ -313,10 +317,10 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
-		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ToClaudeError(upstreamURLs...)})
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ClientClaudeError(upstreamURLs...)})
 		return
 	}
-	_ = ObjectData(c, gin.H{"error": apiError.ToOpenAIError(upstreamURLs...)})
+	_ = ObjectData(c, gin.H{"error": apiError.ClientOpenAIError(upstreamURLs...)})
 	Done(c)
 }
 
