@@ -23,7 +23,7 @@ import {
   createRouter,
   RouterProvider,
 } from '@tanstack/react-router'
-import { act, render, screen, waitFor } from '@testing-library/react'
+import { render, screen } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -108,7 +108,7 @@ it('shows a conditional notice and cooldown for an accepted registration email r
   ).toBeVisible()
 })
 
-it('lets existing users request a reset when registration and Turnstile are off', async () => {
+it('lets existing users request a reset when registration is closed', async () => {
   const user = userEvent.setup()
   const get = vi
     .spyOn(api, 'get')
@@ -116,7 +116,6 @@ it('lets existing users request a reset when registration and Turnstile are off'
   await renderAuthPage(ForgotPassword, {
     register_enabled: false,
     password_login_enabled: true,
-    turnstile_check: false,
   })
   expect(screen.queryByRole('link', { name: 'Sign up' })).toBeNull()
   await user.type(
@@ -126,104 +125,6 @@ it('lets existing users request a reset when registration and Turnstile are off'
   expect(await screen.findByRole('button', { name: /Resend/ })).toBeDisabled()
   expect(await screen.findByText(/If this email is registered/)).toBeVisible()
   expect(get).toHaveBeenCalledExactlyOnceWith('/api/reset_password', {
-    params: { email: 'user@example.org', turnstile: '' },
+    params: { email: 'user@example.org' },
   })
 })
-
-it('blocks email and explains a missing site key when Turnstile is enabled', async () => {
-  await renderAuthPage(ForgotPassword, {
-    turnstile_check: true,
-    turnstile_site_key: '',
-  })
-  expect(
-    screen.getByRole('button', { name: 'Send reset email' })
-  ).toBeDisabled()
-  expect(screen.getByRole('alert')).toHaveTextContent(/Turnstile/)
-})
-
-it('waits for a pending Turnstile script after navigating to password recovery', async () => {
-  const script = document.createElement('script')
-  script.id = 'cf-turnstile'
-  document.head.append(script)
-  try {
-    await renderAuthPage(ForgotPassword, {
-      turnstile_check: true,
-      turnstile_site_key: 'test-site',
-    })
-    const send = screen.getByRole('button', { name: 'Send reset email' })
-    expect(send).toBeDisabled()
-    vi.stubGlobal('turnstile', {
-      render: (
-        _element: HTMLElement,
-        options: { callback: (token: string) => void }
-      ) => {
-        options.callback('verified')
-      },
-    })
-    act(() => {
-      script.dispatchEvent(new Event('load'))
-    })
-    expect(send).toBeEnabled()
-  } finally {
-    script.remove()
-  }
-})
-
-it.each([
-  { page: SignUp, name: 'Send code', path: '/api/verification' },
-  {
-    page: ForgotPassword,
-    name: 'Send reset email',
-    path: '/api/reset_password',
-  },
-])(
-  'requires a fresh Turnstile token for $path after expiry or a failed request',
-  async ({ page, name, path }) => {
-    const user = userEvent.setup()
-    const get = vi
-      .spyOn(api, 'get')
-      .mockResolvedValue({ data: { success: false } })
-    const renderWidget = vi.fn<
-      (
-        element: HTMLElement,
-        options: {
-          callback: (token: string) => void
-          'expired-callback': () => void
-        }
-      ) => void
-    >()
-    vi.stubGlobal('turnstile', { render: renderWidget })
-    await renderAuthPage(page, {
-      email_verification: true,
-      turnstile_check: true,
-      turnstile_site_key: 'test-site',
-    })
-    await user.type(
-      screen.getByRole('textbox', { name: /email/i }),
-      'user@example.org'
-    )
-    const send = screen.getByRole('button', { name })
-    expect(send).toBeDisabled()
-    const widget = renderWidget.mock.calls[0][1]
-    act(() => widget.callback('expired'))
-    expect(send).toBeEnabled()
-    act(() => widget['expired-callback']())
-    expect(send).toBeDisabled()
-    act(() => widget.callback('first'))
-    await user.click(send)
-    await waitFor(() =>
-      expect(get).toHaveBeenCalledWith(path, {
-        params: { email: 'user@example.org', turnstile: 'first' },
-      })
-    )
-    expect(await screen.findByRole('button', { name })).toBeDisabled()
-    const nextWidget = renderWidget.mock.calls[1][1]
-    act(() => nextWidget.callback('second'))
-    await user.click(send)
-    await waitFor(() =>
-      expect(get).toHaveBeenLastCalledWith(path, {
-        params: { email: 'user@example.org', turnstile: 'second' },
-      })
-    )
-  }
-)

@@ -30,7 +30,6 @@ import {
   PasswordConfirmationStatus,
   PasswordStrength,
 } from '@/components/password-strength'
-import { Turnstile } from '@/components/turnstile'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
 import {
@@ -49,7 +48,6 @@ import { OAuthProviders } from '@/features/auth/components/oauth-providers'
 import { registerFormSchema } from '@/features/auth/constants'
 import { useAuthRedirect } from '@/features/auth/hooks/use-auth-redirect'
 import { useEmailVerification } from '@/features/auth/hooks/use-email-verification'
-import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import {
   getAffiliateCode,
   saveAffiliateCode,
@@ -74,20 +72,13 @@ export function SignUpForm({
   const legalConsentErrorMessage = t('Please agree to the legal terms first')
 
   const { status } = useStatus()
-  const {
-    isTurnstileEnabled,
-    turnstileReady,
-    turnstileWidgetKey,
-    turnstileProps,
-    consumeTurnstileToken,
-  } = useTurnstile()
   const { redirectToLogin, handleLoginResult } = useAuthRedirect()
   const {
     isSending: isSendingCode,
     secondsLeft,
     isActive,
     sendCode,
-  } = useEmailVerification(consumeTurnstileToken)
+  } = useEmailVerification()
 
   const form = useForm<z.infer<typeof registerFormSchema>>({
     resolver: zodResolver(registerFormSchema),
@@ -104,7 +95,7 @@ export function SignUpForm({
     name: 'confirmPassword',
   })
 
-  const emailValue = form.watch('email')
+  const emailValue = useWatch({ control: form.control, name: 'email' })
   const registrationEnabled =
     status?.register_enabled ?? status?.data?.register_enabled ?? true
   const passwordRegisterEnabled =
@@ -136,13 +127,9 @@ export function SignUpForm({
     )
   }, [status])
 
-  useEffect(() => {
-    if (requiresLegalConsent) {
-      setAgreedToLegal(false)
-    } else {
-      setAgreedToLegal(true)
-    }
-  }, [requiresLegalConsent])
+  if (!requiresLegalConsent && agreedToLegal) {
+    setAgreedToLegal(false)
+  }
 
   useEffect(() => {
     const aff = new URLSearchParams(window.location.search).get('aff')?.trim()
@@ -177,9 +164,6 @@ export function SignUpForm({
       }
     }
 
-    const turnstileToken = consumeTurnstileToken()
-    if (turnstileToken === null) return
-
     setIsLoading(true)
     try {
       const res = await register({
@@ -188,7 +172,6 @@ export function SignUpForm({
         email: data.email || undefined,
         verification_code: verificationCode || undefined,
         aff_code: getAffiliateCode(),
-        turnstile: turnstileToken,
       })
 
       if (res?.success) {
@@ -371,26 +354,13 @@ export function SignUpForm({
               <Button
                 variant='outline'
                 type='button'
-                disabled={
-                  isLoading ||
-                  isSendingCode ||
-                  isActive ||
-                  !emailValue ||
-                  !turnstileReady
-                }
+                disabled={isLoading || isSendingCode || isActive || !emailValue}
                 onClick={() => void sendCode(emailValue || '')}
               >
                 {verificationCodeAction}
               </Button>
             </div>
           </>
-        )}
-
-        {/* Turnstile */}
-        {isTurnstileEnabled && (
-          <div className='mt-2'>
-            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
-          </div>
         )}
       </>
     )
@@ -429,8 +399,7 @@ export function SignUpForm({
             disabled={
               isLoading ||
               isSendingCode ||
-              (requiresLegalConsent && !agreedToLegal) ||
-              !turnstileReady
+              (requiresLegalConsent && !agreedToLegal)
             }
           >
             {isLoading ? <Loader2 className='h-4 w-4 animate-spin' /> : null}

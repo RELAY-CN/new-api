@@ -92,8 +92,6 @@ const BRAND_AND_LITERAL_KEYS = new Set([
   'TTFT P50',
   'TTFT P95',
   'TTFT P99',
-  'Uptime Kuma',
-  'Uptime Kuma URL',
   'Vertex AI',
   'VolcEngine',
   'Waffo Pancake Dashboard',
@@ -103,7 +101,6 @@ const BRAND_AND_LITERAL_KEYS = new Set([
   'Webhook URL',
   'Webhook URL:',
   'Well-Known URL',
-  'Worker URL',
   'Xinference',
   'Xunfei',
   'Zhipu V4',
@@ -111,7 +108,6 @@ const BRAND_AND_LITERAL_KEYS = new Set([
   'edit_this',
   'footer.columns.related.links.midjourney',
   'footer.columns.related.links.newApiKeyTool',
-  'my-status',
   'new-api-key-tool',
   'price_xxx',
   'whsec_xxx',
@@ -232,8 +228,9 @@ function isLikelyUntranslated({ locale, baseValue, value }) {
   if (locale === 'ru') return true
 
   // For fr/vi: still useful but noisier; keep it conservative.
-  if (locale === 'fr' || locale === 'vi')
+  if (locale === 'fr' || locale === 'vi') {
     return /\b(the|and|or|to|with|please)\b/i.test(s)
+  }
 
   return false
 }

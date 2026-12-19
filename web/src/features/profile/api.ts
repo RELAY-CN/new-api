@@ -27,8 +27,6 @@ import type {
   UserProfile,
   UpdateUserRequest,
   UpdateUserSettingsRequest,
-  CheckinStatusResponse,
-  CheckinResponse,
   AccountSecurityResult,
   EmailBindingFlow,
 } from './types'
@@ -119,21 +117,6 @@ export function deleteUserAccount(
 // ============================================================================
 // Account Binding APIs
 // ============================================================================
-
-/**
- * Send email verification code
- */
-export async function sendEmailVerification(
-  email: string,
-  turnstileToken?: string
-): Promise<ApiResponse> {
-  const params = new URLSearchParams({ email })
-  if (turnstileToken) {
-    params.append('turnstile', turnstileToken)
-  }
-  const res = await api.get(`/api/verification?${params}`)
-  return res.data
-}
 
 /**
  * Bind email account
@@ -277,31 +260,4 @@ export function unbindCustomOAuth(
       signal,
     })
   )
-}
-
-// ============================================================================
-// Checkin APIs
-// ============================================================================
-
-/**
- * Get checkin status for a specific month
- */
-export async function getCheckinStatus(
-  month: string
-): Promise<ApiResponse<CheckinStatusResponse>> {
-  const res = await api.get(`/api/user/checkin?month=${month}`)
-  return res.data
-}
-
-/**
- * Perform daily checkin
- */
-export async function performCheckin(
-  turnstileToken?: string
-): Promise<ApiResponse<CheckinResponse>> {
-  const url = turnstileToken
-    ? `/api/user/checkin?turnstile=${encodeURIComponent(turnstileToken)}`
-    : '/api/user/checkin'
-  const res = await api.post(url)
-  return res.data
 }

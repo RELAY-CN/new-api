@@ -20,7 +20,6 @@ var (
 		"light-green": true, "teal": true, "light-blue": true, "indigo": true,
 		"violet": true, "grey": true, "slate": true,
 	}
-	slugRegex = regexp.MustCompile(`^[a-zA-Z0-9_-]+$`)
 )
 
 func parseJSONArray(jsonStr string, formatErrorKey string) ([]map[string]any, error) {
@@ -35,8 +34,7 @@ func exceedsMaxCharacters(s string, max int) bool {
 	return len(utf16.Encode([]rune(s))) > max
 }
 
-// itemMessages are the keys of the URL and content checks shared by the
-// API info and Uptime Kuma group lists.
+// itemMessages contains shared URL and content validation messages.
 type itemMessages struct {
 	invalidURL    string
 	unparsableURL string
@@ -48,11 +46,6 @@ var (
 		invalidURL:    "API info #{{index}} has an invalid URL format",
 		unparsableURL: "API info #{{index}} has a URL that cannot be parsed: {{error}}",
 		unsafeContent: "API info #{{index}} contains disallowed content",
-	}
-	groupMessages = itemMessages{
-		invalidURL:    "Group #{{index}} has an invalid URL format",
-		unparsableURL: "Group #{{index}} has a URL that cannot be parsed: {{error}}",
-		unsafeContent: "Group #{{index}} contains disallowed content",
 	}
 )
 
@@ -97,8 +90,6 @@ func ValidateConsoleSettings(settingsStr string, settingType string) error {
 		return validateAnnouncements(settingsStr)
 	case "FAQ":
 		return validateFAQ(settingsStr)
-	case "UptimeKumaGroups":
-		return validateUptimeKumaGroups(settingsStr)
 	default:
 		return common.NewMessage("Unknown setting type: {{type}}", map[string]any{"type": settingType})
 	}
@@ -258,73 +249,4 @@ func GetAnnouncements() []map[string]any {
 
 func GetFAQ() []map[string]any {
 	return getJSONList(GetConsoleSetting().FAQ)
-}
-
-func validateUptimeKumaGroups(groupsStr string) error {
-	groups, err := parseJSONArray(groupsStr, "Invalid Uptime Kuma group settings format: {{error}}")
-	if err != nil {
-		return err
-	}
-
-	if len(groups) > 20 {
-		return common.NewMessage("Uptime Kuma groups cannot exceed 20 entries")
-	}
-
-	nameSet := make(map[string]bool)
-
-	for i, group := range groups {
-		categoryName, ok := group["categoryName"].(string)
-		if !ok || categoryName == "" {
-			return common.NewMessage("Group #{{index}} is missing the category name field", map[string]any{"index": i + 1})
-		}
-		if nameSet[categoryName] {
-			return common.NewMessage("Group #{{index}} category name duplicates another group", map[string]any{"index": i + 1})
-		}
-		nameSet[categoryName] = true
-		urlStr, ok := group["url"].(string)
-		if !ok || urlStr == "" {
-			return common.NewMessage("Group #{{index}} is missing the URL field", map[string]any{"index": i + 1})
-		}
-		slug, ok := group["slug"].(string)
-		if !ok || slug == "" {
-			return common.NewMessage("Group #{{index}} is missing the slug field", map[string]any{"index": i + 1})
-		}
-		description, ok := group["description"].(string)
-		if !ok {
-			description = ""
-		}
-
-		if err := validateURL(urlStr, i+1, groupMessages); err != nil {
-			return err
-		}
-
-		if exceedsMaxCharacters(categoryName, 50) {
-			return common.NewMessage("Group #{{index}} category name cannot exceed 50 characters", map[string]any{"index": i + 1})
-		}
-		if exceedsMaxCharacters(urlStr, 500) {
-			return common.NewMessage("Group #{{index}} URL cannot exceed 500 characters", map[string]any{"index": i + 1})
-		}
-		if exceedsMaxCharacters(slug, 100) {
-			return common.NewMessage("Group #{{index}} slug cannot exceed 100 characters", map[string]any{"index": i + 1})
-		}
-		if exceedsMaxCharacters(description, 200) {
-			return common.NewMessage("Group #{{index}} description cannot exceed 200 characters", map[string]any{"index": i + 1})
-		}
-
-		if !slugRegex.MatchString(slug) {
-			return common.NewMessage("Group #{{index}} slug can only contain letters, numbers, underscores and hyphens", map[string]any{"index": i + 1})
-		}
-
-		if err := checkDangerousContent(description, i+1, groupMessages); err != nil {
-			return err
-		}
-		if err := checkDangerousContent(categoryName, i+1, groupMessages); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-func GetUptimeKumaGroups() []map[string]any {
-	return getJSONList(GetConsoleSetting().UptimeKumaGroups)
 }

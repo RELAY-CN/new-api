@@ -426,7 +426,6 @@ func TestTopLevelRoutesSkipOnlyHostRoutesAndOtherKeys(t *testing.T) {
 	outer := newOuterPluginTestEngine()
 	outer.GET("/v1/models", func(c *gin.Context) { c.String(http.StatusOK, "host models") })
 	outer.GET("/v1beta/models", func(c *gin.Context) { c.String(http.StatusOK, "host gemini") })
-	outer.POST("/pg/chat/completions", func(c *gin.Context) { c.String(http.StatusOK, "host playground") })
 	registry := jsplugin.NewRegistry()
 	builtIn, err := registry.RegisterFactory(routerPluginSource("builtin-probe", "1.0.0", `[
 		{method: "POST", path: "/v1/videos/foo", type: "submit"},
@@ -445,7 +444,7 @@ func TestTopLevelRoutesSkipOnlyHostRoutesAndOtherKeys(t *testing.T) {
 		{method: "GET", path: "/v1/models", type: "query"}
 	]`)
 	overrides := []*jsplugin.LoadedPlugin{third, compileRouterPlugin(t, "beta", "1.0.0", `[{method: "POST", path: "/own/jobs", type: "submit"}]`)}
-	for _, key := range []string{"pg", "v1beta", "ali", "suno"} {
+	for _, key := range []string{"v1beta", "ali", "suno"} {
 		overrides = append(overrides, compileRouterPlugin(t, key, "1.0.0", `[{method: "POST", path: "/own/jobs", type: "submit"}]`))
 	}
 	require.NoError(t, registry.ReplaceOverrides(overrides))
@@ -479,8 +478,7 @@ func TestTopLevelRoutesSkipOnlyHostRoutesAndOtherKeys(t *testing.T) {
 		{PluginKey: "third-probe", Route: third.Meta.Routes[3], Reason: "host_route"},
 	}, registry.Generation().SkippedRoutes())
 	routingErrors := registry.RoutingErrors()
-	assert.Len(t, routingErrors, 4)
-	assert.Contains(t, routingErrors["pg"], `plugin key "pg" is a host path segment`)
+	assert.Len(t, routingErrors, 3)
 	assert.Contains(t, routingErrors["v1beta"], `plugin key "v1beta" is a host path segment`)
 	assert.Contains(t, routingErrors["ali"], `plugin key "ali" is a prefix owned by built-in plugin alibaba`)
 	assert.Contains(t, routingErrors["suno"], `plugin key "suno" is a prefix owned by built-in plugin sunoapi`)

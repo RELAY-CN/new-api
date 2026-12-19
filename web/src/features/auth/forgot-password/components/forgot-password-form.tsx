@@ -24,7 +24,6 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import type { z } from 'zod'
 
-import { Turnstile } from '@/components/turnstile'
 import { Button } from '@/components/ui/button'
 import {
   Form,
@@ -40,7 +39,6 @@ import {
   forgotPasswordFormSchema,
   PASSWORD_RESET_COUNTDOWN,
 } from '@/features/auth/constants'
-import { useTurnstile } from '@/features/auth/hooks/use-turnstile'
 import { useCountdown } from '@/hooks/use-countdown'
 import { handleServerError } from '@/lib/handle-server-error'
 import { AuthOperationError } from '@/lib/secure-verification'
@@ -55,13 +53,6 @@ export function ForgotPasswordForm({
   const [isLoading, setIsLoading] = useState(false)
 
   const {
-    isTurnstileEnabled,
-    turnstileReady,
-    turnstileWidgetKey,
-    turnstileProps,
-    consumeTurnstileToken,
-  } = useTurnstile()
-  const {
     secondsLeft,
     isActive,
     start: startCountdown,
@@ -74,12 +65,9 @@ export function ForgotPasswordForm({
 
   async function onSubmit(data: z.infer<typeof forgotPasswordFormSchema>) {
     if (isLoading || isActive) return
-    const turnstileToken = consumeTurnstileToken()
-    if (turnstileToken === null) return
-
     setIsLoading(true)
     try {
-      const res = await sendPasswordResetEmail(data.email, turnstileToken)
+      const res = await sendPasswordResetEmail(data.email)
       if (res?.success) {
         form.reset()
         startCountdown()
@@ -121,22 +109,12 @@ export function ForgotPasswordForm({
           )}
         />
 
-        <Button
-          type='submit'
-          className='mt-2'
-          disabled={isLoading || isActive || !turnstileReady}
-        >
+        <Button type='submit' className='mt-2' disabled={isLoading || isActive}>
           {isActive
             ? t('Resend ({{seconds}}s)', { seconds: secondsLeft })
             : t('Send reset email')}
           {isLoading ? <Loader2 className='animate-spin' /> : <ArrowRight />}
         </Button>
-
-        {isTurnstileEnabled && (
-          <div className='mt-2'>
-            <Turnstile key={turnstileWidgetKey} {...turnstileProps} />
-          </div>
-        )}
       </form>
     </Form>
   )

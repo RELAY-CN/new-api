@@ -116,7 +116,6 @@ async function renderPage(path = '/security') {
     defaultOptions: { queries: { retry: false } },
   })
   client.setQueryData(['status'], {
-    checkin_enabled: false,
     wechat_login: true,
     github_oauth: true,
     oidc_enabled: true,

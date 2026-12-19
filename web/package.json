@@ -73,7 +73,6 @@
     "recharts": "3.10.1",
     "shiki": "^4.4.3",
     "sonner": "^2.0.8",
-    "sse.js": "^2.8.0",
     "stream-markdown-parser": "^1.2.18",
     "tailwind-merge": "^3.7.0",
     "tailwindcss": "^4.3.3",

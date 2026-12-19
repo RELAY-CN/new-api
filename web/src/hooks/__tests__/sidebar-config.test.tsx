@@ -94,6 +94,17 @@ function sidebarFor(admin?: object, user?: object, canConfigure = true) {
   return result
 }
 
+it('ignores retired chat settings and preserves custom sections', () => {
+  const legacy = { chat: { enabled: true, playground: true, chat: true } }
+  const config = parseSidebarModulesAdmin(
+    JSON.stringify({ ...legacy, custom: { enabled: true } })
+  )
+  expect(config).not.toHaveProperty('chat')
+  expect(config.custom.enabled).toBe(true)
+  const { result } = sidebarFor(legacy, legacy)
+  expect(result.current.map((group) => group.id)).not.toContain('chat')
+})
+
 describe('security sidebar visibility', () => {
   it('old configurations show Security & Access immediately after Profile and keep API Keys', () => {
     const { result } = sidebarFor(

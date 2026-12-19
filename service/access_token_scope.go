@@ -67,7 +67,7 @@ var accessTokenStaticResources = []AccessTokenResource{
 	}},
 	{Resource: "wallet", LabelKey: "Wallet", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View balance, top-up records, subscriptions, and referral information."),
-		accessTokenEdit("Top up, pay for subscriptions, check in, and transfer referral rewards."),
+		accessTokenEdit("Top up, pay for subscriptions, and transfer referral rewards."),
 	}},
 	{Resource: "account_security", LabelKey: "Account security", group: AccessTokenGroupPersonal, minRole: common.RoleCommonUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View Passkey, two-factor, and sign-in binding status."),
@@ -84,10 +84,6 @@ var accessTokenStaticResources = []AccessTokenResource{
 	{Resource: "model", LabelKey: "Models", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View models and vendors, and preview upstream sync."),
 		accessTokenEdit("Edit models and vendors, and sync them from upstream."),
-	}},
-	{Resource: "deployment", LabelKey: "Deployments", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
-		accessTokenView("View deployments and price estimates."),
-		accessTokenEdit("Create, edit, and delete deployments, and test connections."),
 	}},
 	{Resource: "log", LabelKey: "Logs", group: AccessTokenGroupAdmin, minRole: common.RoleAdminUser, Actions: []authz.ActionDefinition{
 		accessTokenView("View all users' usage logs, statistics, and tasks."),

@@ -648,8 +648,6 @@
   "invalid zhipu key: %s": "智谱密钥格式无效: %s",
   "json decode failed from %s: %s": "解析 %s 返回的 JSON 失败: %s",
   "json marshal failed: %s": "JSON 序列化失败: %s",
-  "legacy Uptime Kuma options were not migrated: %v": "旧的 Uptime Kuma 配置迁移失败: %v",
-  "legacy Uptime Kuma options were not migrated: both URL and slug are required": "旧的 Uptime Kuma 配置没有迁移: URL 和 slug 都需要填写",
   "legacy option %s was not migrated: %v": "旧配置项 %s 迁移失败: %v",
   "legacy proxy URL suffix ignored at runtime: scheme=%s host=%s; update the channel proxy setting": "渠道代理地址带有旧写法的后缀，运行时已忽略: scheme=%s host=%s。请修改渠道的代理设置",
   "load advanced custom channel settings error: channel_id=%d, error=%v": "加载高级自定义渠道设置出错: channel_id=%d, error=%v",

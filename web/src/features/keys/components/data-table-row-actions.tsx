@@ -37,9 +37,6 @@ import { Button } from '@/components/ui/button'
 import {
   DropdownMenuItem,
   DropdownMenuSeparator,
-  DropdownMenuSub,
-  DropdownMenuSubContent,
-  DropdownMenuSubTrigger,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
 import {
@@ -47,9 +44,6 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { useChatPresets } from '@/features/chat/hooks/use-chat-presets'
-import { resolveChatUrl, type ChatPreset } from '@/features/chat/lib/chat-links'
-import { sendToFluent } from '@/features/chat/lib/send-to-fluent'
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels } from '@/lib/api'
 import { encodeChannelConnectionInfo } from '@/lib/channel-connection-info'
@@ -95,7 +89,6 @@ export function DataTableRowActions<TData>({
   } = useApiKeys()
   const isEnabled = apiKey.status === API_KEY_STATUS.ENABLED
   const { status } = useStatus()
-  const { chatPresets, serverAddress } = useChatPresets()
   const userGroup = useAuthStore((s) => s.auth.user?.group) ?? ''
   const [isTogglingStatus, setIsTogglingStatus] = useState(false)
   const [isOpeningAstrLink, setIsOpeningAstrLink] = useState(false)
@@ -107,7 +100,6 @@ export function DataTableRowActions<TData>({
       status.data.system_name) ||
     ''
 
-  const hasChatPresets = chatPresets.length > 0
   const toggleLabel = isEnabled ? t('Disable') : t('Enable')
 
   const handleOpenAstrLink = useCallback(async () => {
@@ -148,8 +140,13 @@ export function DataTableRowActions<TData>({
 
       const fallbackOrigin =
         typeof window !== 'undefined' ? window.location.origin : undefined
+      const serverAddress =
+        status?.server_address ??
+        status?.serverAddress ??
+        status?.data?.server_address ??
+        status?.data?.serverAddress
       const astrLinkUrl = buildAstrLinkImportUrl({
-        serverAddress,
+        serverAddress: typeof serverAddress === 'string' ? serverAddress : '',
         apiKey: realKey,
         systemName,
         tokenName: apiKey.name,
@@ -186,51 +183,10 @@ export function DataTableRowActions<TData>({
     apiKey.model_limits_enabled,
     apiKey.model_limits,
     userGroup,
-    serverAddress,
+    status,
     systemName,
     t,
   ])
-
-  const handleOpenChatPreset = useCallback(
-    async (preset: ChatPreset) => {
-      const realKey = await resolveRealKey(apiKey.id)
-      if (!realKey) return
-
-      if (preset.type === 'fluent') {
-        const success = sendToFluent(realKey, serverAddress)
-        if (success) {
-          toast.success(t('Sent the API key to FluentRead.'))
-        } else {
-          toast.info(
-            t(
-              'FluentRead extension not detected. Please ensure it is installed and active.'
-            )
-          )
-        }
-        return
-      }
-
-      const resolvedUrl = resolveChatUrl({
-        template: preset.url,
-        apiKey: realKey,
-        serverAddress,
-      })
-
-      if (!resolvedUrl) {
-        toast.error(t('Invalid chat link. Please contact your administrator.'))
-        return
-      }
-
-      if (typeof window === 'undefined') return
-
-      try {
-        window.open(resolvedUrl, '_blank', 'noopener')
-      } catch {
-        window.location.href = resolvedUrl
-      }
-    },
-    [resolveRealKey, apiKey.id, serverAddress, t]
-  )
 
   const handleToggleStatus = async (
     event?: React.MouseEvent<HTMLButtonElement>
@@ -371,26 +327,6 @@ export function DataTableRowActions<TData>({
             <ArrowRightLeft size={16} />
           </DropdownMenuShortcut>
         </DropdownMenuItem>
-        {hasChatPresets && (
-          <DropdownMenuSub>
-            <DropdownMenuSubTrigger>{t('Chat')}</DropdownMenuSubTrigger>
-            <DropdownMenuSubContent>
-              {chatPresets.map((preset) => (
-                <DropdownMenuItem
-                  key={preset.id}
-                  onClick={() => handleOpenChatPreset(preset)}
-                >
-                  {preset.name}
-                  {preset.type !== 'web' && (
-                    <DropdownMenuShortcut>
-                      <ExternalLink size={16} />
-                    </DropdownMenuShortcut>
-                  )}
-                </DropdownMenuItem>
-              ))}
-            </DropdownMenuSubContent>
-          </DropdownMenuSub>
-        )}
         <DropdownMenuSeparator />
         <DropdownMenuItem
           onClick={() => {

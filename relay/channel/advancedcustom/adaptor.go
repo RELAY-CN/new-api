@@ -8,7 +8,6 @@ import (
 	"net/url"
 	"strings"
 
-	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -429,13 +428,13 @@ func (a *Adaptor) resolve(c *gin.Context, info *relaycommon.RelayInfo) error {
 
 func incomingRequestPath(c *gin.Context, info *relaycommon.RelayInfo) string {
 	if c != nil && c.Request != nil && c.Request.URL != nil {
-		return common.NormalizeRelayPath(c.Request.URL.Path)
+		return c.Request.URL.Path
 	}
 	if info == nil {
 		return ""
 	}
 	path, _, _ := strings.Cut(info.RequestURLPath, "?")
-	return common.NormalizeRelayPath(path)
+	return path
 }
 
 func (a *Adaptor) routeURL(info *relaycommon.RelayInfo) (string, error) {

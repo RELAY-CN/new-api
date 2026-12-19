@@ -412,19 +412,7 @@ export const STATIC_I18N_KEYS = [
   'Match models containing this name',
   'Match models ending with this name',
 
-  // Playground parameter controls
-  'Temperature',
-  'Top P',
-  'Frequency Penalty',
-  'Presence Penalty',
-  'Max Tokens',
-  'Seed',
-  'Controls randomness and creativity',
-  'Limits token selection to a probability mass',
-  'Reduces repeated wording',
-  'Encourages new topics',
-  'Caps the response length',
-  'Keeps compatible responses more repeatable',
+  // Model metadata
   'All Status',
   'All Sync Status',
   'Official Sync',
@@ -629,26 +617,18 @@ export const STATIC_I18N_KEYS = [
   'Validity',
   'Actions',
 
-  // Sidebar modules
-  'Chat Area',
-  'Playground and chat functions',
-  'Playground',
-  'AI model testing environment',
-  'Chat session management',
-  'No content to copy',
-  'Please wait for the current generation to complete',
-  'An unknown error occurred',
-  'Request error occurred',
+  // Server messages and historical logs
   'Network connection failed or server not responding',
-  'Error parsing response data',
-  'Error establishing connection',
-  'Connection closed',
-  'Generation was interrupted',
+  'Daily check-in, received {{quota}}',
+
+  // Markdown
   'Note',
   'Tip',
   'Important',
   'Image not available',
   'Back to footnote {{id}} reference',
+
+  // Sidebar modules
   'Console Area',
   'Data management and log viewing',
   'Dashboard',
@@ -696,11 +676,6 @@ export const STATIC_I18N_KEYS = [
   'Official documentation',
   'Violation deduction amount',
   'Base amount. Actual deduction = base amount × system group rate.',
-
-  // Chat2Link
-  'No available Web chat links',
-  'No enabled tokens available',
-  'Redirecting to chat page...',
 
   // Channel upstream updates
   'No processable upstream model updates for this channel',
@@ -871,7 +846,7 @@ export const STATIC_I18N_KEYS = [
   'View your usage logs, statistics, tasks, and audit logs.',
   'Wallet',
   'View balance, top-up records, subscriptions, and referral information.',
-  'Top up, pay for subscriptions, check in, and transfer referral rewards.',
+  'Top up, pay for subscriptions, and transfer referral rewards.',
   'Account security',
   'View Passkey, two-factor, and sign-in binding status.',
   'Includes changes that require security verification, such as password, two-factor settings, and account deletion.',
@@ -883,9 +858,6 @@ export const STATIC_I18N_KEYS = [
   'Complete top-up orders and manage subscription plans and user subscriptions.',
   'View models and vendors, and preview upstream sync.',
   'Edit models and vendors, and sync them from upstream.',
-  'Deployments',
-  'View deployments and price estimates.',
-  'Create, edit, and delete deployments, and test connections.',
   'Logs',
   "View all users' usage logs, statistics, and tasks.",
   'Redemption codes',

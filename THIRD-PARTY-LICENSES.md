@@ -133,7 +133,6 @@ Transitive dependencies should be audited before a final external release.
 | web      | production  | npm       | `recharts`                                              | `3.9.1`                              | MIT                     |
 | web      | production  | npm       | `shiki`                                                 | `4.3.1`                              | MIT                     |
 | web      | production  | npm       | `sonner`                                                | `2.0.7`                              | MIT                     |
-| web      | production  | npm       | `sse.js`                                                | `2.8.0`                              | Apache-2.0              |
 | web      | production  | npm       | `stream-markdown-parser`                                | `1.2.18`                             | MIT                     |
 | web      | production  | npm       | `tailwind-merge`                                        | `3.6.0`                              | MIT                     |
 | web      | production  | npm       | `tailwindcss`                                           | `4.3.3`                              | MIT                     |

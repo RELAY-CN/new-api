@@ -26,8 +26,7 @@ afterEach(() => {
 })
 
 function editorTree(value: string) {
-  // A fresh inline onKeyDown per call mirrors PlaygroundMessageEditor, which
-  // recreates its handler on every keystroke-driven render.
+  // Keep the handler inline to cover the same rerender behavior as callers.
   return (
     <CodeBlockEditor
       ariaLabel='Edit message'

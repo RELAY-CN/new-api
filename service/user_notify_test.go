@@ -104,14 +104,14 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 	previousDB := model.DB
 	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
 	previousNotifyLimit := constant.NotifyLimitCount
-	previousClient, previousWorker := httpClient, system_setting.WorkerUrl
+	previousClient := httpClient
 	fetch := system_setting.GetFetchSetting()
 	previousFetch := *fetch
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
 		constant.NotifyLimitCount = previousNotifyLimit
-		httpClient, system_setting.WorkerUrl = previousClient, previousWorker
+		httpClient = previousClient
 		*fetch = previousFetch
 	})
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
@@ -138,7 +138,7 @@ func TestChannelNoticesFollowEachAdministratorsSwitch(t *testing.T) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	t.Cleanup(server.Close)
-	httpClient, system_setting.WorkerUrl = server.Client(), ""
+	httpClient = server.Client()
 	fetch.EnableSSRFProtection = false
 
 	on, off := true, false

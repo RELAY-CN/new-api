@@ -75,7 +75,6 @@ beforeEach(() => {
               api_info_enabled: false,
               announcements_enabled: false,
               faq_enabled: false,
-              uptime_kuma_enabled: false,
             },
           },
         }
@@ -188,6 +187,9 @@ describe('overview setup guide', () => {
     await waitFor(() =>
       expect(screen.getByRole('button', { name: /^API Keys/ })).toBeVisible()
     )
+    expect(
+      screen.getByRole('link', { name: /First API request/ })
+    ).toHaveAttribute('href', '/usage-logs')
 
     await user.keyboard(' ')
     expect(toggle).toHaveAttribute('aria-expanded', 'false')

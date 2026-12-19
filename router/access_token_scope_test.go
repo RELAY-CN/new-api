@@ -28,7 +28,6 @@ var accessTokenExemptRoutes = []string{
 	"GET /api/setup",
 	"POST /api/setup",
 	"GET /api/status",
-	"GET /api/uptime/status",
 	"GET /api/notice",
 	"GET /api/user-agreement",
 	"GET /api/privacy-policy",
@@ -95,7 +94,7 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 	registered := map[string]bool{}
 	panel := map[string]bool{}
 	for _, route := range engine.Routes() {
-		if !strings.HasPrefix(route.Path, "/api/") && !strings.HasPrefix(route.Path, "/pg/") {
+		if !strings.HasPrefix(route.Path, "/api/") {
 			continue
 		}
 		key := route.Method + " " + route.Path
@@ -131,6 +130,16 @@ func TestAccessTokenRouteRulesCoverEveryDashboardRoute(t *testing.T) {
 		require.True(t, ok, key)
 		assert.Equal(t, "scope", rule.Kind(), key)
 		assert.Equal(t, service.AccessTokenScopeOf(permission), rule.Scope(), key)
+	}
+}
+
+func TestRetiredConsoleRoutes(t *testing.T) {
+	engine := newAccessTokenScopeTestEngine(t)
+	// GET /api/user/:id 仍会匹配旧签到地址，直接检查注册表以区分两者。
+	for _, route := range engine.Routes() {
+		for _, retired := range []string{"/api/uptime", "/api/user/checkin", "/api/deployments", "/pg"} {
+			assert.False(t, route.Path == retired || strings.HasPrefix(route.Path, retired+"/"), "%s %s", route.Method, route.Path)
+		}
 	}
 }
 

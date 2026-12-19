@@ -378,10 +378,12 @@ func TestPrepareTieredBillingForSelectedGroupStartsBillingAfterFreeGroup(t *test
 
 	const userID = 700
 	seedUser(t, userID, 500_000)
+	seedToken(t, 1, userID, "tiered", 500_000)
 
 	relayInfo := &relaycommon.RelayInfo{
 		UserId:          userID,
-		IsPlayground:    true,
+		TokenId:         1,
+		TokenKey:        "tiered",
 		ForcePreConsume: true,
 		OriginModelName: "gpt-test",
 		UserSetting: dto.UserSetting{
@@ -413,6 +415,7 @@ func TestPrepareTieredBillingForSelectedGroupStartsBillingAfterFreeGroup(t *test
 	userQuota, err := model.GetUserQuota(userID, false)
 	require.NoError(t, err)
 	assert.Equal(t, 400_000, userQuota)
+	assert.Equal(t, 400_000, getTokenRemainQuota(t, 1))
 }
 
 func TestPrepareTieredBillingForSelectedGroupPaidToFreeKeepsFreeModelFalse(t *testing.T) {
@@ -454,10 +457,12 @@ func TestPrepareTieredBillingForSelectedGroupTopUpArrearsAllowsNegativeBalance(t
 	// uncovered 30k becomes arrears (negative balance), mirroring how
 	// settlement charges a positive delta unconditionally.
 	seedUser(t, userID, 20_000)
+	seedToken(t, 1, userID, "tiered", 450_000)
 
 	relayInfo := &relaycommon.RelayInfo{
 		UserId:                userID,
-		IsPlayground:          true,
+		TokenId:               1,
+		TokenKey:              "tiered",
 		FinalPreConsumedQuota: 50_000,
 		TieredBillingSnapshot: &billingexpr.BillingSnapshot{
 			BillingMode:               "tiered_expr",
@@ -488,6 +493,7 @@ func TestPrepareTieredBillingForSelectedGroupTopUpArrearsAllowsNegativeBalance(t
 	userQuota, err := model.GetUserQuota(userID, false)
 	require.NoError(t, err)
 	assert.Equal(t, -30_000, userQuota)
+	assert.Equal(t, 400_000, getTokenRemainQuota(t, 1))
 
 	// Settlement still reconciles against the full reservation: actual 80k
 	// refunds the 20k over-reserve, landing at seed - (actual - initial) = -10k.
@@ -495,6 +501,7 @@ func TestPrepareTieredBillingForSelectedGroupTopUpArrearsAllowsNegativeBalance(t
 	userQuota, err = model.GetUserQuota(userID, false)
 	require.NoError(t, err)
 	assert.Equal(t, -10_000, userQuota)
+	assert.Equal(t, 420_000, getTokenRemainQuota(t, 1))
 }
 
 func TestBillingSessionReserveWalletTopUpDecrementsBalance(t *testing.T) {
@@ -502,10 +509,12 @@ func TestBillingSessionReserveWalletTopUpDecrementsBalance(t *testing.T) {
 
 	const userID = 702
 	seedUser(t, userID, 500_000)
+	seedToken(t, 1, userID, "tiered", 450_000)
 
 	relayInfo := &relaycommon.RelayInfo{
-		UserId:       userID,
-		IsPlayground: true,
+		UserId:   userID,
+		TokenId:  1,
+		TokenKey: "tiered",
 	}
 	session := &BillingSession{
 		relayInfo:        relayInfo,
@@ -520,6 +529,7 @@ func TestBillingSessionReserveWalletTopUpDecrementsBalance(t *testing.T) {
 	userQuota, err := model.GetUserQuota(userID, false)
 	require.NoError(t, err)
 	assert.Equal(t, 450_000, userQuota)
+	assert.Equal(t, 400_000, getTokenRemainQuota(t, 1))
 }
 
 func TestTryTieredSettleUsesFinalGroupAfterRetry(t *testing.T) {

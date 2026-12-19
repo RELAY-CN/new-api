@@ -527,7 +527,7 @@ func TestRefreshRemovedCredential(t *testing.T) {
 func relaxNoticeDelivery(t *testing.T, onNotice func(title string)) {
 	t.Helper()
 	previousLimit := constant.NotifyLimitCount
-	previousClient, previousWorker := httpClient, system_setting.WorkerUrl
+	previousClient := httpClient
 	fetch := system_setting.GetFetchSetting()
 	previousFetch := *fetch
 	receiver := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -540,11 +540,11 @@ func relaxNoticeDelivery(t *testing.T, onNotice func(title string)) {
 	t.Cleanup(func() {
 		receiver.Close()
 		constant.NotifyLimitCount = previousLimit
-		httpClient, system_setting.WorkerUrl = previousClient, previousWorker
+		httpClient = previousClient
 		*fetch = previousFetch
 	})
 	constant.NotifyLimitCount = 100
-	httpClient, system_setting.WorkerUrl = receiver.Client(), ""
+	httpClient = receiver.Client()
 	fetch.EnableSSRFProtection = false
 	admin := &model.User{Username: "root", Password: "password", Role: common.RoleRootUser, Status: common.UserStatusEnabled, Email: "root@example.com"}
 	admin.SetSetting(dto.UserSetting{NotifyType: dto.NotifyTypeWebhook, WebhookUrl: receiver.URL})
