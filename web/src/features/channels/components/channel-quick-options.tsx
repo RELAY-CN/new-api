@@ -32,6 +32,11 @@ import { cn } from '@/lib/utils'
 import { CHANNEL_TYPE_TASK_PLUGIN, MODEL_FETCHABLE_TYPES } from '../constants'
 import type { ChannelFormValues } from '../lib/channel-form'
 import {
+  getClientHeaderPresetState,
+  setClientHeaderPreset,
+  type ClientHeaderPreset,
+} from '../lib/client-header-presets'
+import {
   getHeaderPassthroughState,
   setHeaderPassthrough,
 } from '../lib/header-passthrough'
@@ -116,6 +121,22 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       setHeaderPassthrough(form.getValues('header_override'), value),
       { shouldDirty: true, shouldValidate: true }
     )
+  const clientHeaderPresetStates = {
+    codex: getClientHeaderPresetState(headerOverride, 'codex'),
+    'claude-code': getClientHeaderPresetState(headerOverride, 'claude-code'),
+  }
+  const codexHeadersEnabled = clientHeaderPresetStates.codex === 'enabled'
+  const claudeHeadersEnabled =
+    clientHeaderPresetStates['claude-code'] === 'enabled'
+  const applyClientHeaderPreset = (
+    preset: ClientHeaderPreset,
+    value: boolean
+  ) =>
+    form.setValue(
+      'header_override',
+      setClientHeaderPreset(form.getValues('header_override'), preset, value),
+      { shouldDirty: true, shouldValidate: true }
+    )
 
   const options: QuickOption[] = []
   if (props.channelType !== CHANNEL_TYPE_TASK_PLUGIN) {
@@ -157,6 +178,29 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
         })
       },
       disabled: sensitiveDisabled || headerPassthroughState === 'invalid',
+    })
+    options.push({
+      key: 'codex-client-headers',
+      label: t('Codex Client Headers'),
+      description: t(
+        'Apply Codex CLI identity headers; replaces the Claude Code preset'
+      ),
+      checked: codexHeadersEnabled,
+      onCheckedChange: (value) => applyClientHeaderPreset('codex', value),
+      disabled:
+        sensitiveDisabled || clientHeaderPresetStates.codex === 'invalid',
+    })
+    options.push({
+      key: 'claude-code-client-headers',
+      label: t('Claude Code Client Headers'),
+      description: t(
+        'Apply Claude Code identity headers; replaces the Codex preset'
+      ),
+      checked: claudeHeadersEnabled && !codexHeadersEnabled,
+      onCheckedChange: (value) => applyClientHeaderPreset('claude-code', value),
+      disabled:
+        sensitiveDisabled ||
+        clientHeaderPresetStates['claude-code'] === 'invalid',
     })
     options.push({
       key: 'no-charge-empty-failure',

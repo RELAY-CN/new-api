@@ -45,6 +45,7 @@ import {
   transformFormDataToUpdatePayload,
   type ChannelFormValues,
 } from '../../lib/channel-form'
+import { CLIENT_HEADER_PRESETS } from '../../lib/client-header-presets'
 import { channelSchema } from '../../types'
 import { ChannelQuickOptions } from '../channel-quick-options'
 import type { PassthroughKind } from '../dialogs/passthrough-warning-dialog'
@@ -99,6 +100,8 @@ function QuickOptionsHarness(props: HarnessProps) {
 
 const HEADERS_SWITCH = { name: 'Pass Through Request Headers' }
 const BODY_SWITCH = { name: 'Pass Through Body' }
+const CODEX_HEADERS_SWITCH = { name: 'Codex Client Headers' }
+const CLAUDE_HEADERS_SWITCH = { name: 'Claude Code Client Headers' }
 
 beforeEach(() => {
   vi.spyOn(api, 'get').mockResolvedValue({
@@ -220,6 +223,76 @@ describe('header passthrough quick option', () => {
       'title',
       'Enable when the upstream needs client information from Codex or Claude Code headers; may expose client information'
     )
+  })
+})
+
+describe('client header preset quick options', () => {
+  test('shows the Codex preset as enabled when its static headers are configured', () => {
+    render(
+      <QuickOptionsHarness
+        values={{
+          header_override: JSON.stringify(CLIENT_HEADER_PRESETS.codex),
+        }}
+        confirm={() => Promise.resolve(true)}
+      />
+    )
+
+    expect(screen.getByRole('switch', CODEX_HEADERS_SWITCH)).toBeChecked()
+    expect(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH)).not.toBeChecked()
+  })
+
+  test('enabling Claude headers replaces Codex headers and keeps custom headers', async () => {
+    const user = userEvent.setup()
+    const saved: ChannelFormValues[] = []
+    render(
+      <QuickOptionsHarness
+        values={{
+          header_override: JSON.stringify({
+            ...CLIENT_HEADER_PRESETS.codex,
+            'X-Foo': 'bar',
+          }),
+        }}
+        confirm={() => Promise.resolve(true)}
+        onSave={(values) => saved.push(values)}
+      />
+    )
+
+    await user.click(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+
+    expect(JSON.parse(saved[0].header_override ?? '')).toEqual({
+      'X-Foo': 'bar',
+      'User-Agent': 'claude-cli/2.1.321 (external, cli)',
+      'x-app': 'cli',
+      'anthropic-version': '2023-06-01',
+      'anthropic-beta': 'claude-code-20250219',
+    })
+    expect(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH)).toBeChecked()
+    expect(screen.getByRole('switch', CODEX_HEADERS_SWITCH)).not.toBeChecked()
+  })
+
+  test('disabling a client preset removes only its headers', async () => {
+    const user = userEvent.setup()
+    const saved: ChannelFormValues[] = []
+    render(
+      <QuickOptionsHarness
+        values={{
+          header_override: JSON.stringify({
+            ...CLIENT_HEADER_PRESETS.codex,
+            'X-Foo': 'bar',
+          }),
+        }}
+        confirm={() => Promise.resolve(true)}
+        onSave={(values) => saved.push(values)}
+      />
+    )
+
+    await user.click(screen.getByRole('switch', CODEX_HEADERS_SWITCH))
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+
+    expect(saved[0].header_override).toBe('{\n  "X-Foo": "bar"\n}')
   })
 })
 
@@ -407,6 +480,12 @@ test('task plugin channels hide both passthrough switches', () => {
   )
   expect(screen.queryByRole('switch', BODY_SWITCH)).not.toBeInTheDocument()
   expect(screen.queryByRole('switch', HEADERS_SWITCH)).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('switch', CODEX_HEADERS_SWITCH)
+  ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('switch', CLAUDE_HEADERS_SWITCH)
+  ).not.toBeInTheDocument()
   expect(
     screen.queryByRole('switch', {
       name: "Don't charge failures without output",
