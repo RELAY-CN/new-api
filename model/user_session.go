@@ -10,6 +10,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 
+	"github.com/go-redis/redis/v8"
 	"gorm.io/gorm"
 )
 
@@ -291,27 +292,59 @@ func writeUserSessionCache(entry *userSessionCacheEntry, cacheDeadline time.Time
 	if entry == nil || !common.RedisEnabled {
 		return nil
 	}
+	cmd, err := evalUserSessionCache(common.RDB, entry, cacheDeadline)
+	if err != nil {
+		return err
+	}
+	if err := checkUserSessionCacheWrite(cmd); err != nil {
+		return err
+	}
+	if entry.Status == UserSessionStatusActive {
+		completedAt := time.Now()
+		if !completedAt.Before(cacheDeadline) {
+			return errUserSessionCacheObservationStale
+		}
+		if completedAt.Unix() >= entry.ExpiresAt {
+			return ErrUserSessionInactive
+		}
+	}
+	return nil
+}
+
+func checkUserSessionCacheWrite(cmd *redis.Cmd) error {
+	result, err := cmd.Int()
+	if err != nil {
+		return err
+	}
+	if result == 0 {
+		return ErrUserSessionInactive
+	}
+	return nil
+}
+
+// 单次写入与批量撤销共用签名、版本检查及过期策略。
+func evalUserSessionCache(client redis.Scripter, entry *userSessionCacheEntry, cacheDeadline time.Time) (*redis.Cmd, error) {
 	now := time.Now()
 	sessionExpiresAt := time.Unix(entry.ExpiresAt, 0)
 	sessionTTL := sessionExpiresAt.Sub(now)
 	var redisExpiration int64
 	if entry.Status == UserSessionStatusActive {
 		if cacheDeadline.IsZero() {
-			return ErrUserSessionInvalid
+			return nil, ErrUserSessionInvalid
 		}
 		cacheTTL := cacheDeadline.Sub(now)
 		if cacheTTL <= 0 {
-			return errUserSessionCacheObservationStale
+			return nil, errUserSessionCacheObservationStale
 		}
 		if sessionTTL <= 0 {
-			return ErrUserSessionInactive
+			return nil, ErrUserSessionInactive
 		}
 		cacheExpiresAt := cacheDeadline
 		if sessionExpiresAt.Before(cacheExpiresAt) {
 			cacheExpiresAt = sessionExpiresAt
 		}
 		if cacheExpiresAt.Sub(now) < time.Millisecond {
-			return errUserSessionCacheObservationStale
+			return nil, errUserSessionCacheObservationStale
 		}
 		redisExpiration = cacheExpiresAt.UnixMilli()
 		entry.CacheExpiresAt = redisExpiration
@@ -329,20 +362,12 @@ func writeUserSessionCache(entry *userSessionCacheEntry, cacheDeadline time.Time
 	entry.CacheSchema = userSessionCacheSchema
 	mac, err := authCacheMAC(userSessionCacheKey(entry.SID), entry)
 	if err != nil {
-		return err
+		return nil, err
 	}
-	// 仅允许已经提交的新活跃时间覆盖闲置清理留下的临时 fence，其他撤销原因继续拒绝 active 快照。
 	const script = `
 local current_status = redis.call('HGET', KEYS[1], 'Status')
 local current_version = tonumber(redis.call('HGET', KEYS[1], 'Version') or '0')
-if ARGV[5] == 'active' and current_status == 'revoking' then
-  local current_reason = redis.call('HGET', KEYS[1], 'RevokedReason') or ''
-  local current_last_active = tonumber(redis.call('HGET', KEYS[1], 'LastActiveAt') or '0')
-  if current_reason ~= 'idle_timeout' or current_last_active >= tonumber(ARGV[10]) then
-    return 0
-  end
-end
-if ARGV[5] == 'active' and current_status == 'revoked' then
+if ARGV[5] == 'active' and (current_status == 'revoking' or current_status == 'revoked') then
   return 0
 end
 if current_version > tonumber(ARGV[3]) then
@@ -361,28 +386,12 @@ else
   redis.call('PEXPIRE', KEYS[1], ARGV[15])
 end
 return 1`
-	result, err := common.RDB.Eval(context.Background(), script, []string{userSessionCacheKey(entry.SID)},
+	return client.Eval(context.Background(), script, []string{userSessionCacheKey(entry.SID)},
 		entry.SID, entry.UserID, entry.Version, entry.UserAuthVersion, entry.Status,
 		entry.LoginMethod, entry.IP, entry.UserAgent, entry.CreatedAt, entry.LastActiveAt,
 		entry.ExpiresAt, entry.RevokedAt, entry.RevokedReason, entry.CacheSchema, redisExpiration,
 		entry.CacheExpiresAt, mac,
-	).Int()
-	if err != nil {
-		return err
-	}
-	if result == 0 {
-		return ErrUserSessionInactive
-	}
-	if entry.Status == UserSessionStatusActive {
-		completedAt := time.Now()
-		if !completedAt.Before(cacheDeadline) {
-			return errUserSessionCacheObservationStale
-		}
-		if !completedAt.Before(sessionExpiresAt) {
-			return ErrUserSessionInactive
-		}
-	}
-	return nil
+	), nil
 }
 
 func confirmUserSessionActiveSnapshot(session *UserSession) error {
@@ -411,46 +420,47 @@ func confirmUserSessionActiveSnapshot(session *UserSession) error {
 	return nil
 }
 
-func writeUserSessionDenyFence(session *UserSession, status string, now int64, reason string) error {
-	if !common.RedisEnabled {
-		return nil
-	}
+func (session *UserSession) denyCacheEntry(status string, now int64, reason string) *userSessionCacheEntry {
 	entry := session.cacheEntry()
 	entry.Status = status
 	entry.RevokedAt = now
 	entry.RevokedReason = reason
-	return writeUserSessionCache(entry, time.Time{})
+	return entry
 }
 
-// clearUserSessionDenyFence 只清除仍匹配本次批量撤销的 deny fence，避免覆盖更新后的撤销状态。
-func clearUserSessionDenyFence(sid string, version, revokedAt int64, reason string) (bool, error) {
+func writeUserSessionDenyFence(session *UserSession, status string, now int64, reason string) error {
 	if !common.RedisEnabled {
-		return true, nil
+		return nil
 	}
-	const script = `
-local status = redis.call('HGET', KEYS[1], 'Status')
-if not status or status == 'active' then
-  return 1
-end
-if status ~= 'revoking' then
-  return 0
-end
-if tonumber(redis.call('HGET', KEYS[1], 'Version') or '0') ~= tonumber(ARGV[1]) then
-  return 0
-end
-if tonumber(redis.call('HGET', KEYS[1], 'RevokedAt') or '0') ~= tonumber(ARGV[2]) then
-  return 0
-end
-if (redis.call('HGET', KEYS[1], 'RevokedReason') or '') ~= ARGV[3] then
-  return 0
-end
-redis.call('DEL', KEYS[1])
-return 1`
-	result, err := common.RDB.Eval(context.Background(), script, []string{userSessionCacheKey(sid)}, version, revokedAt, reason).Int()
+	return writeUserSessionCache(session.denyCacheEntry(status, now, reason), time.Time{})
+}
+
+// 撤销事务持锁时按批发送，避免每台设备单独等待一次 Redis 往返。
+func writeUserSessionBatchDeny(sessions []UserSession, status string, now int64, reason string) error {
+	if !common.RedisEnabled || len(sessions) == 0 {
+		return nil
+	}
+	cmds := make([]*redis.Cmd, len(sessions))
+	_, err := common.RDB.Pipelined(context.Background(), func(pipe redis.Pipeliner) error {
+		for i := range sessions {
+			entry := sessions[i].denyCacheEntry(status, now, reason)
+			cmd, err := evalUserSessionCache(pipe, entry, time.Time{})
+			if err != nil {
+				return err
+			}
+			cmds[i] = cmd
+		}
+		return nil
+	})
 	if err != nil {
-		return false, err
+		return err
 	}
-	return result == 1, nil
+	for _, cmd := range cmds {
+		if err := checkUserSessionCacheWrite(cmd); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func ListActiveUserSessions(userID int, currentSID string, now int64) ([]UserSession, error) {
@@ -781,115 +791,61 @@ func revokeUserSessions(userID int, excludedSID, reason string) (int64, error) {
 		predicate += " AND sid <> ?"
 		args = append(args, excludedSID)
 	}
-	return revokeUserSessionsWhere(predicate, args, "status = ?", []any{UserSessionStatusActive}, now, reason)
+	return revokeUserSessionsWhere(predicate, args, now, reason)
 }
 
 // RevokeInactiveUserSessions 撤销超过空闲阈值的设备会话。
 func RevokeInactiveUserSessions(now int64, idleFor time.Duration) (int64, error) {
-	if idleFor <= 0 {
+	if idleFor < time.Second {
 		return 0, ErrUserSessionInvalid
 	}
 	if now <= 0 {
 		now = time.Now().Unix()
 	}
-	idleSeconds := int64(idleFor / time.Second)
-	if idleSeconds <= 0 {
-		return 0, ErrUserSessionInvalid
-	}
 	predicate := "status = ? AND expires_at > ? AND last_active_at < ?"
-	args := []any{UserSessionStatusActive, now, now - idleSeconds}
-	return revokeUserSessionsWhere(
-		predicate,
-		args,
-		predicate,
-		args,
-		now,
-		"idle_timeout",
-	)
+	args := []any{UserSessionStatusActive, now, now - int64(idleFor/time.Second)}
+	return revokeUserSessionsWhere(predicate, args, now, "idle_timeout")
 }
 
-func revokeUserSessionsWhere(predicate string, args []any, recheckPredicate string, recheckArgs []any, now int64, reason string) (int64, error) {
+func revokeUserSessionsWhere(predicate string, args []any, now int64, reason string) (int64, error) {
 	var totalAffected int64
 	for {
-		var candidates []UserSession
-		if err := DB.Where(predicate, args...).Order("sid").Limit(userSessionRevokeBatchSize).Find(&candidates).Error; err != nil {
+		var sids []string
+		if err := DB.Model(&UserSession{}).Where(predicate, args...).Order("sid").Limit(userSessionRevokeBatchSize).Pluck("sid", &sids).Error; err != nil {
 			return totalAffected, err
 		}
-		if len(candidates) == 0 {
+		if len(sids) == 0 {
 			return totalAffected, nil
 		}
-		for i := range candidates {
-			if err := writeUserSessionDenyFence(&candidates[i], UserSessionStatusRevoking, now, reason); err != nil {
-				return totalAffected, err
-			}
-		}
 
-		sids := make([]string, 0, len(candidates))
-		for i := range candidates {
-			sids = append(sids, candidates[i].SID)
-		}
-		var affected int64
 		var revoked []UserSession
 		err := DB.Transaction(func(tx *gorm.DB) error {
-			if err := lockForUpdate(tx).Where("sid IN ?", sids).Where(recheckPredicate, recheckArgs...).Find(&revoked).Error; err != nil {
+			// 候选扫描和加锁之间设备可能已刷新，只给仍符合条件的会话发布撤销标记。
+			if err := lockForUpdate(tx).Where("sid IN ?", sids).Where(predicate, args...).Find(&revoked).Error; err != nil {
 				return err
 			}
 			if len(revoked) == 0 {
 				return nil
 			}
-			lockedSIDs := make([]string, 0, len(revoked))
-			for i := range revoked {
-				lockedSIDs = append(lockedSIDs, revoked[i].SID)
-			}
-			result := tx.Model(&UserSession{}).Where("sid IN ?", lockedSIDs).Where(recheckPredicate, recheckArgs...).Updates(map[string]any{
+			result := tx.Model(&UserSession{}).Where("sid IN ?", sids).Where(predicate, args...).Updates(map[string]any{
 				"status":         UserSessionStatusRevoked,
 				"revoked_at":     now,
 				"revoked_reason": reason,
 			})
-			affected = result.RowsAffected
-			return result.Error
+			if result.Error != nil {
+				return result.Error
+			}
+			if result.RowsAffected != int64(len(revoked)) {
+				return ErrUserSessionInactive
+			}
+			return writeUserSessionBatchDeny(revoked, UserSessionStatusRevoking, now, reason)
 		})
 		if err != nil {
 			return totalAffected, err
 		}
-		totalAffected += affected
-		for i := range revoked {
-			revoked[i].Status = UserSessionStatusRevoked
-			revoked[i].RevokedAt = now
-			revoked[i].RevokedReason = reason
-			if err := writeUserSessionCache(revoked[i].cacheEntry(), time.Time{}); err != nil {
-				common.SysLog(common.LogText("failed to finalize bulk user session revoke tombstone: %s", err.Error()))
-			}
-		}
-		// 事务重检可能排除已刷新的会话，只撤销本批次留下的 fence。
-		if len(revoked) < len(candidates) {
-			revokedSIDs := make(map[string]struct{}, len(revoked))
-			for i := range revoked {
-				revokedSIDs[revoked[i].SID] = struct{}{}
-			}
-			for i := range candidates {
-				if _, ok := revokedSIDs[candidates[i].SID]; ok {
-					continue
-				}
-				var current UserSession
-				if err := DB.Where("sid = ?", candidates[i].SID).First(&current).Error; err != nil {
-					if !errors.Is(err, gorm.ErrRecordNotFound) {
-						return totalAffected, err
-					}
-					continue
-				}
-				if current.Status != UserSessionStatusActive || current.RevokedAt != 0 || current.ExpiresAt <= now {
-					continue
-				}
-				cleared, err := clearUserSessionDenyFence(candidates[i].SID, candidates[i].Version, now, reason)
-				if err != nil {
-					common.SysLog(common.LogText("failed to clear raced user session deny fence: %s", err.Error()))
-					continue
-				}
-				if !cleared {
-					continue
-				}
-			}
+		totalAffected += int64(len(revoked))
+		if err := writeUserSessionBatchDeny(revoked, UserSessionStatusRevoked, now, reason); err != nil {
+			common.SysLog(common.LogText("failed to finalize bulk user session revoke tombstone: %s", err.Error()))
 		}
 	}
 }

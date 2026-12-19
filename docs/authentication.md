@@ -13,6 +13,10 @@
 
 `SESSION_SECRET` 用于派生 Access Token、Security Proof、Refresh Token 摘要和 AuthFlow 摘要的不同用途密钥。生产环境及多节点部署必须在所有节点配置相同的高强度随机值；更换该值会使现有登录、临时鉴权流程和 Security Proof 全部失效。
 
+单机未配置 `SESSION_SECRET` 时，首次启动会生成随机密钥，之后从 `SQLITE_PATH` 所在目录的 `data/<数据库文件名>.session.key` 读取。未指定路径时默认为工作目录下的 `data/one-api.db.session.key`，使用外部数据库时也需保留本机密钥或显式设置 `SESSION_SECRET`。旧版本仅保存在内存中的随机密钥无法恢复，首次升级可能需要重新登录一次。
+
+请将密钥保存在持久卷中，仅允许服务账户访问，并排除在源码和构建上下文之外。自动创建密钥需要支持硬链接的可写目录。已有文件损坏或权限不安全时，服务会停止启动，避免覆盖原密钥。Windows 需通过目录 ACL 限制访问。未单独配置 `CRYPTO_SECRET` 时，它也使用这把密钥。
+
 ## 多节点 Redis 拓扑
 
 多节点部署必须共用同一主数据库。登录 Session、账户级活跃 Session 上限和签发窗口计数都以数据库为权威，因此这些限制在应用节点间全局生效。Redis 中的 Session Hash（包含 `revoking`/`revoked` tombstone）只是缓存，其 TTL 为 Session 剩余寿命与有效 `SYNC_FREQUENCY` 中的较小值；`SYNC_FREQUENCY` 默认及非法值回退均为 `60` 秒。读取缓存不会续期，过期后会按 SID 回源数据库。延迟完成的 active 缓存回写只能使用其数据库观察窗口尚未消耗的 TTL，不能在撤销 tombstone 到期后重新启动一个完整缓存周期。
@@ -89,7 +93,9 @@
 
 活跃数量会计入状态仍为 active 但 `user_auth_version` 已过期的异常残留行，而设备列表只展示当前鉴权版本。因此遇到 `AUTH_SESSION_LIMIT` 时，应优先在仍已登录的设备上执行“撤销其他会话”，该操作会同时清理不可见的旧版本 active 行；没有可用设备时可使用密码重置撤销所有会话。密码重置不会清空签发窗口计数。
 
-仅 master 节点每小时分批撤销连续 25 小时未活跃的 active Session，删除过期 Session 和超过保留期的 revoked Session。`USER_SESSION_HOURLY_ALERT_THRESHOLD`（默认 `5000`）只在最近一小时全局签发量异常时记录告警，不会形成可被滥用的全站登录拒绝开关。
+master 节点启动时及之后每小时分批检查会话。距最后活跃时间超过 25 小时的有效会话会被撤销，并从“安全与访问”的设备列表移除。正好 25 小时或清理时已成功刷新的会话会保留。重启不会延长会话的绝对有效期。
+
+同一任务还会删除过期 Session 和超过保留期的 revoked Session。`USER_SESSION_HOURLY_ALERT_THRESHOLD`（默认 `5000`）只在最近一小时全局签发量异常时记录告警，不会形成可被滥用的全站登录拒绝开关。
 
 ## Refresh/Logout 的 Origin 校验
 

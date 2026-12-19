@@ -50,15 +50,14 @@ func InitEnv() {
 	DefaultLanguage = os.Getenv("DEFAULT_LANGUAGE")
 	SetLogLanguage(DefaultLanguage)
 
-	if os.Getenv("SESSION_SECRET") != "" {
-		ss := os.Getenv("SESSION_SECRET")
-		if ss == "random_string" {
-			log.Println(LogText("WARNING: SESSION_SECRET is set to the default value 'random_string', please change it to a random string."))
-			log.Fatal(LogText("Please set SESSION_SECRET to a random string."))
-		} else {
-			SessionSecret = ss
-		}
+	if path := os.Getenv("SQLITE_PATH"); path != "" {
+		SQLitePath = sqliteDSN(path)
 	}
+	secret, err := loadSessionSecret(SQLitePath)
+	if err != nil {
+		log.Fatal(LogText("Failed to load the session secret. Set SESSION_SECRET or check the data directory: %s", err.Error()))
+	}
+	SessionSecret = secret
 	if os.Getenv("CRYPTO_SECRET") != "" {
 		CryptoSecret = os.Getenv("CRYPTO_SECRET")
 	} else {
@@ -68,9 +67,6 @@ func InitEnv() {
 		log.Fatal(err)
 	}
 	initUserSessionSettings()
-	if os.Getenv("SQLITE_PATH") != "" {
-		SQLitePath = sqliteDSN(os.Getenv("SQLITE_PATH"))
-	}
 	if *LogDir != "" {
 		var err error
 		*LogDir, err = filepath.Abs(*LogDir)

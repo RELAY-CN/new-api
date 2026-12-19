@@ -179,56 +179,77 @@ func TestStaleActiveSessionCacheFillCannotRestartWindowAfterDenyExpires(t *testi
 	assert.False(t, server.Exists(cacheKey), "a delayed pre-revoke active snapshot must not restart a fresh cache window")
 }
 
-func TestClearUserSessionDenyFenceRequiresMatchingFence(t *testing.T) {
-	setupUserSessionTest(t)
-	server := useUserCacheMiniRedis(t)
-	now := time.Now().Unix()
-	session := newTestUserSession("clear-deny-fence", 1201, now)
-	reason := "idle_timeout"
+func TestIdleSessionCleanupDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useMaintenanceDatabase(t, dialect)
+			require.NoError(t, db.AutoMigrate(&UserSession{}))
+			server := useUserCacheMiniRedis(t)
+			now := time.Now().Unix()
+			const timeout = 25 * time.Hour
+			cutoff := now - int64(timeout/time.Second)
+			boundary := newTestUserSession("boundary", 1201, cutoff)
+			idle := newTestUserSession("idle", 1201, cutoff-1)
+			active := newTestUserSession("refresh", 1201, cutoff-2)
+			for _, session := range []*UserSession{boundary, idle, active} {
+				session.RefreshHash = strings.Repeat("a", 64)
+				require.NoError(t, CreateUserSession(session))
+			}
 
-	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, reason))
-	cleared, err := clearUserSessionDenyFence(session.SID, session.Version, now, reason)
-	require.NoError(t, err)
-	assert.True(t, cleared)
-	assert.False(t, server.Exists(userSessionCacheKey(session.SID)))
+			// 固定刷新发生在候选查询之后、撤销之前，避免用 sleep 猜测竞态顺序。
+			var scanned, refreshed, checked bool
+			nextHash := strings.Repeat("b", 64)
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:refresh_idle_candidate", func(tx *gorm.DB) {
+				if scanned || tx.Statement.Table != "user_sessions" {
+					return
+				}
+				scanned = true
+				_, err := RotateUserSessionRefresh(active.UserID, active.SID, active.RefreshHash, nextHash, now, 0)
+				require.NoError(t, err)
+				refreshed = true
+			}))
+			require.NoError(t, db.Callback().Update().Before("gorm:update").Register("test:check_refreshed_session", func(_ *gorm.DB) {
+				if refreshed && !checked {
+					checked = true
+					_, err := getUserSessionCache(active.SID)
+					assert.NoError(t, err, "清理期间也不能短暂拒绝已刷新的会话")
+				}
+			}))
 
-	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, reason))
-	cleared, err = clearUserSessionDenyFence(session.SID, session.Version+1, now, reason)
-	require.NoError(t, err)
-	assert.False(t, cleared)
-	assert.True(t, server.Exists(userSessionCacheKey(session.SID)))
-}
+			count, err := RevokeInactiveUserSessions(now, timeout)
+			require.NoError(t, err)
+			require.True(t, checked)
+			assert.Equal(t, int64(1), count)
+			_, err = GetUserSessionCached(boundary.SID)
+			require.NoError(t, err)
+			_, err = RotateUserSessionRefresh(active.UserID, active.SID, nextHash, strings.Repeat("c", 64), now+1, 0)
+			require.NoError(t, err)
+			_, err = GetUserSessionCached(idle.SID)
+			assert.ErrorIs(t, err, ErrUserSessionInactive)
+			_, err = RotateUserSessionRefresh(idle.UserID, idle.SID, idle.RefreshHash, nextHash, now, 0)
+			assert.ErrorIs(t, err, ErrUserSessionInactive)
+			err = writeUserSessionCache(idle.cacheEntry(), userSessionCacheDeadline())
+			assert.ErrorIs(t, err, ErrUserSessionInactive)
+			count, err = RevokeInactiveUserSessions(now, timeout)
+			require.NoError(t, err)
+			assert.Zero(t, count)
 
-func TestRefreshCanReplaceStaleIdleCleanupFence(t *testing.T) {
-	setupUserSessionTest(t)
-	useUserCacheMiniRedis(t)
-	now := time.Now().Unix()
-	session := newTestUserSession("refresh-idle-fence", 1202, now-26*60*60)
-	session.ExpiresAt = now + 3600
-	require.NoError(t, DB.Create(session).Error)
-	require.NoError(t, writeUserSessionDenyFence(session, UserSessionStatusRevoking, now, "idle_timeout"))
-
-	rotated, err := RotateUserSessionRefresh(session.UserID, session.SID, session.RefreshHash, "next-refresh-hash", now, 30*time.Second)
-	require.NoError(t, err)
-	assert.Equal(t, "next-refresh-hash", rotated.RefreshHash)
-	var stored UserSession
-	require.NoError(t, DB.First(&stored, "sid = ?", session.SID).Error)
-	assert.Equal(t, "next-refresh-hash", stored.RefreshHash)
-
-	cached, err := GetUserSessionCached(session.SID)
-	require.NoError(t, err)
-	assert.Equal(t, UserSessionStatusActive, cached.Status)
-	assert.Equal(t, now, cached.LastActiveAt)
-
-	require.NoError(t, writeUserSessionDenyFence(cached, UserSessionStatusRevoking, now, "idle_timeout"))
-	err = writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline())
-	assert.ErrorIs(t, err, ErrUserSessionInactive)
-	cached.LastActiveAt = now + 1
-	require.NoError(t, writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline()))
-	require.NoError(t, writeUserSessionDenyFence(cached, UserSessionStatusRevoking, now, "user_revoked"))
-	cached.LastActiveAt++
-	err = writeUserSessionCache(cached.cacheEntry(), userSessionCacheDeadline())
-	assert.ErrorIs(t, err, ErrUserSessionInactive)
+			// 缓存不可用时撤销必须回滚，恢复后可重新清理刚越过阈值的设备。
+			server.SetError("ERR session cache unavailable")
+			count, err = RevokeInactiveUserSessions(now+1, timeout)
+			require.Error(t, err)
+			assert.Zero(t, count)
+			stored, err := GetUserSessionBySID(boundary.SID)
+			require.NoError(t, err)
+			assert.Equal(t, UserSessionStatusActive, stored.Status)
+			server.SetError("")
+			count, err = RevokeInactiveUserSessions(now+1, timeout)
+			require.NoError(t, err)
+			assert.Equal(t, int64(1), count)
+			_, err = GetUserSessionCached(boundary.SID)
+			assert.ErrorIs(t, err, ErrUserSessionInactive)
+		})
+	}
 }
 
 func TestActiveSessionCacheFillUsesRemainingObservationWindow(t *testing.T) {
