@@ -58,15 +58,18 @@ function parseHeaderOverrideObject(
   return null
 }
 
-function hasHeaderValue(
+// 与中转端 processHeaderOverride 对齐，同名头不能依赖 JSON 或 Go map 的遍历顺序。
+function matchesPreset(
   headers: Record<string, unknown>,
-  name: string,
-  value: string
+  presetHeaders: Record<string, string>
 ): boolean {
-  const entry = Object.entries(headers).find(
-    ([key]) => key.toLowerCase() === name.toLowerCase()
-  )
-  return entry?.[1] === value
+  const entries = Object.entries(headers)
+  return Object.entries(presetHeaders).every(([name, value]) => {
+    const matches = entries.filter(
+      ([key]) => key.trim().toLowerCase() === name.toLowerCase()
+    )
+    return matches.length === 1 && matches[0][1] === value
+  })
 }
 
 function removeHeaderNames(
@@ -76,7 +79,7 @@ function removeHeaderNames(
   const namesLower = new Set([...names].map((name) => name.toLowerCase()))
   return Object.fromEntries(
     Object.entries(headers).filter(
-      ([key]) => !namesLower.has(key.toLowerCase())
+      ([key]) => !namesLower.has(key.trim().toLowerCase())
     )
   )
 }
@@ -88,7 +91,7 @@ function removePresetHeaders(
   return Object.fromEntries(
     Object.entries(headers).filter(([key, value]) => {
       const presetEntry = Object.entries(presetHeaders).find(
-        ([name]) => name.toLowerCase() === key.toLowerCase()
+        ([name]) => name.toLowerCase() === key.trim().toLowerCase()
       )
       return !presetEntry || value !== presetEntry[1]
     })
@@ -101,18 +104,12 @@ export function getClientHeaderPresetState(
 ): ClientHeaderPresetState {
   const parsed = parseHeaderOverrideObject(headerOverride)
   if (parsed === null) return 'invalid'
-  const presetHeaders = CLIENT_HEADER_PRESETS[preset]
-  return Object.entries(presetHeaders).every(([name, value]) =>
-    hasHeaderValue(parsed, name, value)
-  )
+  return matchesPreset(parsed, CLIENT_HEADER_PRESETS[preset])
     ? 'enabled'
     : 'disabled'
 }
 
-/**
- * Writes one static client identity, removing the other identity only when
- * enabling a preset. Unrelated custom header overrides remain in the JSON object.
- */
+/** 启用时替换目标头，只在另一套预设完整匹配时清理它，保留单独配置的同名字段。 */
 export function setClientHeaderPreset(
   headerOverride: string | undefined,
   preset: ClientHeaderPreset,
@@ -127,14 +124,15 @@ export function setClientHeaderPreset(
     return Object.keys(next).length === 0 ? '' : JSON.stringify(next, null, 2)
   }
 
-  const otherPreset = preset === 'codex' ? 'claude-code' : 'codex'
+  const other =
+    CLIENT_HEADER_PRESETS[preset === 'codex' ? 'claude-code' : 'codex']
+  const headers = matchesPreset(parsed, other)
+    ? removePresetHeaders(parsed, other)
+    : parsed
   const next = {
-    ...removeHeaderNames(
-      parsed,
-      Object.keys(CLIENT_HEADER_PRESETS[otherPreset])
-    ),
+    ...removeHeaderNames(headers, Object.keys(presetHeaders)),
     ...presetHeaders,
   }
 
-  return Object.keys(next).length === 0 ? '' : JSON.stringify(next, null, 2)
+  return JSON.stringify(next, null, 2)
 }
