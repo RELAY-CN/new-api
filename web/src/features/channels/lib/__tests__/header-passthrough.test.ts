@@ -102,6 +102,56 @@ describe('setHeaderPassthrough', () => {
 })
 
 describe('client header presets', () => {
+  test.each([
+    ['codex', 'Originator', 'X-App'],
+    ['claude-code', 'X-App', 'Version'],
+  ] as const)(
+    'enabling %s replaces only its own header names',
+    (preset, key, custom) => {
+      const original = JSON.stringify({ [key]: 'old', [custom]: 'business' })
+      const next = setClientHeaderPreset(original, preset, true)
+
+      expect(JSON.parse(next)).toEqual({
+        [custom]: 'business',
+        ...CLIENT_HEADER_PRESETS[preset],
+      })
+      expect(getClientHeaderPresetState(next, preset)).toBe('enabled')
+      expect(JSON.parse(setClientHeaderPreset(next, preset, false))).toEqual({
+        [custom]: 'business',
+      })
+    }
+  )
+
+  test('keeps an individually configured header even if its value matches another preset', () => {
+    const original = '{"anthropic-version":"2023-06-01"}'
+    const next = setClientHeaderPreset(original, 'codex', true)
+
+    expect(JSON.parse(next)['anthropic-version']).toBe('2023-06-01')
+  })
+
+  test('recognizes padded names on reload and clears them when switching presets', () => {
+    const { version, ...rest } = CLIENT_HEADER_PRESETS.codex
+    const headers = JSON.stringify({
+      ...rest,
+      ' Version ': version,
+    })
+    expect(getClientHeaderPresetState(headers, 'codex')).toBe('enabled')
+    expect(
+      JSON.parse(setClientHeaderPreset(headers, 'claude-code', true))
+    ).toEqual(CLIENT_HEADER_PRESETS['claude-code'])
+  })
+
+  test('reapplying a preset resolves duplicate names regardless of their order', () => {
+    const headers = JSON.stringify({
+      ...CLIENT_HEADER_PRESETS.codex,
+      Originator: 'old',
+    })
+    expect(getClientHeaderPresetState(headers, 'codex')).toBe('disabled')
+    expect(JSON.parse(setClientHeaderPreset(headers, 'codex', true))).toEqual(
+      CLIENT_HEADER_PRESETS.codex
+    )
+  })
+
   test('enabling Codex headers preserves custom overrides', () => {
     const next = setClientHeaderPreset('{"X-Foo":"bar"}', 'codex', true)
 
