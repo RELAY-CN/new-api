@@ -621,12 +621,8 @@ export const STATIC_I18N_KEYS = [
   'Network connection failed or server not responding',
   'Daily check-in, received {{quota}}',
 
-  // Markdown
+  // Audit details
   'Note',
-  'Tip',
-  'Important',
-  'Image not available',
-  'Back to footnote {{id}} reference',
 
   // Sidebar modules
   'Console Area',

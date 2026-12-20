@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
@@ -23,6 +24,7 @@ import { api } from '@/lib/api'
 import { ROLE } from '@/lib/roles'
 
 import { updateUserSettings } from '../api'
+import { SidebarModulesCard } from '../components/sidebar-modules-card'
 import { NotificationTab } from '../components/tabs/notification-tab'
 import type { UserProfile } from '../types'
 
@@ -64,6 +66,39 @@ function sentBody(put: { mock: { calls: unknown[][] } }): unknown {
 }
 
 describe('user settings saves across profile and security', () => {
+  it('saving legacy sidebar preferences drops chat and preserves other sections', async () => {
+    const client = new QueryClient()
+    client.setQueryData(['status'], { SidebarModulesAdmin: '' })
+    const preferences = {
+      personal: { enabled: true, security: false },
+      custom: { enabled: false },
+    }
+    const legacy = {
+      chat: { enabled: true, playground: true, chat: true },
+      ...preferences,
+    }
+    vi.spyOn(api, 'get').mockResolvedValue({
+      data: {
+        success: true,
+        data: { sidebar_modules: JSON.stringify(legacy) },
+      },
+    })
+    const put = vi
+      .spyOn(api, 'put')
+      .mockResolvedValue({ data: { success: true } })
+    render(
+      <QueryClientProvider client={client}>
+        <SidebarModulesCard />
+      </QueryClientProvider>
+    )
+    await screen.findByRole('switch', { checked: false })
+    fireEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(put).toHaveBeenCalled())
+    expect(put).toHaveBeenCalledWith('/api/user/self', {
+      sidebar_modules: JSON.stringify(preferences),
+    })
+  })
+
   it('disabling IP recording sends the latest complete notification settings', async () => {
     const get = vi.spyOn(api, 'get').mockResolvedValue({
       data: {

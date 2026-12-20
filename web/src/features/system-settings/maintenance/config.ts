@@ -177,6 +177,15 @@ export function serializeHeaderNavModules(
   return JSON.stringify(config)
 }
 
+// 管理员和个人设置共用旧版分区格式，保留自定义分区，避免保存时写回已下线的聊天区。
+export function parseSidebarSections(
+  value: string | SidebarModulesAdminConfig
+): SidebarModulesAdminConfig {
+  const parsed = typeof value === 'string' ? JSON.parse(value) : value
+  const { chat: _chat, ...sections } = parsed
+  return sections
+}
+
 export function parseSidebarModulesAdmin(
   value: string | null | undefined
 ): SidebarModulesAdminConfig {
@@ -185,11 +194,10 @@ export function parseSidebarModulesAdmin(
   if (!value || value.trim() === '') return defaults
 
   try {
-    const parsed = JSON.parse(value) as Record<string, unknown>
+    const parsed = parseSidebarSections(value)
     const result: SidebarModulesAdminConfig = {}
 
     Object.entries(parsed).forEach(([sectionKey, raw]) => {
-      if (sectionKey === 'chat') return
       if (!raw || typeof raw !== 'object') return
 
       const defaultSection = defaults[sectionKey] ?? { enabled: true }

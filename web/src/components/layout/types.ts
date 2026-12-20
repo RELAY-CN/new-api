@@ -72,7 +72,7 @@ export type NavGroup = {
  * Root sidebar data type
  *
  * Used by the default (top-level) sidebar view that lists primary
- * application navigation (chat, dashboard, admin, etc).
+ * application navigation (dashboard, admin, etc).
  */
 export type SidebarData = {
   navGroups: NavGroup[]

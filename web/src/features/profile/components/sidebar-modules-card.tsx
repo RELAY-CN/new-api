@@ -31,7 +31,10 @@ import {
 } from '@/components/ui/card'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Switch } from '@/components/ui/switch'
-import { parseSidebarModulesAdmin } from '@/features/system-settings/maintenance/config'
+import {
+  parseSidebarModulesAdmin,
+  parseSidebarSections,
+} from '@/features/system-settings/maintenance/config'
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -140,9 +143,7 @@ export function SidebarModulesCard() {
     try {
       const res = await api.get('/api/user/self')
       if (res.data.success && res.data.data?.sidebar_modules) {
-        const raw = res.data.data.sidebar_modules
-        const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw
-        setConfig(parsed)
+        setConfig(parseSidebarSections(res.data.data.sidebar_modules))
       } else {
         setConfig({})
       }
