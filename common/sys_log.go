@@ -60,7 +60,7 @@ func FatalLog(v ...any) {
 	os.Exit(1)
 }
 
-func LogStartupSuccess(startTime time.Time, host, port string) {
+func LogStartupSuccess(startTime time.Time, host, port, scheme string) {
 	duration := time.Since(startTime)
 	durationMs := duration.Milliseconds()
 
@@ -87,17 +87,17 @@ func LogStartupSuccess(startTime time.Time, host, port string) {
 		if ip.IsLoopback() {
 			label = LogText("Local:")
 		}
-		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m http://%s/\n", label, net.JoinHostPort(host, port))
+		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m %s://%s/\n", label, scheme, net.JoinHostPort(host, port))
 		fmt.Fprintf(gin.DefaultWriter, "\n")
 		return
 	}
 
 	if !IsRunningInContainer() {
-		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m http://localhost:%s/\n", LogText("Local:"), port)
+		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m %s://localhost:%s/\n", LogText("Local:"), scheme, port)
 	}
 
 	for _, ip := range networkIps {
-		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m http://%s:%s/\n", LogText("Network:"), ip, port)
+		fmt.Fprintf(gin.DefaultWriter, "  ➜  \033[1m%-8s\033[0m %s://%s:%s/\n", LogText("Network:"), scheme, ip, port)
 	}
 
 	fmt.Fprintf(gin.DefaultWriter, "\n")

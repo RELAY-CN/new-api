@@ -252,16 +252,53 @@ func main() {
 		Addr:    net.JoinHostPort(host, port),
 		Handler: server,
 	}
+	// 工作目录中同时存在默认证书和私钥时自动启用 HTTPS。
+	const (
+		certFile = "public.crt"
+		keyFile  = "private.key"
+	)
+	_, certErr := os.Stat(certFile)
+	_, keyErr := os.Stat(keyFile)
+	if certErr != nil && !errors.Is(certErr, os.ErrNotExist) {
+		common.FatalLog(common.LogText("failed to inspect HTTPS file %s: %s", certFile, certErr.Error()))
+		return
+	}
+	if keyErr != nil && !errors.Is(keyErr, os.ErrNotExist) {
+		common.FatalLog(common.LogText("failed to inspect HTTPS file %s: %s", keyFile, keyErr.Error()))
+		return
+	}
+	if (certErr == nil) != (keyErr == nil) {
+		common.FatalLog(common.LogText("HTTPS requires both %s and %s in the working directory", certFile, keyFile))
+		return
+	}
+	httpsEnabled := certErr == nil && keyErr == nil
+	if httpsEnabled {
+		common.SysLog(common.LogText("HTTPS enabled with %s and %s", certFile, keyFile))
+	}
 
 	go func() {
-		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			common.FatalLog(common.LogText("failed to start HTTP server: %s", err.Error()))
+		var err error
+		if httpsEnabled {
+			err = srv.ListenAndServeTLS(certFile, keyFile)
+		} else {
+			err = srv.ListenAndServe()
+		}
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			protocol := "HTTP"
+			if httpsEnabled {
+				protocol = "HTTPS"
+			}
+			common.FatalLog(common.LogText("failed to start %s server: %s", protocol, err.Error()))
 		}
 	}()
 
 	time.Sleep(100 * time.Millisecond)
 
-	common.LogStartupSuccess(startTime, host, port)
+	scheme := "http"
+	if httpsEnabled {
+		scheme = "https"
+	}
+	common.LogStartupSuccess(startTime, host, port, scheme)
 
 	quit := make(chan os.Signal, 1)
 	signal.Notify(quit, syscall.SIGINT, syscall.SIGTERM)
