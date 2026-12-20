@@ -57,7 +57,9 @@ import {
   type OllamaModel,
   type PullProgress,
 } from '../../lib/ollama-utils'
+import type { KeyModelResult } from '../../types'
 import { useChannels } from '../channels-provider'
+import { KeyModelChoiceDialog } from './key-model-choice-dialog'
 
 const CHANNEL_TYPE_OLLAMA = 4
 
@@ -76,6 +78,8 @@ export function OllamaModelsDialog({
   const channelId = currentRow?.id
 
   const [isFetching, setIsFetching] = useState(false)
+  const [choices, setChoices] = useState<KeyModelResult[]>()
+  const sequence = useRef(0)
   const [models, setModels] = useState<OllamaModel[]>([])
   const [selected, setSelected] = useState<string[]>([])
   const [search, setSearch] = useState('')
@@ -101,6 +105,7 @@ export function OllamaModelsDialog({
   )
 
   useEffect(() => {
+    setChoices(undefined)
     if (!open) {
       setModels([])
       setSelected([])
@@ -116,11 +121,24 @@ export function OllamaModelsDialog({
     if (open && isOllamaChannel && channelId) {
       void fetchOllamaModels()
     }
+    return () => {
+      sequence.current += 1
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, isOllamaChannel, channelId])
 
+  const applyModels = useCallback((normalized: OllamaModel[]) => {
+    setModels(normalized)
+    setSelected((prev) => {
+      const available = normalized.map((model) => model.id)
+      const stillAvailable = prev.filter((id) => available.includes(id))
+      return stillAvailable.length ? stillAvailable : available
+    })
+  }, [])
+
   const fetchOllamaModels = useCallback(async () => {
     if (!channelId) return
+    const request = ++sequence.current
     setIsFetching(true)
     try {
       let normalized: OllamaModel[] = []
@@ -128,7 +146,11 @@ export function OllamaModelsDialog({
 
       // 1) Prefer live fetch for Ollama if base_url is set (more accurate / supports unsaved changes)
       const baseUrl = resolveOllamaBaseUrl(currentRow ?? null)
-      if (isOllamaChannel && baseUrl) {
+      if (
+        isOllamaChannel &&
+        baseUrl &&
+        !currentRow?.channel_info?.is_multi_key
+      ) {
         try {
           const payloadLive = await fetchModelsFromEndpoint({
             base_url: baseUrl,
@@ -146,9 +168,15 @@ export function OllamaModelsDialog({
       }
 
       // 2) Fallback to server-side fetch by channelId
+      if (request !== sequence.current) return
       if (!normalized.length) {
         const payload = await fetchUpstreamModels(Number(channelId))
+        if (request !== sequence.current) return
         if (payload?.success) {
+          if (payload.key_results?.length) {
+            setChoices(payload.key_results)
+            return
+          }
           normalized = normalizeOllamaModels(payload.data)
           lastErr = ''
         } else {
@@ -160,23 +188,15 @@ export function OllamaModelsDialog({
         handleServerError(new Error(lastErr), t('Failed to fetch models'))
       }
 
-      setModels(normalized)
-      setSelected((prev) => {
-        if (!prev.length) return normalized.map((m) => m.id)
-        const stillAvailable = prev.filter((id) =>
-          normalized.some((m) => m.id === id)
-        )
-        return stillAvailable.length
-          ? stillAvailable
-          : normalized.map((m) => m.id)
-      })
+      applyModels(normalized)
     } catch (err: unknown) {
+      if (request !== sequence.current) return
       handleServerError(err, t('Failed to fetch models'))
       setModels([])
     } finally {
-      setIsFetching(false)
+      if (request === sequence.current) setIsFetching(false)
     }
-  }, [channelId, currentRow, isOllamaChannel, t])
+  }, [channelId, currentRow, isOllamaChannel, t, applyModels])
 
   const toggleSelected = (modelId: string, checked: boolean) => {
     setSelected((prev) => {
@@ -387,6 +407,13 @@ export function OllamaModelsDialog({
         </Button>
       }
     >
+      <KeyModelChoiceDialog
+        results={choices}
+        onSelect={(list) => {
+          setChoices(undefined)
+          if (list) applyModels(normalizeOllamaModels(list))
+        }}
+      />
       {!isOllamaChannel ? (
         <div className='text-muted-foreground py-8 text-center'>
           {t('This channel is not an Ollama channel.')}

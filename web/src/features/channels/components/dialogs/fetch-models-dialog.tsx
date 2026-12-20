@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQueryClient } from '@tanstack/react-query'
 import { Loader2 } from 'lucide-react'
-import { useState, useEffect, useMemo, type ReactNode } from 'react'
+import { useState, useEffect, useMemo, useRef, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -32,8 +32,10 @@ import {
   normalizeModelName,
   parseModelsString,
 } from '../../lib'
+import type { KeyModelResult } from '../../types'
 import { useChannels } from '../channels-provider'
 import { UpstreamModelSelection } from '../upstream-model-selection'
+import { KeyModelChoiceDialog } from './key-model-choice-dialog'
 
 function normalizeModelNameList(models: readonly string[]): string[] {
   return [...new Set(models.map((m) => normalizeModelName(m)).filter(Boolean))]
@@ -79,6 +81,8 @@ export function FetchModelsDialog({
   const [fetchedModels, setFetchedModels] = useState<string[]>([])
   const [candidateModels, setCandidateModels] = useState<string[]>([])
   const [selectedModels, setSelectedModels] = useState<string[]>([])
+  const [choices, setChoices] = useState<KeyModelResult[]>()
+  const sequence = useRef(0)
 
   // Parse existing models
   const existingModels = useMemo(
@@ -99,41 +103,51 @@ export function FetchModelsDialog({
   )
 
   useEffect(() => {
+    setChoices(undefined)
+    setFetchedModels([])
+    setCandidateModels([])
+    setSelectedModels([])
     if (open && (activeChannel || customFetcher)) {
       handleFetchModels()
+    }
+    return () => {
+      sequence.current += 1
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, activeChannel?.id, customFetcher])
 
+  function applyModels(list: string[]) {
+    setFetchedModels(list)
+    setCandidateModels(existingModels)
+    setSelectedModels(existingModels)
+    toast.success(t('Fetched {{count}} models', { count: list.length }))
+  }
+
   const handleFetchModels = async () => {
     if (!activeChannel && !customFetcher) return
-
+    const request = ++sequence.current
     setIsFetching(true)
     try {
       if (customFetcher) {
         const list = await customFetcher()
-        setFetchedModels(list)
-        setCandidateModels(existingModels)
-        setSelectedModels(existingModels)
-        toast.success(t('Fetched {{count}} models', { count: list.length }))
+        if (request === sequence.current) applyModels(list)
       } else if (activeChannel) {
         const response = await fetchUpstreamModels(activeChannel.id)
+        if (request !== sequence.current) return
         if (response.success) {
-          const list = Array.isArray(response.data) ? response.data : []
-          setFetchedModels(list)
-          setCandidateModels(existingModels)
-          setSelectedModels(existingModels)
-          toast.success(t('Fetched {{count}} models', { count: list.length }))
+          if (response.key_results?.length) setChoices(response.key_results)
+          else applyModels(response.data ?? [])
         } else {
           handleServerError(response, t('Failed to fetch models'))
           setFetchedModels([])
         }
       }
     } catch (error: unknown) {
+      if (request !== sequence.current) return
       handleServerError(error, t('Failed to fetch models'))
       setFetchedModels([])
     } finally {
-      setIsFetching(false)
+      if (request === sequence.current) setIsFetching(false)
     }
   }
 
@@ -258,6 +272,13 @@ export function FetchModelsDialog({
       }
     >
       {dialogBody}
+      <KeyModelChoiceDialog
+        results={choices}
+        onSelect={(models) => {
+          setChoices(undefined)
+          if (models) applyModels(models)
+        }}
+      />
     </Dialog>
   )
 }

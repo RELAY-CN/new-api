@@ -43,11 +43,11 @@ export function useChannelKeyDisclosure(
   const operation = useRef<AbortController | null>(null)
 
   useEffect(() => {
-    setDisclosedKey(null)
-    setIsChannelKeyLoading(false)
     return () => {
       operation.current?.abort()
       operation.current = null
+      setDisclosedKey(null)
+      setIsChannelKeyLoading(false)
       cancelVerification()
     }
   }, [open, channelId, cancelVerification])
@@ -92,5 +92,11 @@ export function useChannelKeyDisclosure(
 
   const channelKey =
     open && disclosedKey?.channelId === channelId ? disclosedKey.key : null
-  return { channelKey, isChannelKeyLoading, handleRevealKey, verification }
+  return {
+    channelKey,
+    isChannelKeyLoading,
+    handleRevealKey,
+    hideKey: () => setDisclosedKey(null),
+    verification,
+  }
 }

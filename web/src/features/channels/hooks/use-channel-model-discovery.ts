@@ -21,10 +21,12 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import { createServerError } from '@/lib/server-error-message'
 
 import { fetchModels, fetchUpstreamModels } from '../api'
+import type { KeyModelResult } from '../types'
 
 type DiscoveryState = {
-  status: 'idle' | 'loading' | 'success' | 'error' | 'stale'
+  status: 'idle' | 'loading' | 'success' | 'error' | 'stale' | 'choosing'
   models: string[]
+  choices?: KeyModelResult[]
   error?: unknown
 }
 
@@ -35,6 +37,7 @@ export type ChannelModelDiscoveryRequest =
 type ChannelModelDiscoveryProps = {
   enabled: boolean
   request: ChannelModelDiscoveryRequest
+  keyStatus?: Record<string, number>
 }
 
 export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
@@ -44,17 +47,24 @@ export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
   })
   const sequence = useRef(0)
 
-  useEffect(() => {
-    sequence.current += 1
-    setState((previous) => {
-      if (previous.status === 'idle') return previous
-      if (!props.enabled) return { status: 'idle', models: [] }
-      return { status: 'stale', models: previous.models }
+  // 切换请求或停用密钥时，旧结果不能继续参与模型选择。
+  const [source, setSource] = useState(props)
+  if (
+    source.enabled !== props.enabled ||
+    source.request !== props.request ||
+    source.keyStatus !== props.keyStatus
+  ) {
+    setSource(props)
+    setState({
+      status: !props.enabled || state.status === 'idle' ? 'idle' : 'stale',
+      models: [],
     })
+  }
+  useEffect(() => {
     return () => {
       sequence.current += 1
     }
-  }, [props.enabled, props.request])
+  }, [props.enabled, props.request, props.keyStatus])
 
   const fetch = useCallback(async () => {
     if (!props.enabled) return
@@ -69,7 +79,15 @@ export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
       if (!response.success) {
         throw createServerError(response, 'Failed to fetch models')
       }
-      setState({ status: 'success', models: response.data ?? [] })
+      if (response.key_results?.length) {
+        setState((previous) => ({
+          status: 'choosing',
+          models: previous.models,
+          choices: response.key_results,
+        }))
+      } else {
+        setState({ status: 'success', models: response.data ?? [] })
+      }
     } catch (error) {
       if (requestSequence !== sequence.current) return
       setState((previous) => ({
@@ -80,5 +98,12 @@ export function useChannelModelDiscovery(props: ChannelModelDiscoveryProps) {
     }
   }, [props.enabled, props.request])
 
-  return { ...state, fetch }
+  function select(models?: string[]) {
+    setState((previous) => ({
+      status: models || previous.models.length ? 'success' : 'idle',
+      models: models ?? previous.models,
+    }))
+  }
+
+  return { ...state, fetch, select }
 }

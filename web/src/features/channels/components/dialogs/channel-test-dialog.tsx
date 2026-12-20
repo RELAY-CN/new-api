@@ -88,7 +88,9 @@ import {
   channelsQueryKeys,
   formatResponseTime,
   handleTestChannel,
+  keyLabel,
   parseChannelSettings,
+  savedKeyRows,
 } from '../../lib'
 import type {
   Channel,
@@ -355,6 +357,16 @@ function ChannelTestDialogContent({
     typeof toast.loading
   > | null>(null)
   const [endpointType, setEndpointType] = useState('auto')
+  const [keyChoice, setKeyChoice] = useState('auto')
+  const keyOptions = useMemo(
+    () => [
+      { value: 'auto', label: t('Auto') },
+      ...savedKeyRows(currentRow.channel_info)
+        .filter((key) => key.status === 1)
+        .map((key) => ({ value: String(key.index), label: keyLabel(key) })),
+    ],
+    [currentRow.channel_info, t]
+  )
   const [isStreamTest, setIsStreamTest] = useState(false)
   const [searchTerm, setSearchTerm] = useState('')
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({})
@@ -433,6 +445,7 @@ function ChannelTestDialogContent({
   const resetState = useCallback(() => {
     batchStopRequestedRef.current = true
     setEndpointType('auto')
+    setKeyChoice('auto')
     setIsStreamTest(false)
     setSearchTerm('')
     setTestResults({})
@@ -594,6 +607,7 @@ function ChannelTestDialogContent({
             channelName: currentRow.name,
             testModel: model,
             endpointType: endpointType === 'auto' ? undefined : endpointType,
+            keyIndex: keyChoice === 'auto' ? undefined : Number(keyChoice),
             stream: effectiveStreamTest || undefined,
             silent,
           },
@@ -632,6 +646,7 @@ function ChannelTestDialogContent({
     [
       currentRow,
       endpointType,
+      keyChoice,
       effectiveStreamTest,
       markModelTesting,
       refreshChannelLists,
@@ -1023,6 +1038,29 @@ function ChannelTestDialogContent({
       >
         <div className='max-h-[78vh] space-y-4 overflow-y-auto py-4 pr-1'>
           <div className='grid gap-4 md:grid-cols-2'>
+            {currentRow.channel_info?.is_multi_key && (
+              <div className='grid gap-2 md:col-span-2'>
+                <Label htmlFor='test-key'>{t('API Key')}</Label>
+                <Combobox
+                  id='test-key'
+                  options={keyOptions}
+                  value={keyChoice}
+                  disabled={isAnyTesting}
+                  className='w-full min-w-0'
+                  onValueChange={(value) => {
+                    setKeyChoice(value || 'auto')
+                    setTestResults({})
+                    setRowSelection({})
+                    setFailureDetails(null)
+                  }}
+                />
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    'Auto randomly selects an enabled key by weight for each test.'
+                  )}
+                </p>
+              </div>
+            )}
             <div className='grid gap-2'>
               <Label htmlFor='endpoint-type'>{t('Endpoint Type')}</Label>
               <Combobox

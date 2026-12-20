@@ -6,7 +6,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -359,6 +361,103 @@ func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastDetectedModels)
 	require.Empty(t, persistedSettings.UpstreamModelUpdateLastRemovedModels)
 	require.Equal(t, "gpt-4.1,o3", reloaded.Models)
+}
+
+func TestMultiKeyModelDiscovery(t *testing.T) {
+	for _, scenario := range []string{"same", "different", "partial failure", "all failed"} {
+		t.Run(scenario, func(t *testing.T) {
+			var mu sync.Mutex
+			var requests []string
+			ready := make(chan struct{})
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				auth := r.Header.Get("Authorization")
+				mu.Lock()
+				requests = append(requests, auth)
+				if len(requests) == 3 {
+					close(ready)
+				}
+				mu.Unlock()
+				// 三个请求必须都已到达，才能返回第一个结果。
+				select {
+				case <-ready:
+				case <-time.After(2 * time.Second):
+					t.Error("model requests were not concurrent")
+					w.WriteHeader(http.StatusRequestTimeout)
+					return
+				}
+				assert.Equal(t, "/v1/models", r.URL.Path)
+				switch {
+				case scenario == "all failed" || scenario == "partial failure" && auth == "Bearer third":
+					http.Error(w, auth, http.StatusUnauthorized)
+				case scenario == "different" && auth == "Bearer third":
+					_, _ = w.Write([]byte(`{"data":[{"id":"other"}]}`))
+				case auth == "Bearer second":
+					_, _ = w.Write([]byte(`{"data":[{"id":"b"},{"id":"a"},{"id":"b"}]}`))
+				default:
+					_, _ = w.Write([]byte(`{"data":[{"id":"a"},{"id":"b"}]}`))
+				}
+			}))
+			defer server.Close()
+			body, err := common.Marshal(gin.H{"base_url": server.URL + "/", "type": 1, "key": "first\n \nsecond\nthird", "multi_key": true, "multi_key_remark": map[int]string{3: "备用"}})
+			require.NoError(t, err)
+			w := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(w)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+			FetchModels(ctx)
+			var response struct {
+				Success bool
+				Data    []string
+				Results []struct {
+					Index  int
+					Remark string
+					Models []string
+					Error  string
+				} `json:"key_results"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &response))
+			assert.NotContains(t, w.Body.String(), "third")
+			assert.ElementsMatch(t, []string{"Bearer first", "Bearer second", "Bearer third"}, requests)
+			assert.Equal(t, scenario != "all failed", response.Success)
+			switch scenario {
+			case "same":
+				assert.Equal(t, []string{"a", "b"}, response.Data)
+				assert.Empty(t, response.Results)
+			case "different", "partial failure":
+				require.Len(t, response.Results, 3)
+				assert.Equal(t, "备用", response.Results[2].Remark)
+				assert.Equal(t, 2, response.Results[2].Index)
+				if scenario == "different" {
+					assert.Equal(t, []string{"other"}, response.Results[2].Models)
+				} else {
+					assert.Contains(t, response.Results[2].Error, "401")
+				}
+			}
+		})
+	}
+}
+
+func TestModelDiscoveryInvalidBaseURL(t *testing.T) {
+	for _, base := range []string{"", "upstream.invalid", "http://"} {
+		want := "URL must start with http:// or https://"
+		if base == "" {
+			want = "Base URL is required for this channel type"
+		}
+		for _, multi := range []bool{false, true} {
+			body, err := common.Marshal(gin.H{"type": constant.ChannelTypeNewAPI, "base_url": base, "key": "first\nsecond", "multi_key": multi})
+			require.NoError(t, err)
+			recorder := httptest.NewRecorder()
+			ctx, _ := gin.CreateTestContext(recorder)
+			ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+			FetchModels(ctx)
+			var response struct {
+				Success    bool
+				MessageKey string `json:"message_key"`
+			}
+			require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+			assert.False(t, response.Success)
+			assert.Equal(t, want, response.MessageKey, recorder.Body.String())
+		}
+	}
 }
 
 func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {

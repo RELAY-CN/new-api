@@ -224,7 +224,10 @@ test('after a key is deleted, Escape closes Manage Keys and not the dialog that 
     .mockResolvedValueOnce({ data: { success: true, message: '' } })
     .mockResolvedValueOnce(keyStatusResponse([{ index: 0, status: 1 }]))
   const queryClient = new QueryClient()
-  const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+  const detail = channelsQueryKeys.detail(7)
+  const credentials = channelsQueryKeys.pluginCredentials(7)
+  queryClient.setQueryData(detail, multiKeyChannel)
+  queryClient.setQueryData(credentials, [{ index: 0 }, { index: 1 }])
   const user = userEvent.setup()
 
   render(
@@ -255,10 +258,8 @@ test('after a key is deleted, Escape closes Manage Keys and not the dialog that 
     { channel_id: 7, action: 'delete_key', key_index: 1 },
     expect.anything()
   )
-  // The credential panel in the edit drawer shows the lines that are left.
-  expect(invalidate).toHaveBeenCalledWith({
-    queryKey: channelsQueryKeys.pluginCredentials(7),
-  })
+  expect(queryClient.getQueryState(detail)?.isInvalidated).toBe(true)
+  expect(queryClient.getQueryState(credentials)?.isInvalidated).toBe(true)
   await waitFor(() =>
     expect(manage.contains(document.activeElement)).toBe(true)
   )

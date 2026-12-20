@@ -17,7 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   ArrowRight,
   ArrowLeft,
@@ -133,6 +133,8 @@ import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 import {
+  disableMultiKey,
+  enableMultiKey,
   getAllModels,
   getChannel,
   getChannelDefaultBaseURLs,
@@ -178,6 +180,8 @@ import {
   transformChannelToFormDefaults,
   type ChannelFormValues,
   keyMetadataDraft,
+  keyLabel,
+  savedKeyRows,
   multiKeyInputs,
   parseKeyMetadata,
   type KeyMetadataDraft,
@@ -222,6 +226,7 @@ import { ChannelTypeLogo } from '../channel-type-badge'
 import { useChannels } from '../channels-provider'
 import { AdvancedCustomEditorDialog } from '../dialogs/advanced-custom-editor-dialog'
 import { ConfigureModelsDialog } from '../dialogs/configure-models-dialog'
+import { KeyModelChoiceDialog } from '../dialogs/key-model-choice-dialog'
 import {
   MissingModelsConfirmationDialog,
   type MissingModelsAction,
@@ -630,12 +635,40 @@ export function ChannelMutateDrawer({
 
   const { copyToClipboard } = useCopyToClipboard()
 
-  const { channelKey, isChannelKeyLoading, handleRevealKey, verification } =
-    useChannelKeyDisclosure(open, channelId)
+  const {
+    channelKey,
+    isChannelKeyLoading,
+    handleRevealKey,
+    hideKey,
+    verification,
+  } = useChannelKeyDisclosure(open, channelId)
 
   // Check if this is a multi-key channel
   const isMultiKeyChannel =
     isEditing && channelData?.data?.channel_info?.is_multi_key === true
+  const toggleKey = useMutation({
+    mutationFn: async ({
+      id,
+      index,
+      enabled,
+    }: {
+      id: number
+      index: number
+      enabled: boolean
+    }) => {
+      const action = enabled ? enableMultiKey : disableMultiKey
+      requireServerSuccess(await action(id, index))
+    },
+    onSuccess: async (_, { id }) => {
+      await Promise.all([
+        queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.detail(id),
+        }),
+        queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() }),
+      ])
+    },
+    onError: (error) => handleServerError(error, t('Operation failed')),
+  })
 
   // Form setup
   const form = useForm<ChannelFormValues>({
@@ -671,6 +704,18 @@ export function ChannelMutateDrawer({
     new Map<string, KeyMetadataDraft>()
   )
   const keyRows = useMemo(() => {
+    if (isMultiKeyChannel) {
+      return savedKeyRows(channelData?.data?.channel_info).map((key) => {
+        const identity = `saved:${channelId}:${key.index}`
+        const initial = keyMetadataDraft(key)
+        return {
+          ...key,
+          identity,
+          initial,
+          draft: keyDrafts.get(identity) ?? initial,
+        }
+      })
+    }
     if (isEditing || multiKeyMode !== 'multi_to_single' || !currentKey) {
       return []
     }
@@ -679,6 +724,8 @@ export function ChannelMutateDrawer({
       currentType === 41 && vertexKeyType !== 'api_key'
     ).map((row) => ({
       ...row,
+      status: 1,
+      initial: undefined,
       draft: keyDrafts.get(row.identity) ?? keyMetadataDraft(),
     }))
   }, [
@@ -688,7 +735,24 @@ export function ChannelMutateDrawer({
     currentType,
     vertexKeyType,
     keyDrafts,
+    isMultiKeyChannel,
+    channelId,
+    channelData?.data?.channel_info,
   ])
+  const revealedKeys = useMemo(() => {
+    if (!isMultiKeyChannel || !channelKey) return []
+    if (channelKey.trimStart().startsWith('[')) {
+      try {
+        const items: unknown = JSON.parse(channelKey)
+        if (Array.isArray(items)) {
+          return items.map((item) => JSON.stringify(item))
+        }
+      } catch {
+        // 普通逐行密钥也可能以方括号开头，与服务端 GetKeys 的解析顺序一致。
+      }
+    }
+    return channelKey.split('\n')
+  }, [channelKey, isMultiKeyChannel])
   const upstreamModelUpdateCheckEnabled =
     formValues.upstream_model_update_check_enabled
   const currentSettings = formValues.settings
@@ -1344,12 +1408,21 @@ export function ChannelMutateDrawer({
     MODEL_FETCHABLE_TYPES.has(currentType) ||
     (boundTaskPlugin?.provider === true && (isEditing || !pluginLogin))
   const previewKey = isEditing ? undefined : currentKey
+  const previewMultiKey = !isEditing && multiKeyMode === 'multi_to_single'
   const previewRequest = useMemo<ChannelModelDiscoveryRequest>(
     () => ({
       kind: 'preview',
       data: {
         type: currentType,
         key: previewKey,
+        ...(previewMultiKey
+          ? {
+              multi_key: true,
+              multi_key_remark: Object.fromEntries(
+                keyRows.map(({ index, draft }) => [index, draft.remark.trim()])
+              ),
+            }
+          : {}),
         channel_id: isEditing ? channelId || undefined : undefined,
         task_plugin_key:
           currentType === CHANNEL_TYPE_TASK_PLUGIN
@@ -1364,6 +1437,8 @@ export function ChannelMutateDrawer({
     [
       currentType,
       previewKey,
+      previewMultiKey,
+      keyRows,
       isEditing,
       channelId,
       currentTaskPluginKey,
@@ -1378,6 +1453,7 @@ export function ChannelMutateDrawer({
     [channelId]
   )
   const discovery = useChannelModelDiscovery({
+    keyStatus: channelData?.data?.channel_info?.multi_key_status_list,
     enabled:
       open &&
       canDiscoverModels &&
@@ -1751,12 +1827,15 @@ export function ChannelMutateDrawer({
     onSuccess: handleSuccess,
   })
 
-  const isSubmitting = channelMutation.isPending || form.formState.isSubmitting
+  const isSubmitting =
+    channelMutation.isPending ||
+    form.formState.isSubmitting ||
+    toggleKey.isPending
 
   // Submit handler
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
-      if (isEditing && !channelData?.data) return
+      if (toggleKey.isPending || (isEditing && !channelData?.data)) return
       if (!isEditing && (!providerTarget || !canEditSensitive)) return
       // Validate key is required when creating
       if (!isEditing && !pluginLogin && !data.key?.trim()) {
@@ -1896,16 +1975,26 @@ export function ChannelMutateDrawer({
       if (loginPlugin) data.key = ''
       if (
         !loginPlugin &&
-        !isEditing &&
-        data.multi_key_mode === 'multi_to_single'
+        (isEditing
+          ? isMultiKeyChannel && canEditSensitive && canOperateChannel
+          : data.multi_key_mode === 'multi_to_single')
       ) {
         data.multi_key_metadata = []
-        for (const { index, draft } of keyRows) {
+        for (const { index, draft, initial } of keyRows) {
+          if (initial === draft) continue
           const parsed = parseKeyMetadata(draft)
           if (!parsed.data) {
             setConfigurationSection('connection')
             toast.error(`#${index + 1} ${t(parsed.error)}`)
             return
+          }
+          if (
+            initial &&
+            parsed.data.weight === Number(initial.weight) &&
+            parsed.data.max_concurrency === Number(initial.max_concurrency) &&
+            parsed.data.remark === initial.remark
+          ) {
+            continue
           }
           data.multi_key_metadata.push({ index, ...parsed.data })
         }
@@ -1928,6 +2017,9 @@ export function ChannelMutateDrawer({
       isEditing,
       pluginLogin,
       keyRows,
+      isMultiKeyChannel,
+      canOperateChannel,
+      toggleKey.isPending,
       boundTaskPlugin,
       pluginConfigSchema,
       providerTarget,
@@ -3692,7 +3784,7 @@ export function ChannelMutateDrawer({
                     )}
                   </p>
                 )}
-                {!isEditing && isBatchMode && (
+                {!isEditing && multiKeyMode === 'batch' && (
                   <p className='text-muted-foreground text-xs'>
                     {t(
                       'Model discovery uses the first key; other keys are not tested.'
@@ -4793,61 +4885,6 @@ export function ChannelMutateDrawer({
                             )}
                           </span>
                         </FormDescription>
-                        {isEditing && canRevealChannelKey && (
-                          <div className='border-border/60 mt-4 flex flex-col gap-3 border-y border-dashed py-4'>
-                            <div className='flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
-                              <div>
-                                <p className='text-sm font-medium'>
-                                  {t('Current key')}
-                                </p>
-                                <p className='text-muted-foreground text-xs'>
-                                  {t(
-                                    'Verification required to reveal the saved key.'
-                                  )}
-                                </p>
-                              </div>
-                              <div className='flex items-center gap-2'>
-                                <Button
-                                  type='button'
-                                  variant='outline'
-                                  size='sm'
-                                  onClick={handleRevealKey}
-                                  disabled={
-                                    isChannelKeyLoading || verification.isActive
-                                  }
-                                >
-                                  {isChannelKeyLoading ||
-                                  verification.isActive ? (
-                                    <Loader2 className='mr-2 h-4 w-4 animate-spin' />
-                                  ) : (
-                                    <Eye className='mr-2 h-4 w-4' />
-                                  )}
-                                  {t('Reveal key')}
-                                </Button>
-                                <Button
-                                  type='button'
-                                  variant='ghost'
-                                  size='sm'
-                                  onClick={async () => {
-                                    if (channelKey) {
-                                      await copyToClipboard(channelKey)
-                                    }
-                                  }}
-                                  disabled={!channelKey}
-                                >
-                                  <Copy className='mr-2 h-4 w-4' />
-                                  {t('Copy')}
-                                </Button>
-                              </div>
-                            </div>
-                            <Input
-                              readOnly
-                              value={channelKey ?? ''}
-                              placeholder={t('Hidden — verify to reveal')}
-                              className='font-mono'
-                            />
-                          </div>
-                        )}
                         <FormMessage />
                       </FormItem>
                     )
@@ -4949,21 +4986,6 @@ export function ChannelMutateDrawer({
                 />
               )}
 
-              {!pluginLogin && keyRows.length > 0 && (
-                <StaticDataTable
-                  className='max-h-72 overflow-auto'
-                  data={keyRows}
-                  getRowKey={(row) => row.index}
-                  columns={multiKeyColumns<(typeof keyRows)[number]>(
-                    t,
-                    (row, draft) =>
-                      setKeyDrafts((current) =>
-                        new Map(current).set(row.identity, draft)
-                      )
-                  )}
-                />
-              )}
-
               {(isMultiKeyChannel ||
                 (!isEditing && multiKeyMode === 'multi_to_single')) && (
                 <FormField
@@ -5022,6 +5044,120 @@ export function ChannelMutateDrawer({
               )}
             </ChannelAuthSection>
           </fieldset>
+          {!pluginLogin &&
+            isEditing &&
+            (canRevealChannelKey || isMultiKeyChannel) && (
+              <div className='border-border/60 mt-4 flex flex-col gap-3 border-t border-dashed pt-4'>
+                <div className='flex flex-wrap items-center justify-between gap-2'>
+                  <div>
+                    <p className='text-sm font-medium'>{t('Current key')}</p>
+                    {canRevealChannelKey && (
+                      <p className='text-muted-foreground text-xs'>
+                        {t('Verification required to reveal the saved key.')}
+                      </p>
+                    )}
+                  </div>
+                  {canRevealChannelKey && (
+                    <div className='flex items-center gap-2'>
+                      <Button
+                        type='button'
+                        variant='outline'
+                        size='sm'
+                        onClick={channelKey ? hideKey : handleRevealKey}
+                        disabled={isChannelKeyLoading || verification.isActive}
+                      >
+                        {isChannelKeyLoading || verification.isActive ? (
+                          <Loader2 className='mr-2 h-4 w-4 animate-spin' />
+                        ) : (
+                          <Eye className='mr-2 h-4 w-4' />
+                        )}
+                        {channelKey ? t('Hide') : t('Reveal key')}
+                      </Button>
+                      <Button
+                        type='button'
+                        variant='ghost'
+                        size='sm'
+                        onClick={() =>
+                          channelKey && copyToClipboard(channelKey)
+                        }
+                        disabled={!channelKey}
+                      >
+                        <Copy className='mr-2 h-4 w-4' />
+                        {t('Copy')}
+                      </Button>
+                    </div>
+                  )}
+                </div>
+                {!isMultiKeyChannel && (
+                  <Input
+                    readOnly
+                    value={channelKey ?? ''}
+                    placeholder={t('Hidden — verify to reveal')}
+                    className='font-mono'
+                  />
+                )}
+              </div>
+            )}
+          {!pluginLogin && keyRows.length > 0 && (
+            <StaticDataTable
+              className='mt-3 max-h-72 overflow-auto'
+              data={keyRows}
+              getRowKey={(row) => row.index}
+              columns={[
+                ...multiKeyColumns<(typeof keyRows)[number]>(
+                  t,
+                  (row, draft) =>
+                    setKeyDrafts((current) =>
+                      new Map(current).set(row.identity, draft)
+                    ),
+                  isSubmitting ||
+                    (isEditing && (sensitiveLocked || !canOperateChannel))
+                ),
+                ...(isMultiKeyChannel
+                  ? [
+                      {
+                        id: 'key',
+                        header: t('API Key'),
+                        className: 'min-w-44',
+                        cell: (row: (typeof keyRows)[number]) => (
+                          <Input
+                            readOnly
+                            className='h-8 font-mono'
+                            aria-label={`${t('API Key')} #${row.index + 1}`}
+                            value={
+                              canRevealChannelKey
+                                ? (revealedKeys[row.index] ?? '')
+                                : ''
+                            }
+                            placeholder={t('Hidden — verify to reveal')}
+                          />
+                        ),
+                      },
+                      {
+                        id: 'enabled',
+                        header: t('Enabled'),
+                        cell: (row: (typeof keyRows)[number]) => (
+                          <Switch
+                            aria-label={`${t('Enabled')} ${keyLabel({ index: row.index, remark: row.draft.remark })}`}
+                            checked={row.status === 1}
+                            disabled={isSubmitting || !canOperateChannel}
+                            onCheckedChange={(enabled) => {
+                              if (channelId) {
+                                toggleKey.mutate({
+                                  id: channelId,
+                                  index: row.index,
+                                  enabled,
+                                })
+                              }
+                            }}
+                          />
+                        ),
+                      },
+                    ]
+                  : []),
+              ]}
+            />
+          )}
         </div>
 
         {pluginConfigSchema && currentTaskPluginKey && (
@@ -5526,6 +5662,10 @@ export function ChannelMutateDrawer({
         />
       )}
 
+      <KeyModelChoiceDialog
+        results={discovery.choices}
+        onSelect={discovery.select}
+      />
       <SecureVerificationDialog {...verification.dialogProps} />
 
       {/* Missing Models Confirmation Dialog */}

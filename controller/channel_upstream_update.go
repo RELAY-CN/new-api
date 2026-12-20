@@ -374,6 +374,112 @@ func sendFetchModelsRequest(method string, requestURL string, channel *model.Cha
 	return client.Do(request)
 }
 
+// 用请求副本限定候选，插件刷新和连接测试仍能拿到原始行号。
+func channelForEnabledKey(channel *model.Channel, index int) *model.Channel {
+	selected := *channel
+	selected.ChannelInfo.MultiKeyStatusList = make(map[int]int)
+	for i := range channel.GetKeys() {
+		if i != index {
+			selected.ChannelInfo.MultiKeyStatusList[i] = common.ChannelStatusManuallyDisabled
+		}
+	}
+	return &selected
+}
+
+type keyModelResult struct {
+	Index  int      `json:"index"`
+	Remark string   `json:"remark,omitempty"`
+	Models []string `json:"models"`
+	Error  string   `json:"error,omitempty"`
+}
+
+// 手动查询不消耗轮询游标。相同集合复用原响应，差异和部分失败交给用户选择。
+func respondWithChannelModels(c *gin.Context, channel *model.Channel) {
+	if !channel.ChannelInfo.IsMultiKey {
+		ids, err := fetchChannelUpstreamModelIDs(channel)
+		if err != nil {
+			if message, ok := errors.AsType[*common.Message](err); ok {
+				common.ApiError(c, message)
+			} else {
+				common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
+			}
+			return
+		}
+		common.ApiSuccess(c, ids)
+		return
+	}
+	keys := channel.GetKeys()
+	indices := channel.EnabledKeyIndices()
+	if len(indices) == 0 {
+		common.ApiErrorT(c, "No enabled keys")
+		return
+	}
+	results := make([]keyModelResult, len(indices))
+	var firstMessage *common.Message
+	// 限制大渠道一次占用的上游连接数，保留原行顺序。
+	const maxConcurrentModelRequests = 8
+	var group sync.WaitGroup
+	workers := min(len(indices), maxConcurrentModelRequests)
+	for worker := range workers {
+		group.Go(func() {
+			for pos := worker; pos < len(indices); pos += workers {
+				if c.Request.Context().Err() != nil {
+					return
+				}
+				i := indices[pos]
+				single := *channel
+				if channel.Type == constant.ChannelTypeTaskPlugin {
+					single = *channelForEnabledKey(channel, i)
+				} else {
+					single.Key, single.Keys = keys[i], nil
+					single.ChannelInfo.IsMultiKey = false
+				}
+				ids, err := fetchChannelUpstreamModelIDs(&single)
+				result := keyModelResult{Index: i, Remark: channel.ChannelInfo.MultiKeyRemark[i], Models: ids}
+				if err != nil {
+					result.Error = sanitizeFetchModelsError(err, keys[i]).Error()
+					// 全失败时保留第一行的配置错误翻译键，不透传上游参数。
+					if pos == 0 {
+						firstMessage, _ = errors.AsType[*common.Message](err)
+					}
+				}
+				results[pos] = result
+			}
+		})
+	}
+	group.Wait()
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	successes := 0
+	same := true
+	var first []string
+	for _, result := range results {
+		if result.Error != "" {
+			continue
+		}
+		if successes == 0 {
+			first = result.Models
+		} else if len(first) != len(result.Models) || len(subtractModelNames(first, result.Models)) != 0 {
+			same = false
+		}
+		successes++
+	}
+	if successes == 0 {
+		if firstMessage != nil && len(firstMessage.Params) == 0 && firstMessage.Key == results[0].Error {
+			common.ApiError(c, firstMessage)
+		} else {
+			common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": results[0].Error})
+		}
+		return
+	}
+	if same && successes == len(results) {
+		common.ApiSuccess(c, first)
+		return
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": []string{}, "key_results": results})
+}
+
 func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 	if channel.Type == constant.ChannelTypeTaskPlugin {
 		plugin, ok := jsplugin.DefaultRegistry.Get(channel.GetSetting().TaskPluginKey)
@@ -385,13 +491,31 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		}
 		return normalizeModelNames(plugin.Meta.Models), nil
 	}
-	baseURL := constant.GetChannelBaseURL(channel.Type)
-	if channel.GetBaseURL() != "" {
-		baseURL = channel.GetBaseURL()
+	baseURL := strings.TrimSpace(channel.GetBaseURL())
+	if baseURL == "" {
+		baseURL = constant.GetChannelBaseURL(channel.Type)
+	}
+	baseURL = strings.TrimRight(baseURL, "/")
+	// 高级自定义路由允许独立的绝对 URL，编码套餐别名由对应适配器展开。
+	if channel.Type != constant.ChannelTypeAdvancedCustom {
+		if baseURL == "" {
+			return nil, common.NewMessage("Base URL is required for this channel type")
+		}
+		_, preset := constant.ChannelSpecialBases[baseURL]
+		if !preset || (channel.Type != constant.ChannelTypeZhipu_v4 && channel.Type != constant.ChannelTypeVolcEngine && channel.Type != constant.ChannelTypeMoonshot) {
+			u, err := url.Parse(baseURL)
+			if err != nil || u.Hostname() == "" || (u.Scheme != "http" && u.Scheme != "https") {
+				return nil, common.NewMessage("URL must start with http:// or https://")
+			}
+		}
 	}
 
 	if channel.Type == constant.ChannelTypeOllama {
-		key := strings.TrimSpace(strings.Split(channel.Key, "\n")[0])
+		key, _, keyErr := channel.GetNextEnabledKey()
+		if keyErr != nil {
+			return nil, keyErr
+		}
+		key = strings.TrimSpace(key)
 		models, err := ollama.FetchOllamaModels(baseURL, key)
 		if err != nil {
 			return nil, err

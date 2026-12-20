@@ -7,7 +7,9 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
@@ -98,12 +100,67 @@ func TestMultiKeySessionRouting(t *testing.T) {
 	}
 }
 
+func TestMultiKeyManualRequests(t *testing.T) {
+	rootID := setupChannelCreateTest(t)
+	var requests []string
+	var mu sync.Mutex
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		requests = append(requests, r.Header.Get("Authorization"))
+		mu.Unlock()
+		if r.URL.Path == "/v1/models" {
+			_, _ = w.Write([]byte(`{"data":[{"id":"test-model"}]}`))
+			return
+		}
+		assert.Equal(t, "/v1/chat/completions", r.URL.Path)
+		// 让连接测试走上游拒绝路径，验证实际选用的密钥且不产生后台成功写入。
+		http.Error(w, fmt.Sprintf(`{"error":{"message":"rejected %s"}}`, r.Header.Get("Authorization")), http.StatusUnauthorized)
+	}))
+	defer upstream.Close()
+	ch := &model.Channel{
+		Name: t.Name(), Type: constant.ChannelTypeOpenAI, Models: "gpt-4o-mini", Group: "default",
+		BaseURL: &upstream.URL, Key: "primary\nstopped\nbackup", Status: common.ChannelStatusEnabled,
+		ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 3, MultiKeyMode: constant.MultiKeyModePolling,
+			MultiKeyWeight: map[int]int{0: 3}, MultiKeyStatusList: map[int]int{1: common.ChannelStatusManuallyDisabled}},
+	}
+	require.NoError(t, ch.Insert())
+	t.Cleanup(func() { require.NoError(t, ch.Delete()); model.InitChannelCache() })
+	request := func(handler gin.HandlerFunc, query string, want ...string) {
+		t.Helper()
+		recorder := httptest.NewRecorder()
+		ctx, _ := gin.CreateTestContext(recorder)
+		ctx.Params = gin.Params{{Key: "id", Value: strconv.Itoa(ch.Id)}}
+		ctx.Set("id", rootID)
+		ctx.Request = httptest.NewRequest(http.MethodGet, "/?"+query, nil)
+		handler(ctx)
+		mu.Lock()
+		defer mu.Unlock()
+		assert.ElementsMatch(t, want, requests, recorder.Body.String())
+		requests = nil
+		assert.NotContains(t, recorder.Body.String(), "primary")
+		assert.NotContains(t, recorder.Body.String(), "backup")
+	}
+	request(FetchUpstreamModels, "", "Bearer primary", "Bearer backup")
+	request(TestChannel, "key_index=0", "Bearer primary")
+	request(TestChannel, "key_index=2", "Bearer backup")
+	for _, value := range []string{"1", "3", "-1", "", "invalid"} {
+		request(TestChannel, "key_index="+value)
+	}
+	ch.ChannelInfo.MultiKeyStatusList[0] = common.ChannelStatusManuallyDisabled
+	require.NoError(t, model.DB.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+	request(TestChannel, "", "Bearer backup")
+	ch.ChannelInfo.MultiKeyStatusList[2] = common.ChannelStatusManuallyDisabled
+	require.NoError(t, model.DB.Model(ch).Update("channel_info", ch.ChannelInfo).Error)
+	request(TestChannel, "")
+	request(FetchUpstreamModels, "")
+}
+
 func TestMultiKeyMetadata(t *testing.T) {
 	rootID := setupChannelCreateTest(t)
 	create := func(info model.ChannelInfo, success bool) int {
 		t.Helper()
 		body, err := common.Marshal(AddChannelRequest{Mode: "multi_to_single", MultiKeyMode: constant.MultiKeyModePolling, Channel: &model.Channel{
-			Name: t.Name(), Type: 1, Models: "test-model", Group: "default", Key: "one\n\ntwo\ntwo", ChannelInfo: info,
+			Name: t.Name(), Type: 1, Models: "test-model", Group: "default", Key: "one\n  \r\ntwo\ntwo", ChannelInfo: info,
 		}})
 		require.NoError(t, err)
 		response := postAddChannel(t, rootID, common.RoleRootUser, string(body))
@@ -148,9 +205,28 @@ func TestMultiKeyMetadata(t *testing.T) {
 	}
 	keys := manage("get_key_status", nil, nil, true)
 	require.Len(t, keys, 3)
+	assert.Empty(t, keys[0].KeyPreview)
 	assert.Equal(t, 1, keys[0].Weight)
 	assert.Equal(t, 3, keys[1].Weight)
 	assert.Equal(t, 8, keys[1].MaxConcurrency)
+	assert.Equal(t, "备用", keys[2].Remark)
+	patch := func(role int, limit int, success bool) {
+		t.Helper()
+		body := fmt.Sprintf(`{"id":%d,"multi_key_metadata":[{"index":0,"weight":9,"remark":" Main ","max_concurrency":3},{"index":2,"max_concurrency":%d}]}`, id, limit)
+		response := putUpdateChannel(t, rootID, role, body)
+		var result struct{ Success bool }
+		require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+		require.Equal(t, success, result.Success, response.Body.String())
+	}
+	patch(common.RoleCommonUser, 3, false)
+	patch(common.RoleRootUser, -1, false)
+	assert.Equal(t, 1, manage("get_key_status", nil, nil, true)[0].Weight)
+	patch(common.RoleRootUser, 3, true)
+	keys = manage("get_key_status", nil, nil, true)
+	assert.Equal(t, 9, keys[0].Weight)
+	assert.Equal(t, "Main", keys[0].Remark)
+	assert.Equal(t, 3, keys[0].MaxConcurrency)
+	assert.Equal(t, 3, keys[1].Weight)
 	assert.Equal(t, "备用", keys[2].Remark)
 	manage("update_key_metadata", common.GetPointer(0), nil, false)
 	manage("update_key_metadata", nil, common.GetPointer(strings.Repeat("注", 256)), false)
@@ -173,6 +249,16 @@ func TestMultiKeyMetadata(t *testing.T) {
 	assert.Equal(t, 3, keys[1].MaxConcurrency)
 	assert.Equal(t, "备用", keys[1].Remark)
 	assert.Equal(t, common.ChannelStatusEnabled, keys[1].Status)
+	body := fmt.Sprintf(`{"id":%d,"key_mode":"replace","key":" two \r\n \n one "}`, id)
+	response := putUpdateChannel(t, rootID, common.RoleRootUser, body)
+	var result struct{ Success bool }
+	require.NoError(t, common.Unmarshal(response.Body.Bytes(), &result))
+	require.True(t, result.Success, response.Body.String())
+	keys = manage("get_key_status", nil, nil, true)
+	require.Len(t, keys, 2)
+	assert.Equal(t, "备用", keys[0].Remark)
+	assert.Equal(t, "Main", keys[1].Remark)
+	assert.Equal(t, 9, keys[1].Weight)
 }
 
 func TestMultiKeyEnableRestoresOnlyExhaustedChannels(t *testing.T) {

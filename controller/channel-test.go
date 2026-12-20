@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -478,7 +479,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 				testModel,
 				endpointType,
 				httpResp.StatusCode,
-				err,
+				sanitizeFetchModelsError(err, info.ApiKey),
 			))
 			return testResult{
 				context:     c,
@@ -871,19 +872,30 @@ func TestChannel(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	channel, err := model.CacheGetChannel(channelId)
+	// 手动测试需要最新启停状态，且不得修改共享缓存或正式流量的轮询游标。
+	channel, err := model.GetChannelById(channelId, true)
 	if err != nil {
-		channel, err = model.GetChannelById(channelId, true)
-		if err != nil {
-			common.ApiError(c, err)
+		common.ApiError(c, err)
+		return
+	}
+	if raw, specified := c.GetQuery("key_index"); specified {
+		index, err := strconv.Atoi(raw)
+		if err != nil || !channel.ChannelInfo.IsMultiKey || index < 0 || index >= len(channel.GetKeys()) {
+			common.ApiErrorT(c, "Key index out of range")
 			return
 		}
+		if !slices.Contains(channel.EnabledKeyIndices(), index) {
+			common.ApiErrorT(c, "Key disabled")
+			return
+		}
+		channel = channelForEnabledKey(channel, index)
+	} else if channel.ChannelInfo.IsMultiKey {
+		if len(channel.EnabledKeyIndices()) == 0 {
+			common.ApiErrorT(c, "No enabled keys")
+			return
+		}
+		channel.ChannelInfo.MultiKeyMode = constant.MultiKeyModeRandom
 	}
-	//defer func() {
-	//	if channel.ChannelInfo.IsMultiKey {
-	//		go func() { _ = channel.SaveChannelInfo() }()
-	//	}
-	//}()
 	testModel := c.Query("model")
 	endpointType := c.Query("endpoint_type")
 	isStream, _ := strconv.ParseBool(c.Query("stream"))
@@ -898,10 +910,15 @@ func TestChannel(c *gin.Context) {
 		requestCtx = c.Request.Context()
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
+	// 上游可能在错误详情里回显认证头，手动测试不得绕过查看密钥验证。
+	var testKey string
+	if result.context != nil {
+		testKey = common.GetContextKeyString(result.context, constant.ContextKeyChannelKey)
+	}
 	if result.localErr != nil {
 		resp := gin.H{
 			"success": false,
-			"message": common.PublicError(result.localErr).Error(),
+			"message": sanitizeFetchModelsError(result.localErr, testKey).Error(),
 			"time":    0.0,
 		}
 		if result.newAPIError != nil {
@@ -917,7 +934,7 @@ func TestChannel(c *gin.Context) {
 	if result.newAPIError != nil {
 		c.JSON(http.StatusOK, gin.H{
 			"success":    false,
-			"message":    common.PublicError(result.newAPIError).Error(),
+			"message":    sanitizeFetchModelsError(result.newAPIError, testKey).Error(),
 			"time":       consumedTime,
 			"error_code": result.newAPIError.GetErrorCode(),
 		})

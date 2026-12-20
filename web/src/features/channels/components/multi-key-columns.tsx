@@ -32,6 +32,12 @@ export function multiKeyColumns<
 ): StaticDataTableColumn<T>[] {
   const fields = [
     {
+      id: 'remark',
+      header: t('Remark'),
+      label: t('Key remark'),
+      props: { type: 'text', maxLength: 255 },
+    },
+    {
       id: 'weight',
       header: t('Weight'),
       label: t('Key weight'),
@@ -42,12 +48,6 @@ export function multiKeyColumns<
       header: t('Maximum concurrency'),
       label: t('Maximum concurrency'),
       props: { type: 'number', min: 0, title: t('0 means unlimited') },
-    },
-    {
-      id: 'remark',
-      header: t('Remark'),
-      label: t('Key remark'),
-      props: { type: 'text', maxLength: 255 },
     },
   ] as const
   return [

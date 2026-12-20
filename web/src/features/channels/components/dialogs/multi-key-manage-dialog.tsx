@@ -158,7 +158,8 @@ export function MultiKeyManageDialog({
   const loadKeyStatus = async (
     page: number = currentPage,
     size: number = pageSize,
-    status: number | null = statusFilter
+    status: number | null = statusFilter,
+    keepDrafts = false
   ) => {
     if (!currentRow) return
 
@@ -173,8 +174,15 @@ export function MultiKeyManageDialog({
 
       if (response.success && response.data) {
         const responseKeys = response.data.keys || []
+        // 启停不改变行号，保留当前页尚未保存的编辑。删除会重排下标。
+        const drafts = new Map(
+          keepDrafts ? keys.map((key) => [key.index, key.draft]) : []
+        )
         setKeys(
-          responseKeys.map((key) => ({ ...key, draft: keyMetadataDraft(key) }))
+          responseKeys.map((key) => ({
+            ...key,
+            draft: drafts.get(key.index) ?? keyMetadataDraft(key),
+          }))
         )
         setTotal(response.data.total || 0)
         setCurrentPage(response.data.page || 1)
@@ -223,6 +231,9 @@ export function MultiKeyManageDialog({
         )
         void queryClient.invalidateQueries({
           queryKey: channelsQueryKeys.lists(),
+        })
+        void queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.detail(currentRow.id),
         })
       } else {
         handleServerError(response, t('Operation failed'))
@@ -282,7 +293,7 @@ export function MultiKeyManageDialog({
         queryClient.invalidateQueries({ queryKey: channelsQueryKeys.lists() })
         // A plugin channel's edit drawer lists the same lines beside this dialog.
         queryClient.invalidateQueries({
-          queryKey: channelsQueryKeys.pluginCredentials(currentRow.id),
+          queryKey: channelsQueryKeys.detail(currentRow.id),
         })
 
         // Reload data - reset to page 1 for bulk actions
@@ -291,7 +302,7 @@ export function MultiKeyManageDialog({
           setCurrentPage(1)
           loadKeyStatus(1, pageSize)
         } else {
-          loadKeyStatus(currentPage, pageSize)
+          loadKeyStatus(currentPage, pageSize, statusFilter, type !== 'delete')
         }
       } else {
         handleServerError(response, t('Operation failed'))

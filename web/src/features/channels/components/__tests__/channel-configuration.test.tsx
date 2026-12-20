@@ -2395,6 +2395,193 @@ test.each([
   }
 )
 
+test('editing saved keys keeps secrets hidden and submits only the changed row, even after toggling', async () => {
+  editingChannel.channel_info = {
+    ...editingChannel.channel_info,
+    is_multi_key: true,
+    multi_key_size: 2,
+    multi_key_weight: { 0: 4 },
+    multi_key_remark: { 0: 'Main', 1: 'Backup' },
+    multi_key_max_concurrency: { 1: 8 },
+    multi_key_status_list: { 1: 2 },
+  }
+  const post = vi.spyOn(api, 'post').mockImplementation(async () => {
+    editingChannel = {
+      ...editingChannel,
+      channel_info: {
+        ...editingChannel.channel_info,
+        multi_key_status_list: {},
+      },
+    }
+    return { data: { success: true } }
+  })
+  const put = vi
+    .spyOn(api, 'put')
+    .mockResolvedValue({ data: { success: true } })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  const first = within(screen.getByRole('row', { name: /#1/ }))
+  expect(first.getByLabelText('Key weight')).toHaveValue(4)
+  expect(first.getByLabelText('Key remark')).toHaveValue('Main')
+  expect(first.getByPlaceholderText('Hidden — verify to reveal')).toHaveValue(
+    ''
+  )
+  expect(screen.getByRole('button', { name: 'Reveal key' })).toBeEnabled()
+  const second = within(screen.getByRole('row', { name: /#2/ }))
+  expect(second.getByLabelText('Maximum concurrency')).toHaveValue(8)
+  fireEvent.change(first.getByLabelText('Key weight'), {
+    target: { value: '9' },
+  })
+  fireEvent.change(first.getByLabelText('Key remark'), {
+    target: { value: ' Primary ' },
+  })
+  fireEvent.change(first.getByLabelText('Maximum concurrency'), {
+    target: { value: '3' },
+  })
+  await user.click(second.getByRole('switch'))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/channel/multi_key/manage',
+      {
+        channel_id: 42,
+        key_index: 1,
+        action: 'enable_key',
+      },
+      expect.anything()
+    )
+  )
+  await waitFor(() =>
+    expect(
+      within(screen.getByRole('row', { name: /#2/ })).getByRole('switch')
+    ).toBeChecked()
+  )
+  await user.click(screen.getByRole('button', { name: 'Update Channel' }))
+  await waitFor(() => expect(put).toHaveBeenCalled())
+  expect(put.mock.calls[0]?.[1]).toMatchObject({
+    multi_key_metadata: [
+      { index: 0, remark: 'Primary', weight: 9, max_concurrency: 3 },
+    ],
+  })
+  expect(put.mock.calls[0]?.[1]).not.toHaveProperty('key')
+})
+
+test('saved key values are only revealed after verification and can be hidden again', async () => {
+  editingChannel.channel_info = {
+    ...editingChannel.channel_info,
+    is_multi_key: true,
+    multi_key_size: 2,
+  }
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  vi.mocked(api.get).mockResolvedValueOnce({
+    data: {
+      success: true,
+      data: {
+        scope: 'channel.key.read',
+        methods: [{ method: '2fa', available: true }],
+        oauth_providers: [],
+        password_encryption_enabled: false,
+      },
+    },
+  })
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/verify') {
+      return {
+        data: {
+          success: true,
+          data: {
+            scope: 'channel.key.read',
+            method: '2fa',
+            proof_token: 'test-proof',
+            expires_at: Math.floor(Date.now() / 1000) + 60,
+          },
+        },
+      }
+    }
+    if (url === '/api/channel/42/key') {
+      return {
+        data: { success: true, data: { key: 'first-value\nsecond-value' } },
+      }
+    }
+    throw new Error(String(url))
+  })
+  await user.click(screen.getByRole('button', { name: 'Reveal key' }))
+  const code = await screen.findByLabelText('Authenticator code or backup code')
+  expect(post).not.toHaveBeenCalled()
+  await user.type(code, '123456')
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  await screen.findByDisplayValue('first-value')
+  expect(screen.getByLabelText('API Key #2')).toHaveValue('second-value')
+  expect(screen.getByLabelText('API Key *')).toHaveValue('')
+  await user.click(screen.getByRole('button', { name: 'Hide' }))
+  expect(screen.getByLabelText('API Key #1')).toHaveValue('')
+  expect(screen.getByLabelText('API Key #2')).toHaveValue('')
+  expect(post.mock.calls.map(([url]) => url)).toEqual([
+    '/api/verify',
+    '/api/channel/42/key',
+  ])
+})
+
+test('multi-key discovery requires a choice before filling a different model list', async () => {
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: {
+      success: true,
+      data: [],
+      key_results: [
+        { index: 0, models: ['first-only'] },
+        { index: 1, remark: 'Backup', models: ['second-only'] },
+        { index: 2, error: 'status code: 401' },
+      ],
+    },
+  })
+  const user = userEvent.setup()
+  render(<ConfigurationHarness />)
+  await user.click(await screen.findByRole('option', { name: /^VolcEngine / }))
+  await user.click(screen.getByRole('combobox', { name: 'Add Mode' }))
+  await user.click(screen.getByRole('option', { name: /Multi-Key Mode/ }))
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'one\ntwo\nthree' },
+  })
+  expect(
+    screen.queryByText(/Model discovery uses the first key/)
+  ).not.toBeInTheDocument()
+  fireEvent.change(
+    within(screen.getByRole('row', { name: /#2/ })).getByLabelText(
+      'Key remark'
+    ),
+    { target: { value: 'Backup' } }
+  )
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({
+      multi_key: true,
+      multi_key_remark: expect.objectContaining({ 1: 'Backup' }),
+    }),
+    expect.anything()
+  )
+  expect(await screen.findByText(/status code: 401/)).toBeVisible()
+  expect(screen.getByRole('button', { name: /#3/ })).toBeDisabled()
+  await user.click(screen.getByRole('button', { name: 'Cancel' }))
+  expect(
+    screen.queryByRole('checkbox', { name: 'second-only' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  await screen.findByText(/status code: 401/)
+  expect(
+    screen.queryByRole('checkbox', { name: 'first-only' })
+  ).not.toBeInTheDocument()
+  await user.click(screen.getByRole('button', { name: /Backup/ }))
+  expect(
+    await screen.findByRole('checkbox', { name: 'second-only' })
+  ).toBeVisible()
+  expect(
+    screen.queryByRole('checkbox', { name: 'first-only' })
+  ).not.toBeInTheDocument()
+})
+
 test('single-key editing omits the multi-key strategy control and update field', async () => {
   const put = vi
     .spyOn(api, 'put')

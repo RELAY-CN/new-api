@@ -20,7 +20,23 @@ import {
   MULTI_KEY_STATUS_CONFIG,
   MULTI_KEY_CONFIRM_MESSAGES,
 } from '../constants'
-import type { KeyStatus, MultiKeyConfirmAction } from '../types'
+import type { ChannelInfo, KeyStatus, MultiKeyConfirmAction } from '../types'
+
+// 渠道详情只含配置，状态表中未记录的行默认启用。始终保留服务端下标。
+export function savedKeyRows(info?: ChannelInfo): KeyStatus[] {
+  if (!info?.is_multi_key) return []
+  return Array.from({ length: info.multi_key_size }, (_, index) => ({
+    index,
+    status: info.multi_key_status_list?.[index] ?? 1,
+    weight: info.multi_key_weight?.[index],
+    remark: info.multi_key_remark?.[index],
+    max_concurrency: info.multi_key_max_concurrency?.[index],
+  }))
+}
+
+export function keyLabel(row: { index: number; remark?: string }) {
+  return [`#${row.index + 1}`, row.remark].filter(Boolean).join(' ')
+}
 
 export function keyMetadataDraft(key?: KeyStatus) {
   return {

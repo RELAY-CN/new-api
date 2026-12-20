@@ -257,10 +257,18 @@ export interface ChannelBalanceResponse {
   raw_response?: string
 }
 
+export interface KeyModelResult {
+  index: number
+  remark?: string
+  models: string[] | null
+  error?: string
+}
+
 export interface FetchModelsResponse {
   success: boolean
   message?: string
   data?: string[]
+  key_results?: KeyModelResult[]
 }
 
 export interface CopyChannelResponse {

@@ -372,17 +372,7 @@ func FetchUpstreamModels(c *gin.Context) {
 		return
 	}
 
-	ids, err := fetchChannelUpstreamModelIDs(channel)
-	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
-		return
-	}
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    ids,
-	})
+	respondWithChannelModels(c, channel)
 }
 
 func FixChannelsAbilities(c *gin.Context) {
@@ -885,16 +875,7 @@ func AddChannel(c *gin.Context) {
 			addChannelRequest.Channel.Key = strings.Join(array, "\n")
 			inputIndices = indices
 		} else {
-			cleanKeys := make([]string, 0)
-			for i, key := range strings.Split(addChannelRequest.Channel.Key, "\n") {
-				if key == "" {
-					continue
-				}
-				key = strings.TrimSpace(key)
-				cleanKeys = append(cleanKeys, key)
-				inputIndices = append(inputIndices, i)
-			}
-			addChannelRequest.Channel.Key = strings.Join(cleanKeys, "\n")
+			addChannelRequest.Channel.Key, inputIndices = cleanMultiKeyLines(addChannelRequest.Channel.Key)
 		}
 		// 前端按原始行号提交，空行被过滤后仍要对应到同一个账号。
 		for i, weight := range submittedInfo.MultiKeyWeight {
@@ -1232,10 +1213,19 @@ func DeleteChannelBatch(c *gin.Context) {
 	return
 }
 
+// 编辑时只提交改过的配置，状态和轮询游标始终取锁内的最新值。
+type keyMetadataChange struct {
+	Index          *int    `json:"index"`
+	Weight         *int    `json:"weight"`
+	Remark         *string `json:"remark"`
+	MaxConcurrency *int    `json:"max_concurrency"`
+}
+
 type PatchChannel struct {
 	model.Channel
-	MultiKeyMode *string `json:"multi_key_mode"`
-	KeyMode      *string `json:"key_mode"` // 多key模式下密钥覆盖或者追加
+	MultiKeyMetadata []keyMetadataChange `json:"multi_key_metadata,omitempty"`
+	MultiKeyMode     *string             `json:"multi_key_mode"`
+	KeyMode          *string             `json:"key_mode"` // 多key模式下密钥覆盖或者追加
 }
 
 type ChannelStatusRequest struct {
@@ -1315,12 +1305,18 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	// 批量编辑沿用单条密钥管理的操作权限和敏感写权限。
+	if (channelHasSensitiveChanges(&channel, originChannel, requestData) &&
+		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)) ||
+		(len(channel.MultiKeyMetadata) > 0 && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelOperate)) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return
 	}
 
+	// 逐行替换与创建使用相同的清理规则，避免空行被当成可用账号。Vertex 保留 JSON 格式。
+	if channel.ChannelInfo.IsMultiKey && channel.Key != "" && originChannel.Type != constant.ChannelTypeVertexAi {
+		channel.Key, _ = cleanMultiKeyLines(channel.Key)
+	}
 	// nextKey is the key the edit sets on a stored key: a submitted key replaces
 	// it, and an empty one keeps it.
 	nextKey := func(stored string) (string, error) { return channel.Key, nil }
@@ -1363,14 +1359,7 @@ func UpdateChannel(c *gin.Context) {
 					newKeys = []string{channel.Key}
 				}
 			} else {
-				// 普通渠道的处理
-				inputKeys := strings.SplitSeq(channel.Key, "\n")
-				for key := range inputKeys {
-					key = strings.TrimSpace(key)
-					if key != "" {
-						newKeys = append(newKeys, key)
-					}
-				}
+				newKeys = strings.Split(channel.Key, "\n")
 			}
 
 			seen := make(map[string]struct{}, len(existingKeys)+len(newKeys))
@@ -1450,8 +1439,22 @@ func UpdateChannel(c *gin.Context) {
 	// held, the lock a credential refresh also takes to write its result.
 	var keyBefore, keyAfter string
 	modeChanged := channel.MultiKeyMode != nil && *channel.MultiKeyMode != "" && constant.MultiKeyMode(*channel.MultiKeyMode) != originChannel.ChannelInfo.MultiKeyMode
-	if keyChanged || modeChanged {
+	if keyChanged || modeChanged || len(channel.MultiKeyMetadata) > 0 {
 		stored, err := model.UpdateChannelLocked(channel.Id, func(stored *model.Channel) error {
+			if len(channel.MultiKeyMetadata) > 0 {
+				if !stored.ChannelInfo.IsMultiKey || stored.Key != originChannel.Key {
+					return model.ErrChannelKeyChanged
+				}
+				size := len(stored.GetKeys())
+				for _, row := range channel.MultiKeyMetadata {
+					if row.Index == nil || *row.Index < 0 || *row.Index >= size {
+						return common.NewMessage("Key index out of range")
+					}
+					if err := setKeyMetadata(&stored.ChannelInfo, *row.Index, row.Weight, row.Remark, row.MaxConcurrency); err != nil {
+						return err
+					}
+				}
+			}
 			if modeChanged {
 				stored.ChannelInfo.MultiKeyMode = constant.MultiKeyMode(*channel.MultiKeyMode)
 			}
@@ -1507,6 +1510,9 @@ func UpdateChannel(c *gin.Context) {
 	}
 	if keyChanged {
 		changedFields = append(changedFields, "key")
+	}
+	if len(channel.MultiKeyMetadata) > 0 {
+		changedFields = append(changedFields, "multi_key_metadata")
 	}
 	updateAudit := map[string]any{
 		"id":             channel.Id,
@@ -1606,15 +1612,30 @@ func equalStringPtr(a, b *string) bool {
 	return *a == *b
 }
 
+// 跳过空白行，保留原行号以便创建和预览用相同的规则匹配备注。
+func cleanMultiKeyLines(raw string) (string, []int) {
+	var keys []string
+	var indices []int
+	for i, line := range strings.Split(raw, "\n") {
+		if key := strings.TrimSpace(line); key != "" {
+			keys = append(keys, key)
+			indices = append(indices, i)
+		}
+	}
+	return strings.Join(keys, "\n"), indices
+}
+
 type fetchModelsRequest struct {
-	ChannelID      int     `json:"channel_id"`
-	BaseURL        *string `json:"base_url"`
-	Type           int     `json:"type"`
-	Key            string  `json:"key"`
-	TaskPluginKey  string  `json:"task_plugin_key"`
-	AdvancedCustom *string `json:"advanced_custom"`
-	HeaderOverride *string `json:"header_override"`
-	Proxy          *string `json:"proxy"`
+	MultiKey       bool           `json:"multi_key"`
+	MultiKeyRemark map[int]string `json:"multi_key_remark"`
+	ChannelID      int            `json:"channel_id"`
+	BaseURL        *string        `json:"base_url"`
+	Type           int            `json:"type"`
+	Key            string         `json:"key"`
+	TaskPluginKey  string         `json:"task_plugin_key"`
+	AdvancedCustom *string        `json:"advanced_custom"`
+	HeaderOverride *string        `json:"header_override"`
+	Proxy          *string        `json:"proxy"`
 }
 
 func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
@@ -1629,13 +1650,9 @@ func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Chan
 		}
 		channel = savedChannel
 	} else {
-		key := strings.TrimSpace(req.Key)
-		if key != "" {
-			key = strings.Split(key, "\n")[0]
-		}
 		channel = &model.Channel{
 			Type: req.Type,
-			Key:  key,
+			Key:  req.Key,
 		}
 	}
 
@@ -1741,6 +1758,18 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
+	var info model.ChannelInfo
+	if req.ChannelID == 0 && req.MultiKey && req.Type != constant.ChannelTypeCodex {
+		var indices []int
+		req.Key, indices = cleanMultiKeyLines(req.Key)
+		info = model.ChannelInfo{IsMultiKey: true, MultiKeyRemark: req.MultiKeyRemark}
+		info.RetainMultiKeys(indices)
+	} else {
+		req.Key = strings.TrimSpace(req.Key)
+		if req.Type != constant.ChannelTypeCodex {
+			req.Key, _, _ = strings.Cut(req.Key, "\n")
+		}
+	}
 	var channel *model.Channel
 	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
 		var err error
@@ -1758,13 +1787,9 @@ func FetchModels(c *gin.Context) {
 			baseURL = constant.GetChannelBaseURL(req.Type)
 		}
 
-		key := strings.TrimSpace(req.Key)
-		if req.Type != constant.ChannelTypeCodex {
-			key = strings.Split(key, "\n")[0]
-		}
 		channel = &model.Channel{
 			Type:    req.Type,
-			Key:     key,
+			Key:     req.Key,
 			BaseURL: &baseURL,
 		}
 		if req.Type == constant.ChannelTypeTaskPlugin {
@@ -1775,16 +1800,10 @@ func FetchModels(c *gin.Context) {
 		}
 	}
 
-	models, err := fetchChannelUpstreamModelIDs(channel)
-	if err != nil {
-		common.ApiErrorT(c, "Failed to fetch models: {{error}}", map[string]any{"error": err.Error()})
-		return
+	if info.IsMultiKey {
+		channel.ChannelInfo = info
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    models,
-	})
+	respondWithChannelModels(c, channel)
 }
 
 func BatchSetChannelTag(c *gin.Context) {
@@ -1952,10 +1971,13 @@ type KeyStatus struct {
 	MaxConcurrency int    `json:"max_concurrency"`
 	DisabledTime   int64  `json:"disabled_time,omitempty"`
 	Reason         string `json:"reason,omitempty"`
-	KeyPreview     string `json:"key_preview"` // first 10 chars of key for identification
+	KeyPreview     string `json:"key_preview"` // 仅允许插件提供的非敏感标签
 }
 
 func setKeyMetadata(info *model.ChannelInfo, index int, weight *int, remark *string, limit *int) error {
+	if weight == nil && remark == nil && limit == nil {
+		return common.NewMessage("Invalid parameters")
+	}
 	if weight != nil {
 		if *weight < 1 || *weight > model.MaxMultiKeyWeight {
 			return common.NewMessage("Key weight must be between 1 and 1000000")
@@ -2077,13 +2099,8 @@ func ManageMultiKeys(c *gin.Context) {
 				}
 			}
 
-			// Create key preview (first 10 chars); a plugin credential shows its label.
-			keyPreview := key
-			if preview, ok := service.PluginCredentialPreview(key); ok {
-				keyPreview = preview
-			} else if len(key) > 10 {
-				keyPreview = key[:10] + "..."
-			}
+			// 未通过查看密钥验证的状态请求不能返回任何密钥片段。
+			keyPreview, _ := service.PluginCredentialPreview(key)
 
 			allKeyStatusList = append(allKeyStatusList, KeyStatus{
 				Index:          i,
@@ -2148,10 +2165,6 @@ func ManageMultiKeys(c *gin.Context) {
 	case "update_key_metadata":
 		if request.KeyIndex == nil {
 			common.ApiErrorT(c, "No key index specified")
-			return
-		}
-		if request.Weight == nil && request.Remark == nil && request.MaxConcurrency == nil {
-			common.ApiErrorT(c, "Invalid parameters")
 			return
 		}
 		keyIndex := *request.KeyIndex

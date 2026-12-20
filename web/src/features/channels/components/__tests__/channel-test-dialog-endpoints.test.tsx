@@ -116,6 +116,49 @@ test('a plugin channel offers only the endpoints its plugin relays', async () =>
   ])
 })
 
+test('manual and batch tests use Auto by default and preserve key index zero when selected by remark', async () => {
+  const row = channel(1)
+  row.channel_info = {
+    ...row.channel_info,
+    is_multi_key: true,
+    multi_key_size: 3,
+    multi_key_remark: { 0: 'Primary', 1: 'Stopped' },
+    multi_key_status_list: { 1: 2 },
+  }
+  const get = vi
+    .mocked(api.get)
+    .mockResolvedValue({ data: { success: true, time: 1 } })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={row} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Test Connection' })
+  )
+  expect(get).toHaveBeenCalledWith(
+    '/api/channel/test/9',
+    expect.objectContaining({ params: { model: 'model-a' } })
+  )
+  const select = screen.getByRole('combobox', { name: 'API Key' })
+  await user.click(select)
+  expect(
+    screen.queryByRole('option', { name: /Stopped/ })
+  ).not.toBeInTheDocument()
+  expect(screen.getByRole('option', { name: /#3/ })).toBeVisible()
+  await user.click(screen.getByRole('option', { name: /Primary/ }))
+  await user.click(screen.getByRole('button', { name: 'Test all 1 models' }))
+  await vi.waitFor(() =>
+    expect(get).toHaveBeenCalledWith(
+      '/api/channel/test/9',
+      expect.objectContaining({ params: { model: 'model-a', key_index: 0 } })
+    )
+  )
+})
+
 test('a built-in channel offers every endpoint', async () => {
   render(
     <QueryClientProvider client={new QueryClient()}>
