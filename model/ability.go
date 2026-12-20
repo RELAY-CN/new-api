@@ -49,6 +49,58 @@ func GetGroupEnabledModels(group string) []string {
 	return models
 }
 
+// FilterModelsByClientProtocol 只使用当前分组的启用渠道。跨组汇总的端点会让同名模型串到其他协议。
+func FilterModelsByClientProtocol(names, groups []string, protocol constant.EndpointType) ([]string, error) {
+	if len(groups) == 0 || len(names) == 0 {
+		return []string{}, nil
+	}
+	var abilities []AbilityWithChannel
+	err := DB.Table("abilities").
+		Select("abilities."+commonGroupCol+", abilities.model, abilities.channel_id, channels.type AS channel_type").
+		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("abilities."+commonGroupCol+" IN ? AND abilities.enabled = ? AND channels.status = ?", groups, true, common.ChannelStatusEnabled).
+		Scan(&abilities).Error
+	if err != nil {
+		return nil, err
+	}
+	configs := loadPricingAdvancedCustomConfigs(abilities)
+	allowed := make(map[string]bool)
+	for _, a := range abilities {
+		if allowed[a.Model] || !slices.Contains(groups, a.Group) {
+			continue
+		}
+		// 自定义入口必须匹配实际路由，缺少配置时不能按默认 OpenAI 端点展示。
+		if pricingUsesRelayRoutes(a.ChannelType) {
+			allowed[a.Model] = supportsClientProtocol(configs[a.ChannelId].SupportedEndpointTypesForModel(a.Model), protocol)
+			continue
+		}
+		// 原生渠道的通用转换能力不代表提供 OpenAI 原生模型。
+		switch a.ChannelType {
+		case constant.ChannelTypeAnthropic, constant.ChannelTypeAws:
+			allowed[a.Model] = protocol == constant.EndpointTypeAnthropic
+		case constant.ChannelTypeGemini, constant.ChannelTypeVertexAi:
+			allowed[a.Model] = protocol == constant.EndpointTypeGemini
+		default:
+			allowed[a.Model] = supportsClientProtocol(common.GetEndpointTypesByChannelType(a.ChannelType, a.Model), protocol)
+		}
+	}
+	return slices.DeleteFunc(names, func(name string) bool { return !allowed[name] }), nil
+}
+
+func supportsClientProtocol(endpoints []constant.EndpointType, protocol constant.EndpointType) bool {
+	if protocol != constant.EndpointTypeOpenAI {
+		return slices.Contains(endpoints, protocol)
+	}
+	for _, endpoint := range endpoints {
+		switch endpoint {
+		case constant.EndpointTypeOpenAI, constant.EndpointTypeOpenAIResponse, constant.EndpointTypeOpenAIResponseCompact,
+			constant.EndpointTypeOpenAIAlphaSearch, constant.EndpointTypeOpenAIVideo, constant.EndpointTypeImageGeneration, constant.EndpointTypeEmbeddings:
+			return true
+		}
+	}
+	return false
+}
+
 // PluginReadChannels retains the channel and group behind each visible
 // model. A model name alone cannot establish which plugin or project owns it.
 func PluginReadChannels(ctx context.Context, groups []string, pinnedID int) ([]Channel, map[int][]Ability, error) {

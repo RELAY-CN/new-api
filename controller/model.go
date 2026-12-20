@@ -285,6 +285,17 @@ func ListModels(c *gin.Context, modelType int) {
 		userModelNames = append(userModelNames, modelName)
 	}
 
+	protocol, _ := common.GetContextKeyType[constant.EndpointType](c, constant.ContextKeyTokenClientProtocol)
+	if protocol == "" {
+		protocol = constant.EndpointTypeOpenAI
+	}
+	userModelNames, err = model.FilterModelsByClientProtocol(userModelNames, ownerGroups, protocol)
+	if err != nil {
+		common.SysError(common.LogText("Failed to load models: %v", err))
+		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
+		return
+	}
+
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
 		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)

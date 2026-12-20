@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
 import { afterEach, describe, expect, test, vi } from 'vitest'
 
 import type { ApiKey } from '../../types'
@@ -204,6 +205,38 @@ afterEach(() => {
   }
 })
 
+test('loads models for the selected client and group and saves the protocol', async () => {
+  const user = userEvent.setup()
+  const payloads: Array<Record<string, unknown>> = []
+  installApiFixtures(payloads)
+  const get = vi.spyOn(apiClient, 'get')
+  await renderCreateDrawer()
+  const protocol = screen.getByRole('combobox', { name: 'Client protocol' })
+  expect(protocol).toHaveTextContent('OpenAI Compatible')
+  for (const [label, value] of [
+    ['Anthropic', 'anthropic'],
+    ['Gemini (native)', 'gemini'],
+  ]) {
+    await user.click(protocol)
+    await user.click(await screen.findByRole('option', { name: label }))
+    await waitFor(() =>
+      expect(get).toHaveBeenCalledWith('/api/user/models', {
+        params: { group: 'auto', client_protocol: value },
+      })
+    )
+  }
+  selectComboboxOption(getControlByLabel('Group'), 'Standard access')
+  await waitFor(() =>
+    expect(get).toHaveBeenCalledWith('/api/user/models', {
+      params: { group: 'default', client_protocol: 'gemini' },
+    })
+  )
+  changeInput(getControlByLabel('Name'), 'native')
+  fireEvent.click(screen.getByRole('button', { name: 'Create' }))
+  await waitFor(() => expect(payloads).toHaveLength(1))
+  expect(payloads[0]).toMatchObject({ client_protocol: 'gemini' })
+})
+
 describe('API keys mutate drawer Auto group integration', () => {
   test('inherits the root Auto order and sends an empty override for every batch-created key', async () => {
     const createdPayloads: Array<Record<string, unknown>> = []
@@ -232,6 +265,7 @@ describe('API keys mutate drawer Auto group integration', () => {
     expect(createdPayloads.length).toBe(2)
     expect(createdPayloads[0]?.name).toBe('batch')
     for (const payload of createdPayloads) {
+      expect(payload.client_protocol).toBe('openai')
       expect(payload.group).toBe('auto')
       expect(payload.auto_groups).toEqual([])
       expect(payload.cross_group_retry).toBe(true)
@@ -288,6 +322,7 @@ describe('API key expiry across editing sessions', () => {
       const first: ApiKey = {
         id: 1,
         name: 'expiring',
+        client_protocol: 'anthropic',
         key: '',
         status: 1,
         remain_quota: 0,
@@ -304,7 +339,13 @@ describe('API key expiry across editing sessions', () => {
         allow_ips: '',
         allow_user_quota_query: true,
       }
-      const second = { ...first, id: 2, name: 'non-expiring', expired_time: -1 }
+      const second = {
+        ...first,
+        id: 2,
+        name: 'non-expiring',
+        expired_time: -1,
+        client_protocol: undefined,
+      }
       let resolveDetail!: (value: { data: unknown }) => void
       const detail = new Promise<{ data: unknown }>((resolve) => {
         resolveDetail = resolve
@@ -349,6 +390,7 @@ describe('API key expiry across editing sessions', () => {
         await waitFor(() => expect(put).toHaveBeenCalled())
         expect(put.mock.calls[0][1]).toMatchObject({
           id: 1,
+          client_protocol: 'anthropic',
           expired_time: 2000000000,
         })
       } else {
@@ -376,7 +418,11 @@ describe('API key expiry across editing sessions', () => {
       await waitFor(() =>
         expect(put).toHaveBeenLastCalledWith(
           '/api/token/',
-          expect.objectContaining({ id: 2, expired_time: -1 })
+          expect.objectContaining({
+            id: 2,
+            expired_time: -1,
+            client_protocol: 'openai',
+          })
         )
       )
     }

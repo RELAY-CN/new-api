@@ -22,9 +22,12 @@ import { z } from 'zod'
 // API Key Schema & Types
 // ============================================================================
 
+export const clientProtocolSchema = z.enum(['openai', 'anthropic', 'gemini'])
+
 export const apiKeySchema = z.object({
   id: z.number(),
   name: z.string(),
+  client_protocol: clientProtocolSchema.optional(),
   key: z.string(),
   status: z.number(), // 1: enabled, 2: disabled, 3: expired, 4: exhausted
   remain_quota: z.number(),
@@ -86,6 +89,7 @@ export interface SearchApiKeysParams {
 
 export interface ApiKeyFormData {
   name: string
+  client_protocol: z.infer<typeof clientProtocolSchema>
   remain_quota: number
   expired_time: number
   unlimited_quota: boolean

@@ -44,6 +44,10 @@ type tokenResponse struct {
 	AutoGroups []string `json:"auto_groups"`
 }
 
+func validClientProtocol(protocol constant.EndpointType) bool {
+	return protocol == constant.EndpointTypeOpenAI || protocol == constant.EndpointTypeAnthropic || protocol == constant.EndpointTypeGemini
+}
+
 func maxTokenQuota() int {
 	quota, err := common.WalletQuotaFromDecimalStrict(
 		decimal.NewFromInt(1_000_000_000).Mul(decimal.NewFromFloat(common.QuotaPerUnit)),
@@ -304,6 +308,10 @@ func AddToken(c *gin.Context) {
 		return
 	}
 	token := request.Token
+	if token.ClientProtocol != "" && !validClientProtocol(token.ClientProtocol) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	if len(token.Name) > 50 {
 		common.ApiErrorT(c, "Token name is too long")
 		return
@@ -356,6 +364,7 @@ func AddToken(c *gin.Context) {
 		ExpiredTime:        token.ExpiredTime,
 		RemainQuota:        token.RemainQuota,
 		UnlimitedQuota:     token.UnlimitedQuota,
+		ClientProtocol:     token.ClientProtocol,
 		ModelLimitsEnabled: token.ModelLimitsEnabled,
 		ModelLimits:        token.ModelLimits,
 		AllowIps:           token.AllowIps,
@@ -453,6 +462,14 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.ExpiredTime = token.ExpiredTime
 		cleanToken.RemainQuota = token.RemainQuota
 		cleanToken.UnlimitedQuota = token.UnlimitedQuota
+		// 旧客户端编辑密钥时不会提交协议，保留已经保存的选择。
+		if token.ClientProtocol != "" {
+			if !validClientProtocol(token.ClientProtocol) {
+				common.ApiErrorT(c, "Invalid parameters")
+				return
+			}
+			cleanToken.ClientProtocol = token.ClientProtocol
+		}
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
 		cleanToken.AllowIps = token.AllowIps
@@ -488,6 +505,7 @@ func UpdateToken(c *gin.Context) {
 			{"expired_time", previous.ExpiredTime != cleanToken.ExpiredTime},
 			{"remain_quota", previous.RemainQuota != cleanToken.RemainQuota},
 			{"unlimited_quota", previous.UnlimitedQuota != cleanToken.UnlimitedQuota},
+			{"client_protocol", previous.ClientProtocol != cleanToken.ClientProtocol},
 			{"model_limits_enabled", previous.ModelLimitsEnabled != cleanToken.ModelLimitsEnabled},
 			{"model_limits", previous.ModelLimits != cleanToken.ModelLimits},
 			{"allow_ips", (previous.AllowIps == nil) != (cleanToken.AllowIps == nil) ||

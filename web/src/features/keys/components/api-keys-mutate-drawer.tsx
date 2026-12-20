@@ -20,7 +20,7 @@ import { zodResolver } from '@hookform/resolvers/zod'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronDown, KeyRound, Settings2, WalletCards } from 'lucide-react'
 import { useEffect, useMemo, useState } from 'react'
-import { useForm, type SubmitErrorHandler } from 'react-hook-form'
+import { useForm, useWatch, type SubmitErrorHandler } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -51,6 +51,14 @@ import {
   FormMessage,
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import {
   Sheet,
   SheetClose,
@@ -114,18 +122,13 @@ export function ApiKeysMutateDrawer({
   const [isSubmitting, setIsSubmitting] = useState(false)
   const submitLabel = isUpdate ? t('Save changes') : t('Create')
   const [advancedOpen, setAdvancedOpen] = useState(false)
-  const [initializedTarget, setInitializedTarget] = useState<string | null>(
-    null
-  )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
-  // Fetch models
-  const { data: modelsData } = useQuery({
-    queryKey: ['user-models'],
-    queryFn: async () => requireServerSuccess(await getUserModels()),
-    enabled: open,
-    staleTime: 0,
-  })
+  const protocols = [
+    { value: 'openai', label: t('OpenAI (OpenAI Compatible)') },
+    { value: 'anthropic', label: t('Anthropic') },
+    { value: 'gemini', label: t('Gemini (native)') },
+  ]
 
   // Fetch groups
   const {
@@ -162,7 +165,6 @@ export function ApiKeysMutateDrawer({
     staleTime: 0,
   })
 
-  const models = modelsData?.data || []
   const groups = useMemo<ApiKeyGroupOption[]>(
     () =>
       Object.entries(groupsData?.data || {}).map(([key, info]) => ({
@@ -201,21 +203,41 @@ export function ApiKeysMutateDrawer({
     [t, maxAutoGroups]
   )
 
-  const form = useForm<ApiKeyFormValues>({
+  const form = useForm<ApiKeyFormValues & { formTarget?: string }>({
     resolver: zodResolver(schema),
     defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
   })
+  const [
+    selectedGroup,
+    protocol,
+    autoGroupsMode,
+    autoGroups,
+    selectedModels,
+    unlimitedQuota,
+  ] = useWatch({
+    control: form.control,
+    name: [
+      'group',
+      'client_protocol',
+      'auto_groups_mode',
+      'auto_groups',
+      'model_limits',
+      'unlimited_quota',
+    ],
+  })
 
-  // Load existing data when updating
+  // 只在首次打开或切换密钥时填充表单，避免数据刷新覆盖未保存的修改。
+  const target = currentRow ? `update:${currentRow.id}` : 'create'
+  const isFormInitialized = form.formState.defaultValues?.formTarget === target
   useEffect(() => {
     if (!open) {
       form.reset(
         getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
       )
-      setInitializedTarget(null)
       return
     }
     if (
+      isFormInitialized ||
       !groupsFetched ||
       groupsFetching ||
       !autoGroupsFetched ||
@@ -223,32 +245,29 @@ export function ApiKeysMutateDrawer({
     ) {
       return
     }
-    if (isUpdate && (!apiKeyFetched || apiKeyFetching)) return
+    if (
+      isUpdate &&
+      (!apiKeyFetched ||
+        apiKeyFetching ||
+        !apiKeyData?.success ||
+        !apiKeyData.data)
+    ) {
+      return
+    }
     if (!isUpdate && statusLoading) return
 
-    const target = isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
-    if (initializedTarget === target) return
-    if (isUpdate && currentRow) {
-      if (apiKeyData?.success && apiKeyData.data) {
-        form.reset(
-          transformApiKeyToFormDefaults(
+    const values =
+      isUpdate && apiKeyData?.data
+        ? transformApiKeyToFormDefaults(
             apiKeyData.data,
             availableAutoGroupNames,
             maxAutoGroups
           )
-        )
-        setInitializedTarget(target)
-      }
-    } else {
-      form.reset(
-        getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
-      )
-      setInitializedTarget(target)
-    }
+        : getApiKeyFormDefaultValues(defaultUseAutoGroup && backendHasAuto)
+    form.reset({ ...values, formTarget: target })
   }, [
     open,
     isUpdate,
-    currentRow,
     form,
     defaultUseAutoGroup,
     statusLoading,
@@ -262,13 +281,27 @@ export function ApiKeysMutateDrawer({
     apiKeyFetching,
     availableAutoGroupNames,
     maxAutoGroups,
-    initializedTarget,
+    isFormInitialized,
+    target,
   ])
 
-  const formTarget =
-    isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
-  const isFormInitialized = initializedTarget === formTarget
-  const selectedGroup = form.watch('group')
+  const customGroups =
+    selectedGroup === 'auto' && autoGroupsMode === 'custom'
+      ? autoGroups
+      : undefined
+  const { data: modelsData } = useQuery({
+    queryKey: ['user-models', selectedGroup, protocol, customGroups],
+    queryFn: async () =>
+      requireServerSuccess(
+        await getUserModels(selectedGroup, protocol, customGroups)
+      ),
+    enabled: open && isFormInitialized && customGroups?.length !== 0,
+    staleTime: 0,
+  })
+  const models = modelsData?.data ?? []
+  // 协议和分组切换时保留已有白名单，自动清空会变成允许所有模型。
+  const hasUnavailableModels =
+    modelsData?.success && selectedModels.some((name) => !models.includes(name))
 
   // Correct group after groups load: if the form value is not in available groups, fall back
   useEffect(() => {
@@ -368,8 +401,6 @@ export function ApiKeysMutateDrawer({
   const quotaPlaceholder = tokensOnly
     ? t('Enter quota in tokens')
     : t('Enter quota in {{currency}}', { currency: currencyLabel })
-  const autoGroupsMode = form.watch('auto_groups_mode')
-  const unlimitedQuota = form.watch('unlimited_quota')
 
   return (
     <Sheet open={open} onOpenChange={onOpenChange}>
@@ -389,7 +420,7 @@ export function ApiKeysMutateDrawer({
         <Form {...form}>
           <form
             id='api-key-form'
-            onSubmit={form.handleSubmit(onSubmit, onInvalid)}
+            onSubmit={(event) => form.handleSubmit(onSubmit, onInvalid)(event)}
             aria-busy={!isFormInitialized}
             inert={!isFormInitialized || isSubmitting ? true : undefined}
             className={sideDrawerFormClassName('gap-5')}
@@ -410,6 +441,46 @@ export function ApiKeysMutateDrawer({
                     <FormControl>
                       <Input {...field} placeholder={t('Enter a name')} />
                     </FormControl>
+                    <FormMessage />
+                  </FormItem>
+                )}
+              />
+
+              <FormField
+                control={form.control}
+                name='client_protocol'
+                render={({ field }) => (
+                  <FormItem>
+                    <FormLabel>{t('Client protocol')}</FormLabel>
+                    <Select
+                      items={protocols}
+                      value={field.value}
+                      onValueChange={field.onChange}
+                    >
+                      <FormControl>
+                        <SelectTrigger className='w-full'>
+                          <SelectValue />
+                        </SelectTrigger>
+                      </FormControl>
+                      <SelectContent>
+                        <SelectGroup>
+                          {protocols.map(({ value, label }) => (
+                            <SelectItem key={value} value={value}>
+                              {label}
+                            </SelectItem>
+                          ))}
+                        </SelectGroup>
+                      </SelectContent>
+                    </Select>
+                    <FormDescription>
+                      {hasUnavailableModels
+                        ? t(
+                            'Some selected models are unavailable for this protocol or group. Review Model Limits in Advanced Settings.'
+                          )
+                        : t(
+                            'This key lists models that support the selected protocol.'
+                          )}
+                    </FormDescription>
                     <FormMessage />
                   </FormItem>
                 )}
@@ -786,8 +857,8 @@ export function ApiKeysMutateDrawer({
             {t('Close')}
           </SheetClose>
           <Button
-            type='button'
-            onClick={form.handleSubmit(onSubmit, onInvalid)}
+            type='submit'
+            form='api-key-form'
             disabled={!isFormInitialized || isSubmitting}
             className='w-full sm:w-auto'
           >

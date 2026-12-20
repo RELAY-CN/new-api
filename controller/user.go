@@ -635,26 +635,42 @@ func GetUserModels(c *gin.Context) {
 	}
 	groups := service.GetUserUsableGroups(user.Group)
 	group := c.Query("group")
+	protocol := constant.EndpointType(c.Query("client_protocol"))
+	if protocol != "" && !validClientProtocol(protocol) {
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
 	var groupsToQuery []string
 	switch {
+	case group == "" && protocol != "":
+		// 密钥未指定组时使用用户所属组，其他页面仍可查询全部可用组。
+		groupsToQuery = []string{user.Group}
 	case group == "":
 		for g := range groups {
 			groupsToQuery = append(groupsToQuery, g)
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group)
+			if custom := c.QueryArray("auto_groups[]"); protocol != "" && len(custom) > 0 {
+				groupsToQuery = service.FilterUserTokenAutoGroups(user.Group, custom)
+			} else {
+				groupsToQuery = service.GetUserAutoGroup(user.Group)
+			}
 		}
 	default:
 		if _, ok := groups[group]; ok {
 			groupsToQuery = []string{group}
 		}
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
-	})
+	names := service.GetGroupsEnabledModels(groupsToQuery)
+	if protocol != "" {
+		names, err = model.FilterModelsByClientProtocol(names, groupsToQuery, protocol)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	}
+	common.ApiSuccess(c, names)
 }
 
 func UpdateUser(c *gin.Context) {

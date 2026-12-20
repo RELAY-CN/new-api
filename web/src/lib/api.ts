@@ -48,14 +48,18 @@ export async function getSelf() {
   return res.data
 }
 
-export async function getUserModels(group?: string): Promise<{
+export async function getUserModels(
+  group?: string,
+  clientProtocol?: string,
+  autoGroups?: string[]
+): Promise<{
   success: boolean
   message?: string
   data?: string[]
 }> {
-  const res = group
-    ? await api.get('/api/user/models', { params: { group } })
-    : await api.get('/api/user/models')
+  const res = await api.get('/api/user/models', {
+    params: { group, client_protocol: clientProtocol, auto_groups: autoGroups },
+  })
   return res.data
 }
 

@@ -30,7 +30,7 @@ func TestTokenAutoGroupsRoundTripThroughRedisHashCache(t *testing.T) {
 
 func TestTokenAllowUserQuotaQueryRoundTripsThroughRedisHashCache(t *testing.T) {
 	server := useUserCacheMiniRedis(t)
-	token := Token{Id: 43, UserId: 7, Key: "token-user-quota-cache-key", Name: "user-quota-cache", AllowUserQuotaQuery: true}
+	token := Token{Id: 43, UserId: 7, Key: "token-user-quota-cache-key", Name: "user-quota-cache", AllowUserQuotaQuery: true, ClientProtocol: "gemini"}
 
 	initialized, err := cacheInitToken(token)
 	require.NoError(t, err)
@@ -38,6 +38,7 @@ func TestTokenAllowUserQuotaQueryRoundTripsThroughRedisHashCache(t *testing.T) {
 	cached, err := cacheGetTokenByKey(token.Key)
 	require.NoError(t, err)
 	assert.True(t, cached.AllowUserQuotaQuery)
+	assert.Equal(t, token.ClientProtocol, cached.ClientProtocol)
 	assert.Positive(t, server.TTL(getTokenCacheKey(token.Key)))
 }
 

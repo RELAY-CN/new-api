@@ -11,6 +11,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -362,6 +363,84 @@ func decodeUserModelsResponse(t *testing.T, recorder *httptest.ResponseRecorder)
 	return payload.Data
 }
 
+func TestTokenClientProtocolModelDiscovery(t *testing.T) {
+	withSelfUseModeEnabled(t)
+	for _, dialect := range []struct{ kind, env string }{{"sqlite", ""}, {"mysql", "TEST_MYSQL_DSN"}, {"postgres", "TEST_POSTGRES_DSN"}} {
+		t.Run(dialect.kind, func(t *testing.T) {
+			if dialect.env != "" && os.Getenv(dialect.env) == "" {
+				t.Skip("set " + dialect.env + " to run this database")
+			}
+			db := modelManagementDB(t, dialect.kind, os.Getenv(dialect.env))
+			require.NoError(t, db.AutoMigrate(&model.Token{}))
+			require.NoError(t, db.Create(&model.User{Id: 1, Username: "client", Group: "default", Status: common.UserStatusEnabled}).Error)
+			channels := []model.Channel{
+				{Id: 1, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled},
+				{Id: 2, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled},
+				{Id: 3, Type: constant.ChannelTypeGemini, Status: common.ChannelStatusEnabled},
+				{Id: 4, Type: constant.ChannelTypeCodex, Status: common.ChannelStatusEnabled},
+				{Id: 5, Type: constant.ChannelTypeAdvancedCustom, Status: common.ChannelStatusEnabled},
+			}
+			channels[4].SetOtherSettings(dto.ChannelOtherSettings{AdvancedCustom: &dto.AdvancedCustomConfig{
+				Routes: []dto.AdvancedCustomRoute{{IncomingPath: "/v1/messages", UpstreamPath: "/v1/messages", Models: []string{"custom"}}},
+			}})
+			require.NoError(t, db.Create(&channels).Error)
+			require.NoError(t, db.Create(&[]model.Ability{
+				{Group: "default", ChannelId: 1, Model: "chat", Enabled: true},
+				{Group: "default", ChannelId: 2, Model: "messages", Enabled: true},
+				{Group: "private", ChannelId: 1, Model: "messages", Enabled: true},
+				{Group: "default", ChannelId: 3, Model: "generate", Enabled: true},
+				{Group: "default", ChannelId: 4, Model: "responses", Enabled: true},
+				{Group: "default", ChannelId: 5, Model: "custom", Enabled: true},
+				{Group: "default", ChannelId: 5, Model: "unrouted", Enabled: true},
+			}).Error)
+			for _, tc := range []struct {
+				protocol string
+				want     []string
+			}{
+				{"openai", []string{"chat", "responses"}},
+				{"anthropic", []string{"messages", "custom"}},
+				{"gemini", []string{"generate"}},
+			} {
+				ctx, rec := newAuthenticatedContext(t, http.MethodGet, "/api/user/models?group=default&client_protocol="+tc.protocol, nil, 1)
+				GetUserModels(ctx)
+				assert.ElementsMatch(t, tc.want, decodeUserModelsResponse(t, rec), tc.protocol)
+				body := gin.H{"name": tc.protocol, "group": "default", "unlimited_quota": true}
+				if tc.protocol != "openai" {
+					body["client_protocol"] = tc.protocol
+				}
+				ctx, rec = newAuthenticatedContext(t, http.MethodPost, "/api/token/", body, 1)
+				AddToken(ctx)
+				require.True(t, decodeAPIResponse(t, rec).Success)
+				var token model.Token
+				require.NoError(t, db.First(&token, "name = ?", tc.protocol).Error)
+				ctx, rec = newAuthenticatedContext(t, http.MethodGet, "/v1/models", nil, 1)
+				require.NoError(t, middleware.SetupContextForToken(ctx, &token))
+				ListModels(ctx, constant.ChannelTypeOpenAI)
+				var ids []string
+				for _, item := range decodeListModelsPayload(t, rec).Data {
+					ids = append(ids, item.Id)
+				}
+				assert.ElementsMatch(t, tc.want, ids, tc.protocol)
+			}
+
+			// 已有密钥应立即看到新增的同协议模型，且仍须遵守白名单。
+			require.NoError(t, db.Create(&model.Ability{Group: "default", ChannelId: 2, Model: "added", Enabled: true}).Error)
+			var token model.Token
+			require.NoError(t, db.First(&token, "name = ?", "anthropic").Error)
+			token.ModelLimitsEnabled, token.ModelLimits = true, "added,chat"
+			ctx, rec := newAuthenticatedContext(t, http.MethodGet, "/v1/models", nil, 1)
+			require.NoError(t, middleware.SetupContextForToken(ctx, &token))
+			ListModels(ctx, constant.ChannelTypeAnthropic)
+			var result struct {
+				Data []dto.AnthropicModel `json:"data"`
+			}
+			require.NoError(t, common.Unmarshal(rec.Body.Bytes(), &result))
+			require.Len(t, result.Data, 1)
+			assert.Equal(t, "added", result.Data[0].ID)
+		})
+	}
+}
+
 func TestGetUserModelsFiltersByRequestedGroup(t *testing.T) {
 	db := setupModelListControllerTestDB(t)
 	require.NoError(t, db.Create(&model.User{
@@ -396,6 +475,13 @@ func TestGetUserModelsFiltersByRequestedGroup(t *testing.T) {
 	require.Empty(t, decodeUserModelsResponse(t, vipRecorder))
 }
 
+func setupOpenAIModelListDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&model.Channel{Id: 1, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled}).Error)
+	return db
+}
+
 func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 	originalAutoGroups := setting.AutoGroups2JsonString()
 	originalUsableGroups := setting.UserUsableGroups2JSONString()
@@ -417,7 +503,7 @@ func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 		"-:unavailable": "",
 	})
 
-	db := setupModelListControllerTestDB(t)
+	db := setupOpenAIModelListDB(t)
 	require.NoError(t, db.Create(&model.User{
 		Id:       1003,
 		Username: "playground-auto-model-user",
@@ -444,6 +530,10 @@ func TestGetUserModelsExpandsAutoGroupsInConfiguredOrder(t *testing.T) {
 	require.Len(t, models, 3)
 	assert.ElementsMatch(t, []string{"zz-vip-model", "zz-shared-model"}, models[:2])
 	assert.Equal(t, "zz-default-model", models[2])
+
+	ctx, rec := newAuthenticatedContext(t, http.MethodGet, "/api/user/models?group=auto&client_protocol=openai&auto_groups[]=vip&auto_groups[]=unavailable", nil, 1003)
+	GetUserModels(ctx)
+	assert.ElementsMatch(t, []string{"zz-vip-model", "zz-shared-model"}, decodeUserModelsResponse(t, rec))
 }
 
 func TestListModelsIncludesTieredBillingModel(t *testing.T) {
@@ -457,7 +547,7 @@ func TestListModelsIncludesTieredBillingModel(t *testing.T) {
 		"zz-tiered-empty-expr-model": "   ",
 	})
 
-	db := setupModelListControllerTestDB(t)
+	db := setupOpenAIModelListDB(t)
 	require.NoError(t, db.Create(&model.User{
 		Id:       1001,
 		Username: "model-list-user",
@@ -583,7 +673,7 @@ func TestListModelsTokenLimitIncludesTieredBillingModel(t *testing.T) {
 		"zz-token-tiered-visible-model":    `tier("base", p * 1 + c * 2)`,
 		"zz-token-tiered-empty-expr-model": "",
 	})
-	db := setupModelListControllerTestDB(t)
+	db := setupOpenAIModelListDB(t)
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "default", Model: "zz-token-tiered-visible-model", ChannelId: 1, Enabled: true},
 		{Group: "default", Model: "zz-token-tiered-empty-expr-model", ChannelId: 1, Enabled: true},
@@ -626,7 +716,7 @@ func TestListModelsTokenLimitUsesResolvedCustomAutoGroups(t *testing.T) {
 		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalRatios))
 	})
 
-	db := setupModelListControllerTestDB(t)
+	db := setupOpenAIModelListDB(t)
 	require.NoError(t, db.Create(&[]model.Ability{
 		{Group: "vip", Model: "zz-vip-allowed", ChannelId: 1, Enabled: true},
 		{Group: "vip", Model: "zz-vip-denied", ChannelId: 1, Enabled: true},

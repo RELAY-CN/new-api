@@ -22,7 +22,11 @@ import { z } from 'zod'
 import { parseQuotaFromDollars, quotaUnitsToDollars } from '@/lib/format'
 
 import { DEFAULT_GROUP } from '../constants'
-import type { ApiKey, ApiKeyFormData } from '../types'
+import {
+  clientProtocolSchema,
+  type ApiKey,
+  type ApiKeyFormData,
+} from '../types'
 
 // ============================================================================
 // Form Schema
@@ -35,6 +39,7 @@ export function getApiKeyFormSchema(t: TFunction, maxAutoGroups = 5) {
   return z
     .object({
       name: z.string().min(1, t('Please enter a name')),
+      client_protocol: clientProtocolSchema,
       remain_quota_dollars: z.number().optional(),
       expired_time: z.date().nullable(),
       unlimited_quota: z.boolean(),
@@ -106,6 +111,7 @@ export type ApiKeyFormValues = z.infer<ReturnType<typeof getApiKeyFormSchema>>
 
 export const API_KEY_FORM_DEFAULT_VALUES: ApiKeyFormValues = {
   name: '',
+  client_protocol: 'openai',
   remain_quota_dollars: 10,
   expired_time: null,
   unlimited_quota: true,
@@ -143,6 +149,7 @@ export function transformFormDataToPayload(
 ): ApiKeyFormData {
   return {
     name: data.name,
+    client_protocol: data.client_protocol,
     remain_quota: data.unlimited_quota
       ? 0
       : parseQuotaFromDollars(data.remain_quota_dollars || 0),
@@ -180,6 +187,8 @@ export function transformApiKeyToFormDefaults(
 
   return {
     name: apiKey.name,
+    client_protocol:
+      apiKey.client_protocol ?? API_KEY_FORM_DEFAULT_VALUES.client_protocol,
     remain_quota_dollars: apiKey.unlimited_quota
       ? 0
       : quotaUnitsToDollars(apiKey.remain_quota),
