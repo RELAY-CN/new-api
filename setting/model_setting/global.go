@@ -7,6 +7,7 @@ import (
 
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting/config"
 )
 
@@ -42,6 +43,9 @@ type GlobalSettings struct {
 	// family whitelist but whose names already end in an effort word.
 	EffortTailModelIDs               []string                         `json:"effort_tail_model_ids"`
 	ChatCompletionsToResponsesPolicy ChatCompletionsToResponsesPolicy `json:"chat_completions_to_responses_policy"`
+	AnthropicToOpenAIEnabled         bool                             `json:"anthropic_to_openai_enabled"`
+	GeminiToOpenAIEnabled            bool                             `json:"gemini_to_openai_enabled"`
+	DownstreamClientPolicy           DownstreamClientPolicy           `json:"downstream_client_policy"`
 }
 
 // 默认配置
@@ -74,6 +78,33 @@ func init() {
 
 func GetGlobalSettings() *GlobalSettings {
 	return &globalSettings
+}
+
+const (
+	anthropicSuffix = "-cc"
+	geminiSuffix    = "-gg"
+)
+
+// OpenAICompatibilitySuffix 只在对应的入站协议启用，透传请求不能重写模型名。
+func OpenAICompatibilitySuffix(protocol int) string {
+	common.OptionMapRWMutex.RLock()
+	defer common.OptionMapRWMutex.RUnlock()
+	if globalSettings.PassThroughRequestEnabled {
+		return ""
+	}
+	switch {
+	case protocol == constant.ChannelTypeAnthropic && globalSettings.AnthropicToOpenAIEnabled:
+		return anthropicSuffix
+	case protocol == constant.ChannelTypeGemini && globalSettings.GeminiToOpenAIEnabled:
+		return geminiSuffix
+	}
+	return ""
+}
+
+// CanAliasOpenAIModel 保证模型发现和请求解析都不叠加协议后缀。
+func CanAliasOpenAIModel(name string) bool {
+	return name != "" && !strings.HasSuffix(name, anthropicSuffix) && !strings.HasSuffix(name, geminiSuffix) &&
+		!common.IsImageGenerationModel(name)
 }
 
 const thinkingBlacklistRegexPrefix = "re:"

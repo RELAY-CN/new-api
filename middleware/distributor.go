@@ -19,6 +19,7 @@ import (
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/MoeForge/moego/ojson"
@@ -51,6 +52,12 @@ func Distribute() func(c *gin.Context) {
 		if err != nil {
 			abortWithOpenAiMessage(c, invalidRequestStatus(err), i18n.T(c, i18n.MsgDistributorInvalidRequest, map[string]any{"Error": err.Error()}))
 			return
+		}
+		if c.Request.Method == http.MethodPost && shouldSelectChannel {
+			if err := resolveOpenAICompatibility(c, modelRequest, constraints); err != nil {
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgDistributorGetChannelFailed, map[string]any{"Group": common.GetContextKeyString(c, constant.ContextKeyUsingGroup), "Model": modelRequest.Model, "Error": err.Error()}))
+				return
+			}
 		}
 		// 压缩或分块传输只在解析后知道原文长度，未读正文的协议不提前消费流。
 		if smallRelayLimit > 0 && c.Request.Method == http.MethodPost && c.Request.ContentLength < 0 {
@@ -158,6 +165,38 @@ func Distribute() func(c *gin.Context) {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
+}
+
+// 在令牌限制、渠道选择和计费之前统一还原基础模型，保留原始请求供插件读取。
+func resolveOpenAICompatibility(c *gin.Context, request *ModelRequest, constraints *taskdto.ChannelConstraints) error {
+	path := c.Request.URL.Path
+	var protocol int
+	switch {
+	case path == "/v1/messages":
+		protocol = constant.ChannelTypeAnthropic
+	case (strings.HasPrefix(path, "/v1beta/models/") || strings.HasPrefix(path, "/v1/models/")) &&
+		(strings.HasSuffix(path, ":generateContent") || strings.HasSuffix(path, ":streamGenerateContent")):
+		protocol = constant.ChannelTypeGemini
+	default:
+		return nil
+	}
+	suffix := model_setting.OpenAICompatibilitySuffix(protocol)
+	base, matched := strings.CutSuffix(request.Model, suffix)
+	if suffix == "" || !matched || !model_setting.CanAliasOpenAIModel(base) {
+		return nil
+	}
+	group := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+	groups := []string{group}
+	if group == "auto" {
+		groups = service.GetRequestAutoGroups(c, common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+	}
+	if exists, err := model.HasEnabledModel(groups, request.Model); err != nil || exists {
+		return err
+	}
+	request.Model = base
+	constraints.AddFilter(taskdto.ChannelFilter{Kind: taskdto.FilterOpenAICompatibility})
+	common.SetContextKey(c, constant.ContextKeyOpenAICompatibility, true)
+	return nil
 }
 
 // noAvailableChannelMessage logs candidate plugin keys under the request ID.

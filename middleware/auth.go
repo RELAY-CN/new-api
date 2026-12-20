@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
@@ -653,8 +654,29 @@ func TokenAuth() func(c *gin.Context) {
 		if err != nil {
 			return
 		}
+		if c.GetString(RouteTagKey) == "relay" && !enforceDownstreamClientPolicy(c) {
+			return
+		}
 		c.Next()
 	}
+}
+
+// DownstreamClientPolicy 保护通过 capability 或公开路由访问的中转资源。
+func DownstreamClientPolicy() gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !enforceDownstreamClientPolicy(c) {
+			return
+		}
+		c.Next()
+	}
+}
+
+func enforceDownstreamClientPolicy(c *gin.Context) bool {
+	if model_setting.AllowsDownstreamClient(c.GetHeader("Originator"), c.Request.UserAgent()) {
+		return true
+	}
+	abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgAuthClientNotAllowed), types.ErrorCodeAccessDenied)
+	return false
 }
 
 func applyWebSocketSubprotocolAuthorization(header http.Header) bool {

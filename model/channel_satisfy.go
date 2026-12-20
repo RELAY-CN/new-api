@@ -7,6 +7,19 @@ import (
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
+// HasEnabledModel 让分组里已有的真实模型名优先于自动生成的别名。
+// 别名冲突判断必须读取 Ability.enabled，不能复用只按渠道状态构建的内存索引。
+func HasEnabledModel(groups []string, name string) (bool, error) {
+	var ability Ability
+	result := DB.Table("abilities").
+		Select("abilities.channel_id").
+		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("abilities."+commonGroupCol+" IN ? AND abilities.model = ? AND abilities.enabled = ? AND channels.status = ?", groups, name, true, common.ChannelStatusEnabled).
+		Limit(1).
+		Find(&ability)
+	return result.RowsAffected > 0, result.Error
+}
+
 func IsChannelEnabledForGroupModel(group string, modelName string, channelID int) bool {
 	if group == "" || modelName == "" || channelID <= 0 {
 		return false

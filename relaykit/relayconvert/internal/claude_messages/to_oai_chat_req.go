@@ -118,44 +118,32 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 
 	openAIMessages := make([]dto.Message, 0)
 	if claudeRequest.System != nil {
-		if claudeRequest.IsStringSystem() && claudeRequest.GetStringSystem() != "" {
-			openAIMessage := dto.Message{
-				Role: "system",
+		if claudeRequest.IsStringSystem() {
+			if text := withoutBillingHeader(claudeRequest.GetStringSystem()); text != "" {
+				openAIMessages = append(openAIMessages, dto.Message{Role: "system", Content: text})
 			}
-			openAIMessage.SetStringContent(claudeRequest.GetStringSystem())
-			openAIMessages = append(openAIMessages, openAIMessage)
 		} else {
 			systems := claudeRequest.ParseSystem()
-			if len(systems) > 0 {
-				openAIMessage := dto.Message{
-					Role: "system",
+			isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
+			var parts []dto.MediaContent
+			var prompt strings.Builder
+			for _, system := range systems {
+				text := withoutBillingHeader(system.GetText())
+				if text == "" {
+					continue
 				}
-				isOpenRouterClaude := isOpenRouter && strings.HasPrefix(convmeta.UpstreamModelName(info), "anthropic/claude")
 				if isOpenRouterClaude {
-					systemMediaMessages := make([]dto.MediaContent, 0, len(systems))
-					for _, system := range systems {
-						message := dto.MediaContent{
-							Type:         "text",
-							Text:         system.GetText(),
-							CacheControl: system.CacheControl,
-						}
-						systemMediaMessages = append(systemMediaMessages, message)
-					}
-					openAIMessage.SetMediaContent(systemMediaMessages)
+					parts = append(parts, dto.MediaContent{Type: "text", Text: text, CacheControl: system.CacheControl})
 				} else {
-					var systemStr strings.Builder
-					for _, system := range systems {
-						if system.Text != nil && !isAnthropicBillingHeader(*system.Text) {
-							systemStr.WriteString(*system.Text)
-						}
-					}
-					openAIMessage.SetStringContent(systemStr.String())
+					prompt.WriteString(text)
 				}
-				// A system made only of the Claude Code billing header becomes empty;
-				// omit it rather than send a blank system message.
-				if isOpenRouterClaude || openAIMessage.StringContent() != "" {
-					openAIMessages = append(openAIMessages, openAIMessage)
-				}
+			}
+			if len(parts) > 0 {
+				message := dto.Message{Role: "system"}
+				message.SetMediaContent(parts)
+				openAIMessages = append(openAIMessages, message)
+			} else if prompt.Len() > 0 {
+				openAIMessages = append(openAIMessages, dto.Message{Role: "system", Content: prompt.String()})
 			}
 		}
 	}

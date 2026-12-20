@@ -7648,6 +7648,16 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Aliases use the base model for access checks and billing. Request passthrough disables aliases.": "Aliases use the base model for access checks and billing. Request passthrough disables aliases.",
+    "Anthropic → OpenAI compatibility": "Anthropic → OpenAI compatibility",
+    "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.": "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.",
+    "Downstream client policy": "Downstream client policy",
+    "Fill client policy example": "Fill client policy example",
+    "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.": "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.",
+    "Gemini → OpenAI compatibility": "Gemini → OpenAI compatibility",
+    "Invalid downstream client policy": "Invalid downstream client policy",
+    "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.": "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.",
+    "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.": "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg."
   }
 }

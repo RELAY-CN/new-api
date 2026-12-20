@@ -151,6 +151,7 @@ func newRelayHarness(t *testing.T) *relayHarness {
 	engine := gin.New()
 	SetRelayRouter(engine)
 	SetTaskPluginProtocolRouter(engine)
+	SetTaskRouter(engine)
 	harness := &relayHarness{upstream: newFakeUpstream(t), userID: user.Id, tokenID: token.Id}
 	harness.gateway = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		harness.active.Add(1)

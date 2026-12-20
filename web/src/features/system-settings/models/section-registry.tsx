@@ -51,6 +51,14 @@ const MODELS_SECTIONS = [
               settings['global.chat_completions_to_responses_policy'],
               '{}'
             ),
+            anthropic_to_openai_enabled:
+              settings['global.anthropic_to_openai_enabled'],
+            gemini_to_openai_enabled:
+              settings['global.gemini_to_openai_enabled'],
+            downstream_client_policy: formatJsonForEditor(
+              settings['global.downstream_client_policy'],
+              '{"enabled":false}'
+            ),
           },
           general_setting: {
             ping_interval_enabled:

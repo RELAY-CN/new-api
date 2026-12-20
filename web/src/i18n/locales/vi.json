@@ -7648,6 +7648,16 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Aliases use the base model for access checks and billing. Request passthrough disables aliases.": "Quyền truy cập và phí được tính theo mô hình gốc. Chuyển tiếp nguyên trạng yêu cầu sẽ tắt bí danh.",
+    "Anthropic → OpenAI compatibility": "Tương thích Anthropic → OpenAI",
+    "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.": "Chặn yêu cầu nếu khớp bất kỳ điều kiện deny nào. Nếu đặt allow, ít nhất một quy tắc phải khớp chính xác originator và User-Agent phải chứa mọi chuỗi ua_contains của quy tắc đó. Không phân biệt chữ hoa và chữ thường.",
+    "Downstream client policy": "Quy tắc cho máy khách phía dưới",
+    "Fill client policy example": "Điền quy tắc mẫu",
+    "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.": "Lọc yêu cầu chuyển tiếp theo Originator và User-Agent. Máy khách có thể thay đổi các tiêu đề này. Xóa nội dung trường để tắt bộ lọc.",
+    "Gemini → OpenAI compatibility": "Tương thích Gemini → OpenAI",
+    "Invalid downstream client policy": "Quy tắc máy khách không hợp lệ",
+    "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.": "Hiển thị các mô hình OpenAI với hậu tố -cc trong danh sách Anthropic Messages, ví dụ gpt-5.5-cc.",
+    "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.": "Hiển thị các mô hình OpenAI với hậu tố -gg cho generateContent và streamGenerateContent của Gemini, ví dụ gpt-5.5-gg."
   }
 }

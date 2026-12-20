@@ -21,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
@@ -265,6 +266,17 @@ func (p modelListPolicy) allows(name string) bool {
 	return p.acceptUnsetPrice || helper.HasModelBillingConfig(name)
 }
 
+func allowsOpenAICompatibilityAlias(modelType int, protocol constant.EndpointType) bool {
+	switch modelType {
+	case constant.ChannelTypeAnthropic:
+		return protocol == constant.EndpointTypeAnthropic
+	case constant.ChannelTypeGemini:
+		return protocol == constant.EndpointTypeGemini
+	default:
+		return false
+	}
+}
+
 func ListModels(c *gin.Context, modelType int) {
 	policy := requestModelListPolicy(c)
 	userModelNames := make([]string, 0)
@@ -289,17 +301,50 @@ func ListModels(c *gin.Context, modelType int) {
 	if protocol == "" {
 		protocol = constant.EndpointTypeOpenAI
 	}
-	userModelNames, err = model.FilterModelsByClientProtocol(userModelNames, ownerGroups, protocol)
+	// 先根据基础模型授权生成别名，再筛选原生模型，避免过滤掉别名的来源。
+	baseCount := len(userModelNames)
+	ownerByModel := map[string]string{}
+	if len(ownerGroups) > 0 {
+		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
+	}
+	if suffix := model_setting.OpenAICompatibilitySuffix(modelType); suffix != "" && allowsOpenAICompatibilityAlias(modelType, protocol) {
+		compatible, err := model.GetOpenAICompatibleModels(userModelNames, ownerGroups)
+		if err != nil {
+			common.SysError(common.LogText("Failed to load OpenAI compatible models: %v", err))
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
+			return
+		}
+		// 同名真模型即使被令牌隐藏，也不能用别名重新公开。
+		for _, name := range models {
+			if base, ok := strings.CutSuffix(name, suffix); ok {
+				exists, err := model.HasEnabledModel(ownerGroups, name)
+				if err != nil {
+					common.SysError(common.LogText("Failed to check model alias conflict: %v", err))
+					c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
+					return
+				}
+				if exists {
+					delete(compatible, base)
+				}
+			}
+		}
+		for _, name := range userModelNames {
+			if compatible[name] && model_setting.CanAliasOpenAIModel(name) {
+				alias := name + suffix
+				userModelNames = append(userModelNames, alias)
+				if owner, ok := ownerByModel[name]; ok {
+					ownerByModel[alias] = owner
+				}
+			}
+		}
+	}
+	native, err := model.FilterModelsByClientProtocol(userModelNames[:baseCount], ownerGroups, protocol)
 	if err != nil {
 		common.SysError(common.LogText("Failed to load models: %v", err))
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
 		return
 	}
-
-	ownerByModel := map[string]string{}
-	if len(ownerGroups) > 0 {
-		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
-	}
+	userModelNames = append(native, userModelNames[baseCount:]...)
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
 		userOpenAiModels = append(userOpenAiModels, buildOpenAIModel(modelName, ownerByModel))
@@ -381,7 +426,37 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	aiModel, ok := openAIModelsMap[modelId]
+	suffix := model_setting.OpenAICompatibilitySuffix(modelType)
+	protocol, _ := common.GetContextKeyType[constant.EndpointType](c, constant.ContextKeyTokenClientProtocol)
+	if protocol == "" {
+		protocol = constant.EndpointTypeOpenAI
+	}
+	if base, matched := strings.CutSuffix(modelId, suffix); !ok && suffix != "" && matched &&
+		allowsOpenAICompatibilityAlias(modelType, protocol) && model_setting.CanAliasOpenAIModel(base) {
+		groups, err := getModelListGroups(c)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load model group"})
+			return
+		}
+		exists, err := model.HasEnabledModel(groups.ownerGroups, modelId)
+		if err != nil {
+			c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
+			return
+		}
+		if !exists && requestModelListPolicy(c).allows(base) {
+			compatible, err := model.GetOpenAICompatibleModels([]string{base}, groups.ownerGroups)
+			if err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"error": "failed to load models"})
+				return
+			}
+			if compatible[base] {
+				aiModel = buildOpenAIModel(base, getPreferredModelOwners([]string{base}, groups.ownerGroups))
+				aiModel.Id, ok = modelId, true
+			}
+		}
+	}
+	if ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{
@@ -389,6 +464,11 @@ func RetrieveModel(c *gin.Context, modelType int) {
 				CreatedAt:   time.Unix(int64(aiModel.Created), 0).UTC().Format(time.RFC3339),
 				DisplayName: aiModel.Id,
 				Type:        "model",
+			})
+		case constant.ChannelTypeGemini:
+			c.JSON(200, dto.GeminiModel{
+				Name:        aiModel.Id,
+				DisplayName: aiModel.Id,
 			})
 		default:
 			c.JSON(200, aiModel)

@@ -90,6 +90,7 @@ type ChannelMeta struct {
 	UpstreamModelName    string
 	IsModelMapped        bool
 	SupportStreamOptions bool // 是否支持流式选项
+	OpenAICompatibility  bool
 }
 
 type TokenCountMeta struct {
@@ -310,6 +311,11 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 	paramOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelParamOverride)
 	headerOverride := common.GetContextKeyStringMap(c, constant.ContextKeyChannelHeaderOverride)
 	apiType, _ := common.ChannelType2APIType(channelType)
+	compatibility := common.GetContextKeyBool(c, constant.ContextKeyOpenAICompatibility)
+	// 聚合渠道默认沿用入站协议，别名必须固定用 OpenAI 出站。Codex 保留专用鉴权。
+	if compatibility && channelType != constant.ChannelTypeCodex {
+		apiType = constant.APITypeOpenAI
+	}
 	pinnedProvider, _ := common.GetContextKey(c, constant.ContextKeyProviderPlugin)
 	providerPlugin := pinnedProvider != nil && channelType == constant.ChannelTypeTaskPlugin
 	if providerPlugin {
@@ -322,6 +328,7 @@ func (info *RelayInfo) InitChannelMeta(c *gin.Context) {
 		ChannelMultiKeyIndex: common.GetContextKeyInt(c, constant.ContextKeyChannelMultiKeyIndex),
 		ChannelBaseUrl:       common.GetContextKeyString(c, constant.ContextKeyChannelBaseUrl),
 		ApiType:              apiType,
+		OpenAICompatibility:  compatibility,
 		ApiVersion:           c.GetString("api_version"),
 		ApiKey:               common.GetContextKeyString(c, constant.ContextKeyChannelKey),
 		Organization:         c.GetString("channel_organization"),

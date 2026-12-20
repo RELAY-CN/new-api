@@ -6,6 +6,8 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/setting/model_setting"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,6 +44,45 @@ func insertPreferredOwnerCandidate(
 		Priority:  &priority,
 		Weight:    weight,
 	}).Error)
+}
+
+func TestOpenAICompatibilityDatabaseMatrix(t *testing.T) {
+	for _, dialect := range []string{"sqlite", "mysql", "postgres"} {
+		t.Run(dialect, func(t *testing.T) {
+			db := useMaintenanceDatabase(t, dialect)
+			require.NoError(t, db.AutoMigrate(&Channel{}, &Ability{}, &Option{}, &SystemTask{}))
+			settings := model_setting.GetGlobalSettings()
+			saved, memory := *settings, common.MemoryCacheEnabled
+			t.Cleanup(func() { *settings, common.MemoryCacheEnabled = saved, memory })
+			common.MemoryCacheEnabled = false
+			const name = "gpt-5.5"
+			insertPreferredOwnerCandidate(t, 1, name, "default", constant.ChannelTypeAnthropic, 100, 0, common.ChannelStatusEnabled, true)
+			insertPreferredOwnerCandidate(t, 2, name, "default", constant.ChannelTypeOpenAI, 1, 0, common.ChannelStatusEnabled, true)
+			insertPreferredOwnerCandidate(t, 3, name+"-cc", "other", constant.ChannelTypeOpenAI, 1, 0, common.ChannelStatusEnabled, true)
+			groups := []string{"default"}
+			exists, err := HasEnabledModel(groups, name+"-cc")
+			require.NoError(t, err)
+			assert.False(t, exists)
+			exists, err = HasEnabledModel(groups, name)
+			require.NoError(t, err)
+			assert.True(t, exists)
+			models, err := GetOpenAICompatibleModels([]string{name}, groups)
+			require.NoError(t, err)
+			assert.Contains(t, models, name)
+			require.NoError(t, db.Model(&Channel{}).Where("id = ?", 2).Update("setting", `{"pass_through_body_enabled":true}`).Error)
+			models, err = GetOpenAICompatibleModels([]string{name}, groups)
+			require.NoError(t, err)
+			assert.Empty(t, models)
+			const policy = `{"enabled":true,"deny":[{"ua_contains":["blocked"]}]}`
+			const key = "global.downstream_client_policy"
+			require.NoError(t, UpdateOption(key, policy))
+			require.Error(t, UpdateOption(key, `{"enabled":true,"deny":[{}]}`))
+			var option Option
+			require.NoError(t, db.Where(&Option{Key: key}).First(&option).Error)
+			assert.Equal(t, policy, option.Value)
+			assert.False(t, model_setting.AllowsDownstreamClient("", "blocked"))
+		})
+	}
 }
 
 func TestGetPreferredModelOwnerChannelTypes(t *testing.T) {

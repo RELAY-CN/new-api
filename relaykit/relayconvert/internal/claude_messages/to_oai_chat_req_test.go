@@ -9,6 +9,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -192,4 +193,46 @@ func TestClaudeToOpenAIDropsBillingHeaderAndKeysSession(t *testing.T) {
 	require.NoError(t, err)
 	assert.Empty(t, responses.Instructions)
 	assert.Empty(t, responses.PromptCacheKey)
+}
+
+func TestClaudeBillingLinesPreserveSystemInstructions(t *testing.T) {
+	const header = "x-anthropic-billing-header: cc_version=2.1; cch=abc;"
+	for _, tc := range []struct{ system, want string }{
+		{header, ""},
+		{"  " + header + "\r\nKeep this.", "Keep this."},
+		{"Channel prompt\n" + header + "\nKeep this.", "Channel prompt\nKeep this."},
+		{"Explain " + header, "Explain " + header},
+	} {
+		req := dto.ClaudeRequest{Model: "gpt-5", System: tc.system, Messages: []dto.ClaudeMessage{{Role: "user", Content: header}}}
+		chat, err := ClaudeMessagesRequestToOpenAIChat(t.Context(), req, &convmeta.Values{})
+		require.NoError(t, err)
+		responses, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, &convmeta.Values{})
+		require.NoError(t, err)
+		if tc.want == "" {
+			assert.Len(t, chat.Messages, 1)
+			assert.Empty(t, responses.Instructions)
+		} else {
+			require.Len(t, chat.Messages, 2)
+			assert.Equal(t, tc.want, chat.Messages[0].StringContent())
+			var instructions string
+			require.NoError(t, kitutil.Unmarshal(responses.Instructions, &instructions))
+			assert.Equal(t, tc.want, instructions)
+		}
+		assert.Equal(t, header, chat.Messages[len(chat.Messages)-1].StringContent())
+	}
+
+	control := json.RawMessage(`{"type":"ephemeral"}`)
+	req := dto.ClaudeRequest{System: []dto.ClaudeMediaMessage{
+		{Type: "text", Text: lo.ToPtr(header)},
+		{Type: "text", Text: lo.ToPtr("Keep this."), CacheControl: control},
+	}}
+	chat, err := ClaudeMessagesRequestToOpenAIChat(t.Context(), req, &convmeta.Values{
+		ChannelMetaAttached: true, UpstreamModelName: "anthropic/claude-3", Options: &convmeta.Options{OpenRouterDialect: true},
+	})
+	require.NoError(t, err)
+	require.Len(t, chat.Messages, 1)
+	parts := chat.Messages[0].ParseContent()
+	require.Len(t, parts, 1)
+	assert.Equal(t, "Keep this.", parts[0].Text)
+	assert.JSONEq(t, string(control), string(parts[0].CacheControl))
 }

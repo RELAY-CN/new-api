@@ -12,12 +12,18 @@ import (
 
 const anthropicBillingHeaderPrefix = "x-anthropic-billing-header:"
 
-// isAnthropicBillingHeader reports whether a system text block is the billing
-// metadata Claude Code prepends to every request. Its cch value changes per
-// request, so forwarding it to an OpenAI-format upstream breaks the implicit
-// prompt-prefix cache at the first bytes of the prompt.
-func isAnthropicBillingHeader(text string) bool {
-	return strings.HasPrefix(strings.TrimSpace(text), anthropicBillingHeaderPrefix)
+// Claude Code 的 cch 每次都变。渠道可能已拼入系统提示，只移除元数据所在行。
+func withoutBillingHeader(text string) string {
+	if !strings.Contains(text, anthropicBillingHeaderPrefix) {
+		return text
+	}
+	var clean strings.Builder
+	for line := range strings.SplitAfterSeq(text, "\n") {
+		if !strings.HasPrefix(strings.TrimSpace(line), anthropicBillingHeaderPrefix) {
+			clean.WriteString(line)
+		}
+	}
+	return clean.String()
 }
 
 // claudeSessionPromptCacheKey derives an OpenAI prompt_cache_key from the

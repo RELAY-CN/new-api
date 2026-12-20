@@ -73,6 +73,14 @@ func applySystemPromptIfNeeded(c *gin.Context, info *relaycommon.RelayInfo, requ
 	}
 }
 
+func useResponsesForMessages(info *relaycommon.RelayInfo) bool {
+	if info.OpenAICompatibility && (info.ChannelType == constant.ChannelTypeCodex ||
+		common.IsOpenAIResponseOnlyModel(info.UpstreamModelName)) {
+		return true
+	}
+	return service.ShouldChatCompletionsUseResponsesGlobal(info.ChannelId, info.ChannelType, info.OriginModelName)
+}
+
 func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adaptor channel.Adaptor, request any) (*dto.Usage, *types.NewAPIError) {
 	// A chat request takes the outbound plugins and the param override in
 	// chat form, before the conversion.
@@ -114,6 +122,10 @@ func textRequestViaResponses(c *gin.Context, info *relaycommon.RelayInfo, adapto
 	responsesReq, ok := result.Value.(*dto.OpenAIResponsesRequest)
 	if !ok {
 		return nil, types.NewError(fmt.Errorf("expected OpenAI responses request, got %T", result.Value), types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	if info.OpenAICompatibility && info.ChannelType == constant.ChannelTypeCodex {
+		// Codex 上游要求 SSE。非流式调用由 relayResponsesRequest 聚合为一次响应。
+		responsesReq.Stream = common.GetPointer(true)
 	}
 	return relayResponsesRequest(c, info, adaptor, responsesReq, outboundApplied)
 }

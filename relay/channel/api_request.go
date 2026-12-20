@@ -244,6 +244,15 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 			if shouldSkipPassthroughHeader(name) {
 				continue
 			}
+			// 仅过滤自动透传的 SDK 元数据，渠道显式指定的覆盖仍由下方规则处理。
+			if info.ChannelMeta != nil && info.OpenAICompatibility {
+				key := strings.ToLower(name)
+				if strings.HasPrefix(key, "anthropic-") || strings.HasPrefix(key, "x-anthropic-") ||
+					strings.HasPrefix(key, "x-stainless-") || strings.HasPrefix(key, "x-goog-") ||
+					strings.HasPrefix(key, "x-gemini-") {
+					continue
+				}
+			}
 			if !passAll {
 				matched := false
 				for _, re := range passthroughRegex {

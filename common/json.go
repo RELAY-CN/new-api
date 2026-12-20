@@ -48,6 +48,19 @@ func Unmarshal(data []byte, v any) error {
 	return kitutil.Unmarshal(data, v)
 }
 
+// UnmarshalStrict 用于不能忽略拼错字段的配置，避免漏掉准入条件。
+func UnmarshalStrict(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.DisallowUnknownFields()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(data[decoder.InputOffset():])) != 0 {
+		return errors.New("unexpected trailing JSON data")
+	}
+	return nil
+}
+
 // UnmarshalNoCopy borrows strings and raw JSON from data. Keep data and borrowed
 // raw JSON immutable while decoded values are in use.
 func UnmarshalNoCopy(data []byte, v any) error {

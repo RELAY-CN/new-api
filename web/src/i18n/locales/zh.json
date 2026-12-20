@@ -7648,6 +7648,16 @@
     "Zhipu": "智谱",
     "Zhipu GLM": "智谱GLM",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
+    "Zoom": "缩放",
+    "Aliases use the base model for access checks and billing. Request passthrough disables aliases.": "别名按原模型检查权限和计费。开启请求透传后，别名不生效。",
+    "Anthropic → OpenAI compatibility": "Anthropic → OpenAI 兼容",
+    "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.": "命中任一 deny 条件即拒绝。配置 allow 后，至少要匹配一条完整规则，要求 originator 完全相同且 User-Agent 包含全部 ua_contains 字符串。匹配不区分大小写。",
+    "Downstream client policy": "下游客户端限制",
+    "Fill client policy example": "填入客户端限制示例",
+    "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.": "按 Originator 和 User-Agent 筛选中转请求。客户端可以自行修改这些请求头。清空此项可关闭限制。",
+    "Gemini → OpenAI compatibility": "Gemini → OpenAI 兼容",
+    "Invalid downstream client policy": "下游客户端限制配置无效",
+    "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.": "在 Anthropic Messages 模型列表中为 OpenAI 模型添加 -cc 后缀，例如 gpt-5.5-cc。",
+    "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.": "为 Gemini 的 generateContent 和 streamGenerateContent 列出带 -gg 后缀的 OpenAI 模型，例如 gpt-5.5-gg。"
   }
 }

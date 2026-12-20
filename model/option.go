@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -190,6 +191,17 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	switch key {
+	case "global.downstream_client_policy":
+		var policy model_setting.DownstreamClientPolicy
+		if err := common.UnmarshalJsonStr(value, &policy); err != nil {
+			return common.NewMessage("Invalid downstream client policy")
+		}
+	case "global.anthropic_to_openai_enabled", "global.gemini_to_openai_enabled":
+		if value != "true" && value != "false" {
+			return common.NewMessage("Invalid parameters")
+		}
+	}
 	if key == ConcurrencyRevisionOptionKey || key == channelIDMaintenanceOptionKey {
 		return common.NewMessage("Invalid parameters")
 	}
@@ -254,7 +266,9 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
-	if key == operation_setting.GlobalConcurrencyCapacityOptionKey {
+	switch key {
+	case operation_setting.GlobalConcurrencyCapacityOptionKey, "global.downstream_client_policy",
+		"global.anthropic_to_openai_enabled", "global.gemini_to_openai_enabled":
 		return UpdateOptionsBulk(map[string]string{key: value})
 	}
 	if IsRequestPolicyOption(key) {

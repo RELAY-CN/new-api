@@ -117,7 +117,11 @@ func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMe
 		return nil, nil
 	}
 	if request.IsStringSystem() {
-		return kitutil.Marshal(request.GetStringSystem())
+		text := withoutBillingHeader(request.GetStringSystem())
+		if text == "" {
+			return nil, nil
+		}
+		return kitutil.Marshal(text)
 	}
 
 	var instructions strings.Builder
@@ -127,10 +131,7 @@ func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMe
 	}
 	for _, block := range systemBlocks {
 		if block.Type == "text" || block.Type == "input_text" || block.Type == "" {
-			if isAnthropicBillingHeader(block.GetText()) {
-				continue
-			}
-			instructions.WriteString(block.GetText())
+			instructions.WriteString(withoutBillingHeader(block.GetText()))
 		}
 	}
 	if instructions.Len() == 0 {

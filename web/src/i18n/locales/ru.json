@@ -7648,6 +7648,16 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Aliases use the base model for access checks and billing. Request passthrough disables aliases.": "Доступ и стоимость определяются по исходной модели. При сквозной передаче запросов псевдонимы отключаются.",
+    "Anthropic → OpenAI compatibility": "Совместимость Anthropic → OpenAI",
+    "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.": "Любое совпадение с условием deny блокирует запрос. Если задан allow, хотя бы в одном правиле должны совпасть originator целиком и все подстроки ua_contains в User-Agent. Регистр не учитывается.",
+    "Downstream client policy": "Ограничения для клиентов",
+    "Fill client policy example": "Вставить пример правил",
+    "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.": "Запросы фильтруются по Originator и User-Agent. Клиенты могут менять эти заголовки. Очистите поле, чтобы отключить фильтр.",
+    "Gemini → OpenAI compatibility": "Совместимость Gemini → OpenAI",
+    "Invalid downstream client policy": "Недопустимые правила для клиентов",
+    "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.": "В списке моделей Anthropic Messages к именам моделей OpenAI добавляется суффикс -cc, например gpt-5.5-cc.",
+    "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.": "Для generateContent и streamGenerateContent в Gemini имена моделей OpenAI отображаются с суффиксом -gg, например gpt-5.5-gg."
   }
 }

@@ -21,12 +21,233 @@ import (
 	"github.com/QuantumNous/new-api/plugins"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/config"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestOpenAICompatibilityAliases(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	const claude = `{"model":"` + relayTestModel + `-cc","max_tokens":32,"system":"x-anthropic-billing-header: cch=123;\nkeep","messages":[{"role":"user","content":"hello"}]}`
+	const gemini = `{"systemInstruction":{"parts":[{"text":"keep"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`
+	const geminiPath = "/v1beta/models/" + relayTestModel + "-gg:generateContent"
+	ch := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+	assert.GreaterOrEqual(t, h.post(t, "/v1/messages", claude).status, 400)
+	assert.Empty(t, h.upstream.captured())
+	settings.AnthropicToOpenAIEnabled, settings.GeminiToOpenAIEnabled = true, true
+	for _, tc := range []struct {
+		name, path, body, want string
+		kind                   int
+	}{
+		{"anthropic", "/v1/messages", claude, `"type":"message"`, constant.ChannelTypeNewAPI},
+		{"gemini", geminiPath, gemini, `"candidates"`, constant.ChannelTypeSub2API},
+		{"anthropic stream", "/v1/messages", strings.Replace(claude, `"max_tokens"`, `"stream":true,"max_tokens"`, 1), "message_stop", constant.ChannelTypeOpenAI},
+		{"gemini stream", "/v1/models/" + relayTestModel + "-gg:streamGenerateContent?alt=sse", gemini, "data: ", constant.ChannelTypeOpenAI},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.upstream.reset()
+			ch.Type = tc.kind
+			ch.ModelMapping = common.GetPointer(`{"` + relayTestModel + `":"gpt-5.5"}`)
+			h.install(t, ch)
+			native := h.newChannel(constant.ChannelTypeAnthropic, "native")
+			native.Priority = common.GetPointer(int64(100))
+			require.NoError(t, native.Insert())
+			model.InitChannelCache()
+			result := h.post(t, tc.path, tc.body)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.Contains(t, result.body, tc.want)
+			assert.Contains(t, result.body, "hi")
+			assert.Equal(t, relayTestModel, result.log.ModelName)
+			assert.Positive(t, result.quota)
+			requests := h.upstream.captured()
+			require.Len(t, requests, 1)
+			assert.Equal(t, "/v1/chat/completions", requests[0].URL)
+			assert.Equal(t, "gpt-5.5", ojson.Get(requests[0].Body, "model").String())
+			assert.Equal(t, "keep", ojson.Get(requests[0].Body, "messages.0.content").String())
+			assert.Equal(t, "hello", ojson.Get(requests[0].Body, "messages.1.content").String())
+		})
+	}
+	h.upstream.reset()
+	assert.GreaterOrEqual(t, h.post(t, "/v1/chat/completions", strings.Replace(relayTestBody, relayTestModel, relayTestModel+"-cc", 1)).status, 400)
+	assert.GreaterOrEqual(t, h.post(t, strings.Replace(geminiPath, "-gg", "-cc", 1), gemini).status, 400)
+	h.install(t, h.newChannel(constant.ChannelTypeGemini, "native"))
+	assert.GreaterOrEqual(t, h.post(t, geminiPath, gemini).status, 400)
+	assert.Empty(t, h.upstream.captured())
+}
+
+func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	settings.AnthropicToOpenAIEnabled, settings.GeminiToOpenAIEnabled = true, true
+	settings.ChatCompletionsToResponsesPolicy = model_setting.ChatCompletionsToResponsesPolicy{
+		Enabled: true, AllChannels: true, ModelPatterns: []string{"^" + relayTestModel + "$"},
+	}
+	const claude = `{"model":"` + relayTestModel + `-cc","max_tokens":32,"system":"x-anthropic-billing-header: cch=123;\nkeep","messages":[{"role":"user","content":"hello"}]}`
+	const gemini = `{"systemInstruction":{"parts":[{"text":"keep"}]},"contents":[{"role":"user","parts":[{"text":"hello"}]}]}`
+	const geminiPath = "/v1beta/models/" + relayTestModel + "-gg:generateContent"
+	const reply = `{"id":"resp_1","object":"response","status":"completed","model":"` + relayTestModel + `","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":1000,"output_tokens":500,"total_tokens":1500}}`
+	h.upstream.respond = respondWith(http.StatusOK, "application/json", reply)
+	for _, tc := range []struct{ path, body, field, headers string }{
+		{"/v1/messages", claude, "content.0.text", `{"*":"","x-goog-explicit":"fixed"}`},
+		{geminiPath, gemini, "candidates.0.content.parts.0.text", `{"re:.*":"","x-goog-explicit":"fixed"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			ch := h.newChannel(constant.ChannelTypeOpenAI, "test")
+			ch.HeaderOverride = &tc.headers
+			h.install(t, ch)
+			h.upstream.reset()
+			dynamic := []string{"Anthropic-Beta", "X-Anthropic-Billing-Header", "X-Stainless-Retry-Count", "X-Goog-Api-Client", "X-Gemini-Session"}
+			for _, id := range []string{"123", "456"} {
+				req, err := http.NewRequest(http.MethodPost, h.gateway.URL+tc.path, strings.NewReader(strings.Replace(tc.body, "cch=123", "cch="+id, 1)))
+				require.NoError(t, err)
+				req.Header.Set("Authorization", "Bearer "+relayTestToken)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("X-Client-Trace", id)
+				for _, header := range dynamic {
+					req.Header.Set(header, id)
+				}
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				body, err := io.ReadAll(resp.Body)
+				resp.Body.Close()
+				require.NoError(t, err)
+				h.waitIdle(t)
+				require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+				assert.Equal(t, "hi", ojson.Get(string(body), tc.field).String(), string(body))
+			}
+			requests := h.upstream.captured()
+			require.Len(t, requests, 2)
+			assert.Equal(t, "/v1/responses", requests[0].URL)
+			assert.Equal(t, relayTestModel, ojson.Get(requests[0].Body, "model").String())
+			assert.Contains(t, requests[0].Body, "keep")
+			assert.NotContains(t, requests[0].Body, "cch=")
+			assert.Equal(t, requests[0].Body, requests[1].Body)
+			for _, header := range dynamic {
+				assert.Empty(t, requests[0].Header.Get(header), header)
+			}
+			assert.Equal(t, "fixed", requests[0].Header.Get("X-Goog-Explicit"))
+			assert.Equal(t, "456", requests[1].Header.Get("X-Client-Trace"))
+		})
+	}
+	h.upstream.reset()
+	result := h.post(t, geminiPath, `{"cachedContent":"cachedContents/1",`+gemini[1:])
+	assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+	assert.Zero(t, result.quota)
+	assert.Empty(t, h.upstream.captured())
+
+	settings.ChatCompletionsToResponsesPolicy.Enabled = false
+	ch := h.newChannel(constant.ChannelTypeCodex, `{"access_token":"test","account_id":"test"}`)
+	ch.SetSetting(dto.ChannelSettings{SystemPrompt: "channel", SystemPromptOverride: true})
+	h.install(t, ch)
+	h.upstream.respond = respondWith(http.StatusOK, "text/event-stream",
+		`data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n"+
+			`data: {"type":"response.completed","response":`+reply+`}`+"\n\n")
+	result = h.post(t, "/v1/messages", claude)
+	require.Equal(t, http.StatusOK, result.status, result.body)
+	assert.Equal(t, "hi", ojson.Get(result.body, "content.0.text").String(), result.body)
+	assert.Positive(t, result.quota)
+	requests := h.upstream.captured()
+	require.Len(t, requests, 1)
+	assert.Equal(t, "/backend-api/codex/responses", requests[0].URL)
+	assert.Equal(t, "text/event-stream", requests[0].Header.Get("Accept"))
+	assert.True(t, ojson.Get(requests[0].Body, "stream").Bool())
+	assert.Equal(t, "channel\nkeep", ojson.Get(requests[0].Body, "instructions").String())
+}
+
+func TestOpenAICompatibilityDiscovery(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	settings.AnthropicToOpenAIEnabled = true
+	settings.GeminiToOpenAIEnabled = true
+	ch := h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+	get := func(path string, protocol constant.EndpointType) string {
+		t.Helper()
+		require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID).Update("client_protocol", protocol).Error)
+		req, err := http.NewRequest(http.MethodGet, h.gateway.URL+path, nil)
+		require.NoError(t, err)
+		if protocol == constant.EndpointTypeAnthropic {
+			req.Header.Set("x-api-key", relayTestToken)
+			req.Header.Set("anthropic-version", "2023-06-01")
+		} else {
+			req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		}
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+		body, err := io.ReadAll(resp.Body)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, resp.StatusCode, string(body))
+		return string(body)
+	}
+	const cc = relayTestModel + "-cc"
+	const gg = relayTestModel + "-gg"
+	claude := get("/v1/models", constant.EndpointTypeAnthropic)
+	assert.Equal(t, cc, ojson.Get(claude, "last_id").String(), claude)
+	assert.Equal(t, cc, ojson.Get(get("/v1/models/"+cc, constant.EndpointTypeAnthropic), "id").String())
+	assert.NotContains(t, claude, gg)
+	gemini := get("/v1beta/models", constant.EndpointTypeGemini)
+	assert.Contains(t, gemini, gg)
+	assert.NotContains(t, gemini, cc)
+	assert.Equal(t, gg, ojson.Get(get("/v1beta/models/"+gg, constant.EndpointTypeGemini), "name").String())
+	openai := get("/v1/models", constant.EndpointTypeOpenAI)
+	assert.NotContains(t, openai, cc)
+	assert.NotContains(t, openai, gg)
+	settings.PassThroughRequestEnabled = true
+	assert.NotContains(t, get("/v1/models", constant.EndpointTypeAnthropic), cc)
+	settings.PassThroughRequestEnabled = false
+	ch.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	h.install(t, ch)
+	assert.NotContains(t, get("/v1beta/models", constant.EndpointTypeGemini), gg)
+	const path = "/v1beta/models/" + gg + ":generateContent"
+	const body = `{"contents":[{"role":"user","parts":[{"text":"hi"}]}]}`
+	assert.GreaterOrEqual(t, h.post(t, path, body).status, 400)
+	ch.SetSetting(dto.ChannelSettings{})
+	h.install(t, ch)
+	require.NoError(t, model.DB.Model(&model.Token{}).Where("id = ?", h.tokenID).Updates(map[string]any{"model_limits_enabled": true, "model_limits": "other"}).Error)
+	assert.NotContains(t, get("/v1beta/models", constant.EndpointTypeGemini), gg)
+	assert.Equal(t, http.StatusForbidden, h.post(t, path, body).status)
+	assert.Empty(t, h.upstream.captured())
+}
+
+func TestDownstreamClientRelayPolicy(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := settings.DownstreamClientPolicy
+	t.Cleanup(func() { settings.DownstreamClientPolicy = saved })
+	require.NoError(t, common.UnmarshalJsonStr(`{"enabled":true,"allow":[{"originator":"cli","ua_contains":["example"]}],"deny":[{"ua_contains":["old"]}]}`, &settings.DownstreamClientPolicy))
+	for _, path := range []string{
+		"/v1/models",
+		"/v1beta/models",
+		"/v1/responses",
+		"/mj/image/not-found",
+		"/fast/mj/image/not-found",
+		"/v1/tasks/not-found/artifacts/test/content",
+	} {
+		req, err := http.NewRequest(http.MethodGet, h.gateway.URL+path, nil)
+		require.NoError(t, err)
+		req.Header.Set("Authorization", "Bearer "+relayTestToken)
+		req.Header.Set("Originator", "CLI")
+		req.Header.Set("User-Agent", "Example old")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		resp.Body.Close()
+		assert.Equal(t, http.StatusForbidden, resp.StatusCode, path)
+	}
+	result := h.post(t, "/v1/chat/completions", relayTestBody)
+	assert.Equal(t, http.StatusForbidden, result.status)
+	assert.Zero(t, result.quota)
+	assert.Empty(t, h.upstream.captured())
+}
 
 func TestRelayClientCancellationDoesNotBlameChannel(t *testing.T) {
 	h := newRelayHarness(t)

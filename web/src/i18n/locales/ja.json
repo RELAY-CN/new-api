@@ -7648,6 +7648,16 @@
     "Zhipu": "Zhipu",
     "Zhipu GLM": "Zhipu GLM",
     "Zhipu V4": "Zhipu V 4",
-    "Zoom": "ズーム"
+    "Zoom": "ズーム",
+    "Aliases use the base model for access checks and billing. Request passthrough disables aliases.": "アクセス権の確認と課金には元のモデルを使用します。リクエストのパススルーが有効な場合、別名は使えません。",
+    "Anthropic → OpenAI compatibility": "Anthropic → OpenAI 互換",
+    "Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.": "deny の条件に 1 つでも一致すると拒否します。allow を設定した場合、originator が完全に一致し、User-Agent に ua_contains の全項目が含まれるルールが 1 つ以上必要です。大文字と小文字は区別しません。",
+    "Downstream client policy": "下流クライアントの制限",
+    "Fill client policy example": "制限の例を入力",
+    "Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.": "Originator と User-Agent で中継リクエストを絞り込みます。クライアントはこれらのヘッダーを変更できます。空欄にすると制限を解除します。",
+    "Gemini → OpenAI compatibility": "Gemini → OpenAI 互換",
+    "Invalid downstream client policy": "下流クライアントの制限設定が無効です",
+    "List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.": "Anthropic Messages のモデル一覧で、OpenAI モデルに -cc を付けます。例は gpt-5.5-cc です。",
+    "List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.": "Gemini の generateContent と streamGenerateContent 向けに、OpenAI モデルに -gg を付けて表示します。例は gpt-5.5-gg です。"
   }
 }

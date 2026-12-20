@@ -190,6 +190,9 @@ func TokenOrTaskArtifactAccessAuth(taskParam, artifactParam string) gin.HandlerF
 			TokenAuth()(c)
 			return
 		}
+		if !enforceDownstreamClientPolicy(c) {
+			return
+		}
 
 		taskID := c.Param(taskParam)
 		artifactKey := c.Param(artifactParam)

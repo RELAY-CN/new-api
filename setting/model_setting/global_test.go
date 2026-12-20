@@ -4,10 +4,42 @@ import (
 	"bytes"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestDownstreamClientPolicy(t *testing.T) {
+	settings := GetGlobalSettings()
+	previous := settings.DownstreamClientPolicy
+	t.Cleanup(func() { settings.DownstreamClientPolicy = previous })
+	load := func(raw string) {
+		t.Helper()
+		require.NoError(t, config.UpdateConfigFromMap(settings, map[string]string{"downstream_client_policy": raw}))
+	}
+	load(`{"enabled":true,"allow":[{"originator":" CLI ","ua_contains":["CODE","/1"]}],"deny":[{"originator":"bad","ua_contains":["blocked","legacy"]}]}`)
+	assert.True(t, AllowsDownstreamClient("cli", "Code/1.0"))
+	assert.False(t, AllowsDownstreamClient("cli", "Code/2.0"))
+	assert.False(t, AllowsDownstreamClient("cli-extra", "Code/1.0"))
+	assert.False(t, AllowsDownstreamClient("cli", "Code/1.0 LEGACY"))
+	assert.False(t, AllowsDownstreamClient("", "Code/1.0"))
+	load(`{"enabled":true,"deny":[{"originator":"bad","ua_contains":["bot"]}]}`)
+	assert.False(t, AllowsDownstreamClient(" BAD ", "other"))
+	assert.False(t, AllowsDownstreamClient("", "Robot"))
+	assert.True(t, AllowsDownstreamClient("", "other"), "removed allow rules must not survive a reload")
+	load(`{"enabled":false}`)
+	assert.True(t, AllowsDownstreamClient("bad", "bot"))
+	for _, raw := range []string{
+		`null`, `{}`, `{"enabled":true}`, `{"enabled":true,"allow":[{"originator":"cli"}]}`,
+		`{"enabled":true,"allow":[{"ua_contains":["cli"]}]}`, `{"enabled":true,"deny":[{}]}`,
+		`{"enabled":true,"deny":[{"ua_contains":[" "]}]}`, `{"enabled":true,"deny":[{"originator":"cli","ua_contain":["bot"]}]}`,
+	} {
+		var policy DownstreamClientPolicy
+		assert.Error(t, common.UnmarshalJsonStr(raw, &policy), raw)
+	}
+}
 
 func TestShouldPreserveThinkingSuffixExactAndRegex(t *testing.T) {
 	settings := GetGlobalSettings()

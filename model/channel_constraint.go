@@ -3,13 +3,16 @@ package model
 import (
 	"slices"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	kitdto "github.com/QuantumNous/new-api/relaykit/dto"
 )
 
 var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterRequestPath,
+	dto.FilterOpenAICompatibility,
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
@@ -90,8 +93,25 @@ func candidatePassesKindFilters(ch *Channel, exists bool, modelName string, kind
 	return true
 }
 
+// 发现和分发使用同一组可转换渠道。只读解析，避免在缓存读锁内修复配置或写库。
+func supportsOpenAICompatibility(channelType int, setting *string) bool {
+	switch channelType {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeAzure, constant.ChannelTypeOpenRouter,
+		constant.ChannelTypeNewAPI, constant.ChannelTypeSub2API, constant.ChannelTypeCodex:
+		if setting == nil || *setting == "" {
+			return true
+		}
+		var cfg kitdto.ChannelSettings
+		return common.UnmarshalJsonStr(*setting, &cfg) == nil && !cfg.PassThroughBodyEnabled
+	default:
+		return false
+	}
+}
+
 func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilter) bool {
 	switch filter.Kind {
+	case dto.FilterOpenAICompatibility:
+		return supportsOpenAICompatibility(ch.Type, ch.Setting)
 	case dto.FilterFailedChannels:
 		return filter.FailedChannelID != ch.Id
 	case dto.FilterRequestPath:

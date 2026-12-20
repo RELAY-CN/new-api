@@ -18,7 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
 import { useEffect } from 'react'
-import { useForm } from 'react-hook-form'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -43,6 +43,7 @@ import { Switch } from '@/components/ui/switch'
 import {
   SettingsForm,
   SettingsSwitchContent,
+  SettingsSwitchField,
   SettingsSwitchItem,
 } from '../components/settings-form-layout'
 import { SettingsPageFormActions } from '../components/settings-page-context'
@@ -76,6 +77,16 @@ const chatToResponsesPolicyAllChannelsExample = JSON.stringify(
   2
 )
 
+const clientPolicyExample = JSON.stringify(
+  {
+    enabled: true,
+    allow: [{ originator: 'codex_cli_rs', ua_contains: ['codex_cli_rs'] }],
+    deny: [{ ua_contains: ['blocked-client'] }],
+  },
+  null,
+  2
+)
+
 const jsonString = z.string().refine((value) => {
   const trimmed = value.trim()
   if (!trimmed) return true
@@ -92,6 +103,9 @@ const schema = z.object({
     pass_through_request_enabled: z.boolean(),
     thinking_model_blacklist: jsonString,
     chat_completions_to_responses_policy: jsonString,
+    anthropic_to_openai_enabled: z.boolean(),
+    gemini_to_openai_enabled: z.boolean(),
+    downstream_client_policy: jsonString,
   }),
   general_setting: z.object({
     ping_interval_enabled: z.boolean(),
@@ -106,6 +120,9 @@ type FlatGlobalModelSettings = {
   'global.pass_through_request_enabled': boolean
   'global.thinking_model_blacklist': string
   'global.chat_completions_to_responses_policy': string
+  'global.anthropic_to_openai_enabled': boolean
+  'global.gemini_to_openai_enabled': boolean
+  'global.downstream_client_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
 }
@@ -123,6 +140,13 @@ const flattenGlobalValues = (
     values.global.chat_completions_to_responses_policy,
     '{}'
   ),
+  'global.downstream_client_policy': normalizeJsonText(
+    values.global.downstream_client_policy,
+    '{"enabled":false}'
+  ),
+  'global.anthropic_to_openai_enabled':
+    values.global.anthropic_to_openai_enabled,
+  'global.gemini_to_openai_enabled': values.global.gemini_to_openai_enabled,
   'general_setting.ping_interval_enabled':
     values.general_setting.ping_interval_enabled,
   'general_setting.ping_interval_seconds':
@@ -155,7 +179,10 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
     form.reset(defaultValues as GlobalModelSettingsFormInput)
   }, [defaultValues, form])
 
-  const pingEnabled = form.watch('general_setting.ping_interval_enabled')
+  const pingEnabled = useWatch({
+    control: form.control,
+    name: 'general_setting.ping_interval_enabled',
+  })
 
   const onSubmit = async (values: GlobalModelSettingsFormValues) => {
     const flattenedDefaults = flattenGlobalValues(defaultValues)
@@ -315,6 +342,87 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
               )}
             />
           </div>
+
+          <Separator />
+
+          <div className='space-y-2'>
+            <FormField
+              control={form.control}
+              name='global.anthropic_to_openai_enabled'
+              render={({ field }) => (
+                <SettingsSwitchField
+                  controlId={field.name}
+                  label={t('Anthropic → OpenAI compatibility')}
+                  description={t(
+                    'List OpenAI models with the -cc suffix for Anthropic Messages, for example gpt-5.5-cc.'
+                  )}
+                  checked={field.value}
+                  onCheckedChange={field.onChange}
+                />
+              )}
+            />
+            <FormField
+              control={form.control}
+              name='global.gemini_to_openai_enabled'
+              render={({ field }) => (
+                <SettingsSwitchField
+                  controlId={field.name}
+                  label={t('Gemini → OpenAI compatibility')}
+                  description={t(
+                    'List OpenAI models with the -gg suffix for Gemini generateContent and streamGenerateContent, for example gpt-5.5-gg.'
+                  )}
+                  checked={field.value}
+                  onCheckedChange={field.onChange}
+                />
+              )}
+            />
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'Aliases use the base model for access checks and billing. Request passthrough disables aliases.'
+              )}
+            </p>
+          </div>
+
+          <Separator />
+
+          <FormField
+            control={form.control}
+            name='global.downstream_client_policy'
+            render={({ field }) => (
+              <FormItem>
+                <FormLabel>{t('Downstream client policy')}</FormLabel>
+                <FormDescription>
+                  {t(
+                    'Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.'
+                  )}{' '}
+                  {t(
+                    'Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.'
+                  )}
+                </FormDescription>
+                <FormControl>
+                  <JsonCodeEditor
+                    value={field.value}
+                    onChange={field.onChange}
+                    name={field.name}
+                    onBlur={field.onBlur}
+                    textareaRef={field.ref}
+                    ariaLabel={t('Downstream client policy')}
+                  />
+                </FormControl>
+                <FormMessage />
+                <div>
+                  <Button
+                    type='button'
+                    variant='outline'
+                    size='sm'
+                    onClick={() => field.onChange(clientPolicyExample)}
+                  >
+                    {t('Fill client policy example')}
+                  </Button>
+                </div>
+              </FormItem>
+            )}
+          />
 
           <Separator />
 
