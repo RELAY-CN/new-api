@@ -17,13 +17,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 
-export type ClientHeaderPreset = 'codex' | 'claude-code'
+export type ClientHeaderPreset = keyof typeof CLIENT_HEADER_PRESETS
 export type ClientHeaderPresetState = 'enabled' | 'disabled' | 'invalid'
 
-export const CLIENT_HEADER_PRESETS: Record<
-  ClientHeaderPreset,
-  Record<string, string>
-> = {
+export const CLIENT_HEADER_PRESETS = {
   // 预设写入静态身份字段，覆盖适配器默认头以满足上游客户端指纹校验。
   // Codex 窗口 ID 优先沿用真实客户端值，缺失时由其他 x-codex 头完成指纹识别。
   // shortcut: 版本值跟随当前 Sub2API 校验，升级上游客户端后需要同步。
@@ -39,6 +36,9 @@ export const CLIENT_HEADER_PRESETS: Record<
     'x-app': 'cli',
     'anthropic-version': '2023-06-01',
     'anthropic-beta': 'claude-code-20250219',
+  },
+  antigravity: {
+    'User-Agent': 'antigravity/hub/2.23.0 windows/amd64',
   },
 }
 
@@ -124,11 +124,11 @@ export function setClientHeaderPreset(
     return Object.keys(next).length === 0 ? '' : JSON.stringify(next, null, 2)
   }
 
-  const other =
-    CLIENT_HEADER_PRESETS[preset === 'codex' ? 'claude-code' : 'codex']
-  const headers = matchesPreset(parsed, other)
-    ? removePresetHeaders(parsed, other)
-    : parsed
+  const other = Object.values(CLIENT_HEADER_PRESETS).find(
+    (candidate) =>
+      candidate !== presetHeaders && matchesPreset(parsed, candidate)
+  )
+  const headers = other ? removePresetHeaders(parsed, other) : parsed
   const next = {
     ...removeHeaderNames(headers, Object.keys(presetHeaders)),
     ...presetHeaders,
