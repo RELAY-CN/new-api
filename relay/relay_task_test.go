@@ -35,7 +35,7 @@ func setupRelayChannelDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	previousDB := model.DB
 	previousType := common.MainDatabaseType()
-	previousCache := common.MemoryCacheEnabled
+	previousCache, previousRedis := common.MemoryCacheEnabled, common.RedisEnabled
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	sqlDB, err := database.DB()
@@ -44,14 +44,39 @@ func setupRelayChannelDB(t *testing.T) *gorm.DB {
 	require.NoError(t, database.AutoMigrate(&model.Channel{}))
 	model.DB = database
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
-	common.MemoryCacheEnabled = false
+	common.MemoryCacheEnabled, common.RedisEnabled = false, false
 	t.Cleanup(func() {
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
-		common.MemoryCacheEnabled = previousCache
+		common.MemoryCacheEnabled, common.RedisEnabled = previousCache, previousRedis
 		require.NoError(t, sqlDB.Close())
 	})
 	return database
+}
+
+func TestOriginTaskUsesReservedAccount(t *testing.T) {
+	db := setupRelayChannelDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Task{}))
+	channel := &model.Channel{Name: t.Name(), Type: constant.ChannelTypeNewAPI, Status: common.ChannelStatusEnabled,
+		Key: "first\nsecond", ChannelInfo: model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling, MultiKeyMaxConcurrency: map[int]int{1: 1}}}
+	require.NoError(t, db.Create(channel).Error)
+	task := &model.Task{TaskID: "origin", UserId: 7, ChannelId: channel.Id, PrivateData: model.TaskPrivateData{Key: "second"}}
+	require.NoError(t, db.Create(task).Error)
+	resolve := func() (*relaycommon.RelayInfo, *dto.TaskError) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/videos", nil)
+		t.Cleanup(func() { service.ReleaseChannelCapacity(c) })
+		info := &relaycommon.RelayInfo{UserId: task.UserId, ChannelMeta: &relaycommon.ChannelMeta{}, TaskRelayInfo: &relaycommon.TaskRelayInfo{OriginTaskID: task.TaskID}}
+		return info, ResolveOriginTask(c, info)
+	}
+	info, err := resolve()
+	require.Nil(t, err)
+	assert.Equal(t, "second", info.ApiKey)
+	assert.Equal(t, 1, info.ChannelMultiKeyIndex)
+	assert.True(t, info.ChannelIsMultiKey)
+	_, err = resolve()
+	require.NotNil(t, err)
+	assert.Equal(t, http.StatusTooManyRequests, err.StatusCode)
 }
 
 func TestRealtimeFetchAppliesChannelHeaderOverrides(t *testing.T) {

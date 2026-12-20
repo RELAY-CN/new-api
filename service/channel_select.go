@@ -314,7 +314,8 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				pin.Source, pin.ChannelId, lost.Source, lost.ChannelId,
 			))
 		}
-		channel, err := model.CacheGetChannel(pin.ChannelId)
+		var err error
+		channel, err = model.CacheGetChannel(pin.ChannelId)
 		if err != nil {
 			return nil, "", pinnedChannelUnavailable(pin, http.StatusBadRequest, i18n.MsgDistributorInvalidChannelId)
 		}
@@ -328,33 +329,31 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				FilterKind: kind, Channel: channel,
 			}
 		}
-		accepted, capacityErr := AcquireChannelCapacity(c, channel)
-		if capacityErr != nil {
-			return nil, "", ChannelCapacityError(capacityErr)
-		}
-		if !accepted {
-			retry.fullChannels = append(retry.fullChannels, channel.Id)
-			return nil, "", ChannelCapacityError(ErrChannelCapacity)
-		}
-		return channel, "", nil
 	}
 
 	usingGroup := retry.TokenGroup
-	if len(c.GetStringSlice("use_channel")) == 0 && retry.GetRetry() == 0 {
-		preferredChannelID, found := GetPreferredChannelByAffinity(c, modelName, usingGroup)
-		if key, _, matched := getChannelAffinityContext(c); !found && matched && RequestPolicy(c).SessionMode != "off" {
+	var binding channelBinding
+	var found bool
+	if (channel == nil || channel.ChannelInfo.IsMultiKey) && len(c.GetStringSlice("use_channel")) == 0 && retry.GetRetry() == 0 {
+		binding, found = preferredChannelBinding(c, modelName, usingGroup)
+		if key, _, matched := getChannelAffinityContext(c); matched && RequestPolicy(c).SessionMode != "off" {
 			session := lockPendingAffinity(key)
 			// 前一请求可能在首次缓存查询后完成，再读一次消除交接空窗。
 			if session.channelID > 0 {
-				preferredChannelID, found = session.channelID, true
-			} else if id, ok, err := getChannelAffinityCache().Get(key); err != nil {
-				common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", key, err))
-			} else if ok {
-				preferredChannelID, found = id, true
+				binding, found = session.channelBinding, true
+			} else if !found {
+				var err error
+				binding, found, err = getChannelAffinityCache().Get(key)
+				if err != nil {
+					common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", key, err))
+				}
 			}
 			defer func() {
 				if selectionErr == nil && channel != nil && (session.channelID == 0 || session.channelID == channel.Id) {
-					session.channelID = channel.Id
+					session.channelBinding = channelBinding{channelID: channel.Id}
+					if lease := channelLease(c, channel.Id); lease != nil {
+						session.fingerprint = lease.keyFingerprint
+					}
 					c.Set(ginKeyPendingAffinity, session)
 				} else {
 					session.release()
@@ -362,53 +361,83 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 				session.Unlock()
 			}()
 		}
-		if found {
-			affinityUsable := false
-			preferred, err := model.CacheGetChannel(preferredChannelID)
-			affinitySatisfied := false
-			if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
-				affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
-			}
-			if affinitySatisfied {
-				if usingGroup == "auto" {
-					userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-					for _, g := range GetRequestAutoGroups(c, userGroup) {
-						if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
-							selectGroup = g
-							common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
-							channel = preferred
-							affinityUsable = true
-							break
-						}
-					}
-				} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
-					channel = preferred
-					selectGroup = usingGroup
-					affinityUsable = true
-				}
-			}
-			if affinityUsable {
-				accepted, err := AcquireChannelCapacity(c, channel)
-				if err != nil {
-					return nil, selectGroup, ChannelCapacityError(err)
-				}
-				if !accepted {
-					if RequestPolicy(c).SessionMode == "strict" {
-						retry.fullChannels = append(retry.fullChannels, channel.Id)
-						return nil, selectGroup, ChannelCapacityError(ErrChannelCapacity)
-					}
-					channel = nil
-					c.Set(ginKeyChannelAffinitySkipRetry, false)
-				} else {
-					MarkChannelAffinityUsed(c, selectGroup, channel.Id)
-				}
-			}
-			if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
-				ClearCurrentChannelAffinityCache(c)
-			}
-			if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
+	}
+	// 固定渠道优先于组选路，渠道内的账号仍沿用同一会话绑定。
+	if channel != nil {
+		fingerprint := ""
+		if found && channel.Id == binding.channelID && binding.fingerprint != "" {
+			if boundKeyIndex(channel, binding.fingerprint) >= 0 {
+				fingerprint = binding.fingerprint
+			} else if RequestPolicy(c).SessionMode == "strict" {
 				return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
 			}
+		}
+		accepted, capacityErr := acquireChannelCapacity(c, channel, fingerprint)
+		if capacityErr != nil {
+			return nil, "", ChannelCapacityError(capacityErr)
+		}
+		if !accepted {
+			retry.fullChannels = append(retry.fullChannels, channel.Id)
+			return nil, "", ChannelCapacityError(ErrChannelCapacity)
+		}
+		if fingerprint != "" {
+			MarkChannelAffinityUsed(c, usingGroup, channel.Id)
+		}
+		return channel, "", nil
+	}
+	if found {
+		affinityUsable := false
+		preferred, err := model.CacheGetChannel(binding.channelID)
+		affinitySatisfied := false
+		if err == nil && preferred != nil && preferred.Status == common.ChannelStatusEnabled {
+			affinitySatisfied, _ = model.ChannelSatisfiesFilters(preferred, modelName, constraints.Filters)
+			if affinitySatisfied && preferred.ChannelInfo.IsMultiKey && binding.fingerprint != "" {
+				affinitySatisfied = boundKeyIndex(preferred, binding.fingerprint) >= 0
+				// 渠道可用但原账号失效时，严格绑定不能因清掉指纹而在下次请求换号。
+				if !affinitySatisfied && RequestPolicy(c).SessionMode == "strict" {
+					return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
+				}
+			}
+		}
+		if affinitySatisfied {
+			if usingGroup == "auto" {
+				userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+				for _, g := range GetRequestAutoGroups(c, userGroup) {
+					if model.IsChannelEnabledForGroupModel(g, modelName, preferred.Id) {
+						selectGroup = g
+						common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
+						channel = preferred
+						affinityUsable = true
+						break
+					}
+				}
+			} else if model.IsChannelEnabledForGroupModel(usingGroup, modelName, preferred.Id) {
+				channel = preferred
+				selectGroup = usingGroup
+				affinityUsable = true
+			}
+		}
+		if affinityUsable {
+			accepted, err := acquireChannelCapacity(c, channel, binding.fingerprint)
+			if err != nil {
+				return nil, selectGroup, ChannelCapacityError(err)
+			}
+			if !accepted {
+				if binding.fingerprint != "" || RequestPolicy(c).SessionMode == "strict" {
+					retry.fullChannels = append(retry.fullChannels, channel.Id)
+					return nil, selectGroup, ChannelCapacityError(ErrChannelCapacity)
+				}
+				channel = nil
+				c.Set(ginKeyChannelAffinitySkipRetry, false)
+			} else {
+				MarkChannelAffinityUsed(c, selectGroup, channel.Id)
+			}
+		}
+		if !affinityUsable && !ShouldKeepChannelAffinityOnChannelDisabled() {
+			ClearCurrentChannelAffinityCache(c)
+		}
+		if !affinityUsable && RequestPolicy(c).SessionMode == "strict" {
+			return nil, "", &ChannelSelectError{StatusCode: http.StatusServiceUnavailable, Message: "strict_session_binding_unavailable"}
 		}
 	}
 
@@ -416,7 +445,7 @@ func SelectChannelForRequest(c *gin.Context, modelName string, retry *RetryParam
 		var err error
 		var configured bool
 		channel, selectGroup, err = CacheGetRandomSatisfiedChannel(retry)
-		if errors.Is(err, ErrChannelCapacity) || errors.Is(err, ErrChannelCapacityStore) {
+		if errors.Is(err, ErrChannelCapacity) || errors.Is(err, ErrChannelCapacityStore) || errors.Is(err, errNoEnabledKeys) || errors.Is(err, errKeySelection) {
 			return nil, selectGroup, ChannelCapacityError(err)
 		}
 		if channel == nil && err == nil && len(c.GetStringSlice("use_channel")) == 0 {

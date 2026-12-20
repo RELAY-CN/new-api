@@ -2171,11 +2171,14 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 						decoderRejects, syncOnly bool
 						originPin, retry         bool
 						legacy, mapped, shared   bool
+						multiKey                 bool
 						wantStatus               int
 					}{
 						{name: "ordinary images bypass plugin decoder", decoderRejects: true},
 						{name: "ordinary images win by priority", ordinaryPriority: 20},
 						{name: "plugin images win by priority", pluginPriority: 20, wantPlugin: true},
+						{name: "plugin preselection keeps polling key", pluginOnly: true, multiKey: true, wantPlugin: true},
+						{name: "pinned preselection keeps polling key", pluginOnly: true, multiKey: true, pinPlugin: true, wantPlugin: true},
 						{name: "type 61 plugin remains usable", pluginOnly: true, wantPlugin: true},
 						{name: "Alibaba legacy channel remains usable", legacy: true, pluginOnly: true, wantPlugin: true},
 						{name: "OpenAI can win against Alibaba for qwen-image-3.0", legacy: true, ordinaryPriority: 20},
@@ -2238,6 +2241,10 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 								plugin.Type = tc.pluginType
 							}
 							plugin.SetSetting(kitdto.ChannelSettings{TaskPluginKey: key})
+							if tc.multiKey {
+								plugin.Key = "first\nsecond"
+								plugin.ChannelInfo = model.ChannelInfo{IsMultiKey: true, MultiKeySize: 2, MultiKeyMode: constant.MultiKeyModePolling}
+							}
 							if tc.legacy {
 								plugin.Type = constant.ChannelTypeAli
 							}
@@ -2344,7 +2351,11 @@ func TestRouteTaskPluginEndpointUsesSelectedChannel(t *testing.T) {
 									assert.Equal(t, body, got, "ordinary relay must receive the original body")
 								}
 								assert.Equal(t, expected.Id, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
-								assert.Equal(t, expected.Key, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+								wantKey := expected.Key
+								if tc.multiKey {
+									wantKey = expected.GetKeys()[0]
+								}
+								assert.Equal(t, wantKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey))
 								if tc.retry {
 									next, _, err := service.CacheGetRandomSatisfiedChannel(&service.RetryParam{Ctx: c, TokenGroup: "route-test", ModelName: modelName, Retry: common.GetPointer(1)})
 									require.NoError(t, err)

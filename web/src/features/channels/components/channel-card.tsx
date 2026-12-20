@@ -36,7 +36,7 @@ const SENSITIVE_MASK = '••••'
  * renderer via `flexRender`, so the table's information and interactions are
  * preserved: row selection, provider/multi-key type badge, id,
  * name/remark + warning icons, status (with tooltips), groups, inline
- * priority/weight spinners, balance refresh, response/test times, tag
+ * priority/weight spinners, concurrency, usage, response/test times, tag
  * expand-collapse, and the per-row (or per-tag) actions menu.
  */
 function ChannelCardComponent({
@@ -70,8 +70,8 @@ function ChannelCardComponent({
   const statusCell = renderCell('status')
   const actionsCell = renderCell('actions')
   const priorityCell = renderCell('priority')
-  const weightCell = renderCell('weight')
-  const balanceCell = renderCell('balance')
+  const concurrencyCell = renderCell('current_concurrency')
+  const usageCell = renderCell('used_quota')
   const responseCell = renderCell('response_time')
   const testCell = renderCell('test_time')
 
@@ -106,11 +106,9 @@ function ChannelCardComponent({
           </div>
         </div>
 
-        {/* Both rows share their columns: identity/balance on the left,
-          priority/response and weight/last tested on the right. */}
         <StatusBadgeTypeContext.Provider value='text'>
-          <div className='grid grid-cols-[minmax(0,1fr)_auto_auto] items-start gap-3'>
-            <div className='min-w-0 overflow-hidden text-sm'>
+          <div className='grid grid-cols-[minmax(0,1fr)_auto] items-start gap-3'>
+            <div className='col-span-2 min-w-0 overflow-hidden text-sm'>
               {!isTagRow && (
                 <div className={labelClass}>
                   #{sensitiveVisible ? row.original.id : SENSITIVE_MASK}
@@ -122,18 +120,20 @@ function ChannelCardComponent({
               data-column-id='priority'
               className='flex min-w-0 flex-col gap-1'
             >
-              <span className={labelClass}>{t('Priority')}</span>
+              <span className={labelClass}>
+                {t('Priority')}:{t('Weight')}
+              </span>
               {priorityCell}
             </div>
             <div className='flex min-w-0 flex-col gap-1'>
-              <span className={labelClass}>{t('Weight')}</span>
-              {weightCell}
+              <span className={labelClass}>{t('Concurrency')}</span>
+              <div className='flex min-h-7 items-center'>{concurrencyCell}</div>
             </div>
-            <dl className='col-span-3 grid grid-cols-subgrid gap-y-1'>
+            <dl className='col-span-2 grid grid-cols-[minmax(0,1fr)_auto_auto] gap-x-3 gap-y-1'>
               <div className='row-span-2 grid min-w-0 grid-rows-subgrid'>
-                <dt className={labelClass}>{t('Used / Remaining')}</dt>
+                <dt className={labelClass}>{t('Usage')}</dt>
                 <dd className='min-w-0 text-sm tabular-nums [&_[data-slot=status-badge]]:!ml-0 [&>div]:ml-0 [&>div]:flex-wrap [&>div]:gap-x-3'>
-                  {balanceCell ?? (
+                  {usageCell ?? (
                     <span className='text-muted-foreground'>-</span>
                   )}
                 </dd>

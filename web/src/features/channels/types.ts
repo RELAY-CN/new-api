@@ -28,6 +28,9 @@ export const channelInfoSchema = z.object({
   multi_key_status_list: z.record(z.string(), z.number()).optional(),
   multi_key_disabled_reason: z.record(z.string(), z.string()).optional(),
   multi_key_disabled_time: z.record(z.string(), z.number()).optional(),
+  multi_key_weight: z.record(z.string(), z.number()).optional(),
+  multi_key_remark: z.record(z.string(), z.string()).optional(),
+  multi_key_max_concurrency: z.record(z.string(), z.number()).optional(),
   multi_key_polling_index: z.number().default(0),
   multi_key_mode: z.enum(['random', 'polling']).default('random'),
 })
@@ -83,6 +86,7 @@ export const channelSchema = z.object({
   models: z.string().default(''),
   group: z.string().default('default'),
   used_quota: z.number().default(0),
+  current_concurrency: z.number().optional(),
   model_mapping: z.string().nullish(),
   status_code_mapping: z.string().nullish(),
   priority: z.number().nullish(),
@@ -110,6 +114,7 @@ export type Channel = z.infer<typeof channelSchema>
 // ============================================================================
 
 export interface ChannelSettings {
+  max_concurrency?: number
   task_plugin_key?: string
   task_extend_plugin_keys?: string[]
   /** Request processing instance ids, in the order they run. */
@@ -273,6 +278,9 @@ export interface CopyChannelResponse {
 export interface KeyStatus {
   index: number
   status: number // 1: enabled, 2: manual disabled, 3: auto disabled
+  max_concurrency?: number
+  weight?: number
+  remark?: string
   disabled_time?: number
   reason?: string
   key_preview?: string
@@ -312,7 +320,6 @@ export type ChannelSortBy =
   | 'id'
   | 'name'
   | 'priority'
-  | 'balance'
   | 'response_time'
   | 'test_time'
 
@@ -357,6 +364,7 @@ export interface MultiKeyManageParams {
   channel_id: number
   action:
     | 'get_key_status'
+    | 'update_key_metadata'
     | 'disable_key'
     | 'enable_key'
     | 'enable_all_keys'
@@ -364,6 +372,9 @@ export interface MultiKeyManageParams {
     | 'delete_key'
     | 'delete_disabled_keys'
   key_index?: number
+  weight?: number
+  max_concurrency?: number
+  remark?: string
   page?: number
   page_size?: number
   status?: number // 1=enabled, 2=manual_disabled, 3=auto_disabled

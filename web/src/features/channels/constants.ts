@@ -435,7 +435,6 @@ export const SORT_OPTIONS = [
   { value: 'priority', label: 'Priority (Default)' },
   { value: 'id', label: 'ID' },
   { value: 'name', label: 'Name' },
-  { value: 'balance', label: 'Balance' },
   { value: 'response_time', label: 'Response Time' },
 ] as const
 

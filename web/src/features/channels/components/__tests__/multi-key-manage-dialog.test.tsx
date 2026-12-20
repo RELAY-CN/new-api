@@ -17,7 +17,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen, waitFor, within } from '@testing-library/react'
+import {
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+  within,
+} from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import i18next from 'i18next'
 import { useEffect, useState } from 'react'
@@ -84,6 +90,65 @@ function OpenDialog(props: { channel: Channel }) {
   }, [props.channel, setCurrentRow])
   return <MultiKeyManageDialog open onOpenChange={() => {}} />
 }
+
+test('saves one key and keeps edits on other rows', async () => {
+  useAuthStore
+    .getState()
+    .auth.setUser({ id: 1, username: 'root', role: ROLE.SUPER_ADMIN })
+  const post = vi
+    .spyOn(api, 'post')
+    .mockResolvedValueOnce(
+      keyStatusResponse([
+        { index: 0, status: 1, weight: 2, max_concurrency: 7, remark: 'old' },
+        { index: 1, status: 1 },
+      ])
+    )
+    .mockResolvedValueOnce({ data: { success: true } })
+  const queryClient = new QueryClient()
+  const invalidate = vi.spyOn(queryClient, 'invalidateQueries')
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={queryClient}>
+      <ChannelsProvider>
+        <OpenDialog channel={channelSchema.parse(multiKeyChannel)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  const row = within(await screen.findByRole('row', { name: /^#1\s/ }))
+  const second = within(screen.getByRole('row', { name: /^#2\s/ }))
+  expect(row.getByLabelText('Maximum concurrency')).toHaveValue(7)
+  fireEvent.change(second.getByLabelText('Key remark'), {
+    target: { value: 'draft' },
+  })
+  fireEvent.change(row.getByLabelText('Key weight'), {
+    target: { value: '2.5' },
+  })
+  await user.click(row.getByRole('button', { name: 'Save' }))
+  expect(post).toHaveBeenCalledTimes(1)
+  fireEvent.change(row.getByLabelText('Key weight'), { target: { value: '5' } })
+  fireEvent.change(row.getByLabelText('Key remark'), { target: { value: '' } })
+  fireEvent.change(row.getByLabelText('Maximum concurrency'), {
+    target: { value: '0' },
+  })
+  await user.click(row.getByRole('button', { name: 'Save' }))
+  expect(post).toHaveBeenCalledTimes(2)
+  expect(post).toHaveBeenLastCalledWith(
+    '/api/channel/multi_key/manage',
+    {
+      channel_id: 7,
+      action: 'update_key_metadata',
+      key_index: 0,
+      weight: 5,
+      remark: '',
+      max_concurrency: 0,
+    },
+    expect.anything()
+  )
+  expect(invalidate).toHaveBeenCalledWith({
+    queryKey: channelsQueryKeys.lists(),
+  })
+  expect(second.getByLabelText('Key remark')).toHaveValue('draft')
+})
 
 test('translates the disabled reasons the server writes and shows upstream text as written', async () => {
   i18next.addResourceBundle('zhCN', 'translation', {

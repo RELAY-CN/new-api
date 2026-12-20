@@ -110,12 +110,14 @@ func WaitForUserConcurrency(c *gin.Context, id int) error {
 }
 
 func WaitForChannelCapacity(c *gin.Context, channel *model.Channel) (bool, error) {
-	ok, err := AcquireChannelCapacity(c, channel)
+	// WebSocket 后续请求已校验并恢复连接的密钥，等待期间也不能换账号。
+	fingerprint := model.ChannelKeyFingerprint(common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+	ok, err := acquireChannelCapacity(c, channel, fingerprint)
 	if ok || err != nil {
 		return ok, err
 	}
 	waitErr := channelWaiters.wait(c.Request.Context(), []int{channel.Id}, capacityWait, func() bool {
-		ok, err = AcquireChannelCapacity(c, channel)
+		ok, err = acquireChannelCapacity(c, channel, fingerprint)
 		return ok || err != nil
 	})
 	if errors.Is(waitErr, context.Canceled) {

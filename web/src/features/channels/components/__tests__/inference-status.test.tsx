@@ -44,7 +44,7 @@ import { CHANNEL_TYPE_VLLM, CHANNEL_TYPE_SGLANG } from '../../constants'
 import type { InferenceStatus } from '../../lib/inference-status'
 import { channelSchema } from '../../types'
 import { ChannelRowActionsLayoutContext } from '../channel-row-actions-context'
-import { BalanceCell } from '../channels-columns'
+import { UsageCell } from '../channels-columns'
 import { ChannelsDialogs } from '../channels-dialogs'
 import { ChannelsProvider } from '../channels-provider'
 import { InferenceStatusDialog } from '../dialogs/inference-status-dialog'
@@ -143,7 +143,7 @@ it.each([
     type: CHANNEL_TYPE_SGLANG,
   },
 ])(
-  'opens $name status from the balance cell in $layout view using $action',
+  'opens $name status from the UsageCell in $layout view using $action',
   async ({ layout, action, provider, name, type }) => {
     const get = vi.spyOn(api, 'get').mockImplementation(async (url) => {
       if (url === `/api/channel/42/${provider}/status`) {
@@ -167,7 +167,7 @@ it.each([
       <QueryClientProvider client={client}>
         <ChannelsProvider>
           <ChannelRowActionsLayoutContext.Provider value={layout}>
-            <BalanceCell channel={channel} />
+            <UsageCell channel={channel} />
           </ChannelRowActionsLayoutContext.Provider>
           <ChannelsDialogs />
         </ChannelsProvider>

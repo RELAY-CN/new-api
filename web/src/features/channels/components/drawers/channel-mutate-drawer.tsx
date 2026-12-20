@@ -55,6 +55,7 @@ import { type SubmitErrorHandler, useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { StaticDataTable } from '@/components/data-table'
 import {
   sideDrawerContentClassName,
   sideDrawerFooterClassName,
@@ -176,6 +177,10 @@ import {
   getAdvancedCustomStats,
   transformChannelToFormDefaults,
   type ChannelFormValues,
+  keyMetadataDraft,
+  multiKeyInputs,
+  parseKeyMetadata,
+  type KeyMetadataDraft,
   deduplicateKeys,
   getKeyPromptForType,
   parseModelsString,
@@ -238,6 +243,7 @@ import {
   type ModelMappingDraftRequest,
 } from '../model-mapping-editor'
 import { ModelRedirectPanel } from '../model-redirect-panel'
+import { multiKeyColumns } from '../multi-key-columns'
 import { PluginChannelRoutes } from '../plugin-channel-routes'
 import { ResponsesWebSocketSetting } from '../responses-websocket-setting'
 import { UpstreamModelSelection } from '../upstream-model-selection'
@@ -661,6 +667,28 @@ export function ChannelMutateDrawer({
   const currentModelMapping = formValues.model_mapping
   const awsKeyType = formValues.aws_key_type
   const vertexKeyType = formValues.vertex_key_type
+  const [keyDrafts, setKeyDrafts] = useState(
+    new Map<string, KeyMetadataDraft>()
+  )
+  const keyRows = useMemo(() => {
+    if (isEditing || multiKeyMode !== 'multi_to_single' || !currentKey) {
+      return []
+    }
+    return multiKeyInputs(
+      currentKey,
+      currentType === 41 && vertexKeyType !== 'api_key'
+    ).map((row) => ({
+      ...row,
+      draft: keyDrafts.get(row.identity) ?? keyMetadataDraft(),
+    }))
+  }, [
+    isEditing,
+    multiKeyMode,
+    currentKey,
+    currentType,
+    vertexKeyType,
+    keyDrafts,
+  ])
   const upstreamModelUpdateCheckEnabled =
     formValues.upstream_model_update_check_enabled
   const currentSettings = formValues.settings
@@ -1134,6 +1162,7 @@ export function ChannelMutateDrawer({
   useEffect(() => {
     if (!open) {
       setModelConfiguration(null)
+      setKeyDrafts(new Map())
       form.reset(CHANNEL_FORM_DEFAULT_VALUES)
       loadedForm.current = null
       setProviderTarget(null)
@@ -1865,6 +1894,22 @@ export function ChannelMutateDrawer({
       // another provider.
       const loginPlugin = pluginLogin ? boundTaskPlugin : undefined
       if (loginPlugin) data.key = ''
+      if (
+        !loginPlugin &&
+        !isEditing &&
+        data.multi_key_mode === 'multi_to_single'
+      ) {
+        data.multi_key_metadata = []
+        for (const { index, draft } of keyRows) {
+          const parsed = parseKeyMetadata(draft)
+          if (!parsed.data) {
+            setConfigurationSection('connection')
+            toast.error(`#${index + 1} ${t(parsed.error)}`)
+            return
+          }
+          data.multi_key_metadata.push({ index, ...parsed.data })
+        }
+      }
 
       try {
         const result = await channelMutation.mutateAsync(data)
@@ -1882,6 +1927,7 @@ export function ChannelMutateDrawer({
     [
       isEditing,
       pluginLogin,
+      keyRows,
       boundTaskPlugin,
       pluginConfigSchema,
       providerTarget,
@@ -4903,6 +4949,21 @@ export function ChannelMutateDrawer({
                 />
               )}
 
+              {!pluginLogin && keyRows.length > 0 && (
+                <StaticDataTable
+                  className='max-h-72 overflow-auto'
+                  data={keyRows}
+                  getRowKey={(row) => row.index}
+                  columns={multiKeyColumns<(typeof keyRows)[number]>(
+                    t,
+                    (row, draft) =>
+                      setKeyDrafts((current) =>
+                        new Map(current).set(row.identity, draft)
+                      )
+                  )}
+                />
+              )}
+
               {(isMultiKeyChannel ||
                 (!isEditing && multiKeyMode === 'multi_to_single')) && (
                 <FormField
@@ -4943,16 +5004,15 @@ export function ChannelMutateDrawer({
                         </SelectContent>
                       </Select>
                       <FormDescription>
-                        {multiKeyType === 'polling' ? (
+                        {t(
+                          'Keys are selected by weight. Matching sessions reuse the same key. A key limit of 0 means unlimited.'
+                        )}
+                        {multiKeyType === 'polling' && (
                           <span className='text-warning'>
                             {t(
                               'Polling mode requires Redis and memory cache, otherwise performance will be significantly degraded'
                             )}
                           </span>
-                        ) : (
-                          t(
-                            'Randomly select a key from the pool for each request'
-                          )
                         )}
                       </FormDescription>
                       <FormMessage />

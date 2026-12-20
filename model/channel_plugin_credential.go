@@ -70,6 +70,11 @@ func sqliteChannelKeyLock(channelID int) *sync.Mutex {
 // stored channel afterwards is returned, a new key is published to this
 // node's channel cache, and a new status to the channel's abilities.
 func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*Channel, error) {
+	return updateChannelLocked(channelID, update, true)
+}
+
+// 轮询只推进游标，每次请求都广播渠道配置变更会触发无用的全量重载。
+func updateChannelLocked(channelID int, update func(channel *Channel) error, notify bool) (*Channel, error) {
 	var channel Channel
 	var keyChanged, statusChanged, written bool
 	// changes runs update on channel and returns the columns it changed.
@@ -138,7 +143,7 @@ func UpdateChannelLocked(channelID int, update func(channel *Channel) error) (*C
 			return nil, err
 		}
 	}
-	if written {
+	if written && notify {
 		defer BumpSyncTopic(SyncTopicChannels)
 	}
 	if keyChanged {

@@ -52,6 +52,7 @@ import { useAuthStore } from '@/stores/auth-store'
 
 import {
   getMultiKeyStatus,
+  manageMultiKeys,
   enableMultiKey,
   disableMultiKey,
   deleteMultiKey,
@@ -69,11 +70,15 @@ import {
   getMultiKeyStatusConfig,
   getMultiKeyConfirmMessage,
   isDestructiveAction,
+  keyMetadataDraft,
+  parseKeyMetadata,
+  type KeyMetadataDraft,
 } from '../../lib'
 import { formatChannelBalanceSummary } from '../../lib/channel-balance'
 import type { KeyStatus, MultiKeyConfirmAction } from '../../types'
 import { ChannelBalanceDetails } from '../channel-balance-details'
 import { useChannels } from '../channels-provider'
+import { multiKeyColumns } from '../multi-key-columns'
 import { StatisticsCard } from './multi-key-statistics-card'
 import { MultiKeyTableRowActions } from './multi-key-table-row-actions'
 
@@ -104,7 +109,9 @@ export function MultiKeyManageDialog({
 
   // Data state
   const [isLoading, setIsLoading] = useState(false)
-  const [keys, setKeys] = useState<KeyStatus[]>([])
+  const [keys, setKeys] = useState<(KeyStatus & { draft: KeyMetadataDraft })[]>(
+    []
+  )
   const [currentPage, setCurrentPage] = useState(1)
   const [pageSize, setPageSize] = useState(10)
   const [total, setTotal] = useState(0)
@@ -112,6 +119,7 @@ export function MultiKeyManageDialog({
   const [enabledCount, setEnabledCount] = useState(0)
   const [manualDisabledCount, setManualDisabledCount] = useState(0)
   const [autoDisabledCount, setAutoDisabledCount] = useState(0)
+  const [saving, setSaving] = useState(false)
 
   // UI state
   const [statusFilter, setStatusFilter] = useState<number | null>(null)
@@ -164,7 +172,10 @@ export function MultiKeyManageDialog({
       )
 
       if (response.success && response.data) {
-        setKeys(response.data.keys || [])
+        const responseKeys = response.data.keys || []
+        setKeys(
+          responseKeys.map((key) => ({ ...key, draft: keyMetadataDraft(key) }))
+        )
         setTotal(response.data.total || 0)
         setCurrentPage(response.data.page || 1)
         setPageSize(response.data.page_size || 10)
@@ -179,6 +190,47 @@ export function MultiKeyManageDialog({
       handleServerError(error, t('Failed to load key status'))
     } finally {
       setIsLoading(false)
+    }
+  }
+
+  const updateKeyMetadata = async (key: (typeof keys)[number]) => {
+    if (!currentRow || !canEditSensitive || saving) return
+    const parsed = parseKeyMetadata(key.draft)
+    if (!parsed.data) {
+      toast.error(t(parsed.error))
+      return
+    }
+    setSaving(true)
+    try {
+      const response = await manageMultiKeys({
+        channel_id: currentRow.id,
+        action: 'update_key_metadata',
+        key_index: key.index,
+        ...parsed.data,
+      })
+      if (response.success) {
+        toast.success(getServerMessage(response) || t('Operation successful'))
+        setKeys((current) =>
+          current.map((row) =>
+            row === key
+              ? {
+                  ...row,
+                  ...parsed.data,
+                  draft: keyMetadataDraft({ ...row, ...parsed.data }),
+                }
+              : row
+          )
+        )
+        void queryClient.invalidateQueries({
+          queryKey: channelsQueryKeys.lists(),
+        })
+      } else {
+        handleServerError(response, t('Operation failed'))
+      }
+    } catch (error: unknown) {
+      handleServerError(error, t('Operation failed'))
+    } finally {
+      setSaving(false)
     }
   }
 
@@ -436,12 +488,31 @@ export function MultiKeyManageDialog({
                 data={keys}
                 getRowKey={(key) => key.index}
                 columns={[
+                  ...multiKeyColumns<(typeof keys)[number]>(
+                    t,
+                    (key, draft) => {
+                      setKeys((current) =>
+                        current.map((row) =>
+                          row === key ? { ...row, draft } : row
+                        )
+                      )
+                    },
+                    !canEditSensitive || saving
+                  ),
                   {
-                    id: 'index',
-                    header: t('Index'),
-                    className: 'w-20',
-                    cellClassName: 'font-mono text-sm',
-                    cell: (key) => `#${key.index + 1}`,
+                    id: 'save',
+                    header: '',
+                    cell: (key) =>
+                      canEditSensitive && (
+                        <Button
+                          size='sm'
+                          variant='outline'
+                          disabled={saving}
+                          onClick={() => void updateKeyMetadata(key)}
+                        >
+                          {t('Save')}
+                        </Button>
+                      ),
                   },
                   {
                     id: 'status',

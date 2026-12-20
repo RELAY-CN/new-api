@@ -11,6 +11,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/pkg/cachex"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -35,7 +36,7 @@ const (
 
 var (
 	channelAffinityCacheOnce sync.Once
-	channelAffinityCache     *cachex.HybridCache[int]
+	channelAffinityCache     *cachex.HybridCache[channelBinding]
 
 	channelAffinityUsageCacheStatsOnce  sync.Once
 	channelAffinityUsageCacheStatsCache *cachex.HybridCache[ChannelAffinityUsageCacheCounters]
@@ -81,7 +82,30 @@ type ChannelAffinityCacheStats struct {
 	CacheAlgo     string         `json:"cache_algo"`
 }
 
-func getChannelAffinityCache() *cachex.HybridCache[int] {
+// 渠道和账号以同一条记录交接，避免分别写入时出现跨账号的缓存命中。
+type channelBinding struct {
+	channelID   int
+	fingerprint string
+}
+
+type channelBindingCodec struct{}
+
+func (channelBindingCodec) Encode(b channelBinding) (string, error) {
+	id := strconv.Itoa(b.channelID)
+	if b.fingerprint == "" {
+		return id, nil
+	}
+	return id + ":" + b.fingerprint, nil
+}
+
+func (channelBindingCodec) Decode(value string) (channelBinding, error) {
+	// 兼容原先只存渠道 ID 的缓存。
+	id, fingerprint, _ := strings.Cut(value, ":")
+	channelID, err := strconv.Atoi(id)
+	return channelBinding{channelID: channelID, fingerprint: fingerprint}, err
+}
+
+func getChannelAffinityCache() *cachex.HybridCache[channelBinding] {
 	channelAffinityCacheOnce.Do(func() {
 		setting := operation_setting.GetChannelAffinitySetting()
 		capacity := setting.MaxEntries
@@ -93,15 +117,15 @@ func getChannelAffinityCache() *cachex.HybridCache[int] {
 			defaultTTLSeconds = 3600
 		}
 
-		channelAffinityCache = cachex.NewHybridCache[int](cachex.HybridCacheConfig[int]{
+		channelAffinityCache = cachex.NewHybridCache[channelBinding](cachex.HybridCacheConfig[channelBinding]{
 			Namespace: cachex.Namespace(channelAffinityCacheNamespace),
 			Redis:     common.RDB,
 			RedisEnabled: func() bool {
 				return common.RedisEnabled && common.RDB != nil
 			},
-			RedisCodec: cachex.IntCodec{},
-			Memory: func() *hot.HotCache[string, int] {
-				return hot.NewHotCache[string, int](hot.LRU, capacity).
+			RedisCodec: channelBindingCodec{},
+			Memory: func() *hot.HotCache[string, channelBinding] {
+				return hot.NewHotCache[string, channelBinding](hot.LRU, capacity).
 					WithTTL(time.Duration(defaultTTLSeconds) * time.Second).
 					WithJanitor().
 					Build()
@@ -566,9 +590,9 @@ func ApplyChannelAffinityOverrideTemplate(c *gin.Context, paramOverride map[stri
 // 首次选路到首个成功响应之间，共用临时绑定。只串行化同一会话的选路，不锁住上游或排队。
 type pendingAffinity struct {
 	sync.Mutex
-	key       string
-	channelID int
-	refs      int
+	key string
+	channelBinding
+	refs int
 }
 
 var pendingSessions = struct {
@@ -599,10 +623,15 @@ func (p *pendingAffinity) release() {
 }
 
 func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup string) (int, bool) {
+	binding, found := preferredChannelBinding(c, modelName, usingGroup)
+	return binding.channelID, found
+}
+
+func preferredChannelBinding(c *gin.Context, modelName string, usingGroup string) (channelBinding, bool) {
 	setting := operation_setting.GetChannelAffinitySetting()
 	state := RequestPolicy(c)
 	if setting == nil || !setting.Enabled {
-		return 0, false
+		return channelBinding{}, false
 	}
 	path := ""
 	if c != nil && c.Request != nil && c.Request.URL != nil {
@@ -665,20 +694,17 @@ func GetPreferredChannelByAffinity(c *gin.Context, modelName string, usingGroup 
 
 		state.AddEvent(PolicyEvent{Decision: PolicyDecision{Action: "match", Reason: "session_rule_matched", Source: "session_rule"}})
 		if state.SessionMode == "off" {
-			return 0, false
+			return channelBinding{}, false
 		}
 		cache := getChannelAffinityCache()
-		channelID, found, err := cache.Get(cacheKeySuffix)
+		binding, found, err := cache.Get(cacheKeySuffix)
 		if err != nil {
 			common.SysError(common.LogText("channel affinity cache get failed: key=%s, err=%v", cacheKeyFull, err))
-			return 0, false
+			return channelBinding{}, false
 		}
-		if found {
-			return channelID, true
-		}
-		return 0, false
+		return binding, found
 	}
-	return 0, false
+	return channelBinding{}, false
 }
 
 func ShouldSkipRetryAfterChannelAffinityFailure(c *gin.Context) bool {
@@ -804,7 +830,23 @@ func RecordChannelAffinity(c *gin.Context, channelID int) {
 		ttlSeconds = 3600
 	}
 	cache := getChannelAffinityCache()
-	if err := cache.SetWithTTL(cacheKey, channelID, time.Duration(ttlSeconds)*time.Second); err != nil {
+	binding := channelBinding{channelID: channelID}
+	if current := c.GetInt("channel_id"); current > 0 && current != channelID {
+		// 未开启成功后切换时，重试渠道的密钥不能写进原渠道的绑定。
+		if pending, ok := c.Get(ginKeyPendingAffinity); ok && pending != nil {
+			session := pending.(*pendingAffinity)
+			session.Lock()
+			binding = session.channelBinding
+			session.Unlock()
+		} else {
+			return
+		}
+	} else if lease := channelLease(c, channelID); lease != nil {
+		binding.fingerprint = lease.keyFingerprint
+	} else if common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) {
+		binding.fingerprint = model.ChannelKeyFingerprint(common.GetContextKeyString(c, constant.ContextKeyChannelKey))
+	}
+	if err := cache.SetWithTTL(cacheKey, binding, time.Duration(ttlSeconds)*time.Second); err != nil {
 		common.SysError(common.LogText("channel affinity cache set failed: key=%s, err=%v", cacheKey, err))
 	}
 }

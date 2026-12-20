@@ -17,172 +17,77 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
-import userEvent from '@testing-library/user-event'
-import { toast } from 'sonner'
-import { afterEach, beforeEach, expect, test, vi } from 'vitest'
+import { cleanup, render, screen } from '@testing-library/react'
+import { afterEach, expect, test } from 'vitest'
 
-import { api } from '@/lib/api'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { formatQuotaWithCurrency } from '@/lib/currency'
 
-import type { TaskPluginOption } from '../../api'
-import { channelSchema, type ChannelBalanceDetail } from '../../types'
-import { BalanceCell } from '../channels-columns'
+import { channelSchema } from '../../types'
+import { ConcurrencyCell, UsageCell } from '../channels-columns'
 import { ChannelsProvider } from '../channels-provider'
 
-const originalAuth = useAuthStore.getState().auth
-let client: QueryClient
-const pluginOptions: TaskPluginOption[] = [
-  { key: 'with-balance', name: 'With balance', models: [], balance: true },
-  { key: 'no-balance', name: 'No balance', models: [], balance: false },
-]
+const channel = channelSchema.parse({
+  id: 5,
+  name: 'Channel',
+  type: 1,
+  key: '',
+  status: 1,
+  created_time: 1,
+  test_time: 0,
+  response_time: 0,
+  balance: 42,
+  balance_updated_time: 0,
+  balance_detail: { amount: 42, currency: 'CNY' },
+  used_quota: 500000,
+  current_concurrency: 3,
+  setting: '{"max_concurrency":10}',
+})
 
-function pluginChannel(
-  pluginKey: string,
-  balanceDetail?: ChannelBalanceDetail | null
-) {
-  return channelSchema.parse({
-    id: 5,
-    name: 'Plugin channel',
-    type: 61,
-    key: '',
-    status: 1,
-    created_time: 1,
-    test_time: 0,
-    response_time: 0,
-    balance: 3,
-    balance_updated_time: 1_762_000_000,
-    setting: JSON.stringify({ task_plugin_key: pluginKey }),
-    balance_detail: balanceDetail,
-  })
-}
+afterEach(cleanup)
 
-function renderCell(channel: ReturnType<typeof pluginChannel>) {
-  return render(
-    <QueryClientProvider client={client}>
+test('the usage cell shows the quota without upstream balance or query controls', () => {
+  const { container } = render(
+    <QueryClientProvider client={new QueryClient()}>
       <ChannelsProvider>
-        <BalanceCell channel={channel} />
+        <UsageCell channel={channel} />
       </ChannelsProvider>
     </QueryClientProvider>
   )
-}
+  expect(container).toHaveTextContent(
+    formatQuotaWithCurrency(500000, {
+      digitsLarge: 2,
+      digitsSmall: 4,
+      abbreviate: true,
+    })
+  )
+  expect(container).not.toHaveTextContent('42')
+  expect(screen.queryByRole('button')).toBeNull()
+})
 
-beforeEach(() => {
-  client = new QueryClient({
-    defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
-  })
-  useAuthStore.setState({
-    auth: {
-      ...originalAuth,
-      user: { id: 1, username: 'root', role: ROLE.SUPER_ADMIN },
-    },
-  })
-  vi.spyOn(api, 'get').mockImplementation(async (url) => {
-    if (url === '/api/task_plugin_options') {
-      return { data: { success: true, data: pluginOptions } }
+test.each([
+  [true, { 0: 4, 1: 5 }, '3/10 (9)'],
+  [true, { 0: 4, 1: 0 }, '3/10'],
+  [true, { 0: 4 }, '3/10'],
+  [false, { 0: 4, 1: 5 }, '3/10'],
+] as const)(
+  'concurrency respects multi-key mode %s and limits %j',
+  (multi, limits, expected) => {
+    const item = {
+      ...channel,
+      channel_info: {
+        ...channel.channel_info,
+        is_multi_key: multi,
+        multi_key_size: 2,
+        multi_key_max_concurrency: limits,
+      },
     }
-    if (url === '/api/channel/update_balance/5') {
-      return {
-        data: {
-          success: true,
-          message: '',
-          balance: 12,
-          balance_detail: {
-            amount: 88,
-            currency: 'CNY',
-            unlimited: false,
-            windows: [],
-          },
-        },
-      }
-    }
-    throw new Error(`Unexpected GET ${url}`)
-  })
-})
-
-afterEach(() => {
-  cleanup()
-  client.clear()
-  useAuthStore.setState({ auth: originalAuth })
-  vi.restoreAllMocks()
-})
-
-test('a balance in another currency is shown in that currency, and a query reports it the same way', async () => {
-  const success = vi.spyOn(toast, 'success')
-  const user = userEvent.setup()
-  renderCell(
-    pluginChannel('with-balance', {
-      amount: 42,
-      currency: 'CNY',
-      unlimited: false,
-      windows: [],
-    })
-  )
-
-  const badge = await screen.findByText('CN¥42')
-  await user.click(badge)
-  await waitFor(() =>
-    expect(success).toHaveBeenCalledWith('Balance updated: CN¥88')
-  )
-})
-
-test('an unlimited balance says so', async () => {
-  renderCell(
-    pluginChannel('with-balance', {
-      amount: null,
-      currency: 'USD',
-      unlimited: true,
-      windows: [],
-    })
-  )
-
-  expect(await screen.findByText('Unlimited')).toBeInTheDocument()
-})
-
-test('a balance of limits only shows its fullest limit, and the hover lists every limit, the update time and the last error', async () => {
-  const user = userEvent.setup()
-  renderCell(
-    pluginChannel('with-balance', {
-      amount: null,
-      currency: 'USD',
-      unlimited: false,
-      windows: [
-        { name: '5-hour', used: 45, limit: 50, unit: 'requests' },
-        { name: { en: 'Weekly', zh: '每周' }, used: 10, limit: 100 },
-      ],
-      error: 'Upstream answered 429',
-    })
-  )
-
-  const badge = (await screen.findByText('90% used')).parentElement
-  expect(badge).toHaveClass('text-destructive')
-  expect(badge?.querySelector('svg')).not.toBeNull()
-
-  await user.hover(screen.getByText('90% used'))
-  expect(await screen.findByText(/^5-hour: 45 \/ 50 requests$/)).toBeVisible()
-  expect(screen.getByText(/^Weekly: 10 \/ 100$/)).toBeVisible()
-  expect(screen.getByText(/^Last updated:/)).toBeVisible()
-  expect(screen.getByText('Last error: Upstream answered 429')).toBeVisible()
-  expect(screen.getByText('Click to update balance')).toBeVisible()
-})
-
-test('a plugin channel whose plugin cannot query a balance shows none and offers no query', async () => {
-  const user = userEvent.setup()
-  renderCell(pluginChannel('no-balance'))
-
-  await waitFor(() =>
-    expect(api.get).toHaveBeenCalledWith('/api/task_plugin_options')
-  )
-  const badge = await screen.findByText('-')
-  await user.hover(badge)
-  const tooltip = await waitFor(() => {
-    const content = document.querySelector('[data-slot="tooltip-content"]')
-    expect(content).not.toBeNull()
-    return content
-  })
-  expect(tooltip).toHaveTextContent(/-$/)
-  expect(tooltip).not.toHaveTextContent('Click to update balance')
-  await user.click(badge)
-  expect(api.get).not.toHaveBeenCalledWith('/api/channel/update_balance/5')
-})
+    const { container } = render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ChannelsProvider>
+          <ConcurrencyCell channel={item} />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+    expect(container.textContent).toBe(expected)
+  }
+)

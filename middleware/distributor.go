@@ -106,14 +106,21 @@ func Distribute() func(c *gin.Context) {
 			}
 			usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
 			var selectErr *service.ChannelSelectError
-			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists && !pinned {
-				if selected, ok := value.(taskPluginEndpointSelection); ok && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
-					if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
-						accepted, capacityErr := service.AcquireChannelCapacity(c, selected.Channel)
-						if capacityErr != nil {
-							selectErr = service.ChannelCapacityError(capacityErr)
-						} else if accepted {
-							channel = selected.Channel
+			if value, exists := c.Get(contextKeyTaskPluginEndpointSelection); exists {
+				if selected, ok := value.(taskPluginEndpointSelection); ok {
+					selectedMatchesPin := !pinned
+					if pinned {
+						pin, found, _ := constraints.ResolvedPin()
+						selectedMatchesPin = found && selected.Channel != nil && pin.ChannelId == selected.Channel.Id
+					}
+					if selectedMatchesPin && selected.Model == modelRequest.Model && selected.Channel != nil && selected.Channel.Status == common.ChannelStatusEnabled {
+						if matches, _ := model.ChannelSatisfiesFilters(selected.Channel, modelRequest.Model, constraints.Filters); matches {
+							accepted, capacityErr := service.AcquireChannelCapacityForFingerprint(c, selected.Channel, selected.KeyFingerprint)
+							if capacityErr != nil {
+								selectErr = service.ChannelCapacityError(capacityErr)
+							} else if accepted {
+								channel = selected.Channel
+							}
 						}
 					}
 				}
@@ -717,7 +724,7 @@ func SetupContextForSelectedChannel(c *gin.Context, channel *model.Channel, mode
 	common.SetContextKey(c, constant.ContextKeyChannelModelMapping, channel.GetModelMapping())
 	common.SetContextKey(c, constant.ContextKeyChannelStatusCodeMapping, channel.GetStatusCodeMapping())
 
-	key, index, newAPIError := channel.GetNextEnabledKey()
+	key, index, newAPIError := service.SelectedChannelKey(c, channel)
 	if newAPIError != nil {
 		return newAPIError
 	}

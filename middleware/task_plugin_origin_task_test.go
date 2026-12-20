@@ -26,14 +26,17 @@ import (
 func setupOriginTaskDB(t *testing.T) {
 	t.Helper()
 	previousDB := model.DB
+	previousRedis := common.RedisEnabled
 	previousType := common.MainDatabaseType()
 	database, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
 	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.Channel{}))
 	model.DB = database
+	common.RedisEnabled = false
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	t.Cleanup(func() {
 		model.DB = previousDB
+		common.RedisEnabled = previousRedis
 		common.SetMainDatabaseType(previousType)
 	})
 }

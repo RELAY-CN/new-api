@@ -185,6 +185,66 @@ func TestChannelCapacityRouting(t *testing.T) {
 	assert.Equal(t, 501, selected.Id)
 }
 
+func TestMultiKeyCapacity(t *testing.T) {
+	for _, useRedis := range []bool{false, true} {
+		t.Run(fmt.Sprintf("redis=%t", useRedis), func(t *testing.T) {
+			oldEnabled, oldClient := common.RedisEnabled, common.RDB
+			t.Cleanup(func() { common.RedisEnabled, common.RDB = oldEnabled, oldClient })
+			common.RedisEnabled = useRedis
+			if useRedis {
+				common.RDB = redis.NewClient(&redis.Options{Addr: miniredis.RunT(t).Addr()})
+				t.Cleanup(func() { require.NoError(t, common.RDB.Close()) })
+			}
+			channel := &model.Channel{Id: 51234, Key: "first\nsecond", ChannelInfo: model.ChannelInfo{
+				IsMultiKey: true, MultiKeySize: 2, MultiKeyMaxConcurrency: map[int]int{0: 1, 1: 1},
+			}}
+			first, next, blocked := newCapacityRequest(t, 1), newCapacityRequest(t, 2), newCapacityRequest(t, 3)
+			t.Cleanup(func() {
+				ReleaseChannelCapacity(first)
+				ReleaseChannelCapacity(next)
+				ReleaseChannelCapacity(blocked)
+			})
+			check := func(want int) {
+				t.Helper()
+				require.NoError(t, PopulateChannelConcurrency(t.Context(), []*model.Channel{channel}))
+				require.NotNil(t, channel.CurrentConcurrency)
+				assert.Equal(t, want, *channel.CurrentConcurrency)
+			}
+			ok, err := AcquireChannelCapacity(first, channel)
+			require.NoError(t, err)
+			require.True(t, ok)
+			check(1)
+			key, _, keyErr := SelectedChannelKey(first, channel)
+			require.Nil(t, keyErr)
+			ok, err = acquireChannelCapacity(blocked, channel, model.ChannelKeyFingerprint(key))
+			require.NoError(t, err)
+			assert.False(t, ok, "绑定的账号满载不能换号")
+			check(1)
+			ok, err = AcquireChannelCapacity(next, channel)
+			require.NoError(t, err)
+			require.True(t, ok)
+			other, _, keyErr := SelectedChannelKey(next, channel)
+			require.Nil(t, keyErr)
+			assert.NotEqual(t, key, other)
+			ok, err = AcquireChannelCapacity(blocked, channel)
+			require.NoError(t, err)
+			assert.False(t, ok)
+			check(2)
+			ReleaseChannelCapacity(first)
+			channel.Setting = common.GetPointer(`{"max_concurrency":1}`)
+			ok, err = AcquireChannelCapacity(blocked, channel)
+			require.NoError(t, err)
+			assert.False(t, ok, "账号有空位时仍受渠道总上限约束")
+			check(1)
+			ReleaseChannelCapacity(next)
+			check(0)
+			ok, err = acquireChannelCapacity(blocked, channel, model.ChannelKeyFingerprint(key))
+			require.NoError(t, err)
+			assert.True(t, ok)
+		})
+	}
+}
+
 func TestChannelCapacityRedis(t *testing.T) {
 	server := miniredis.RunT(t)
 	client := redis.NewClient(&redis.Options{Addr: server.Addr()})

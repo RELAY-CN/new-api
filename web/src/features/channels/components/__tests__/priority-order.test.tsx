@@ -364,8 +364,15 @@ test('mobile view controls stay available with the filter panel collapsed', asyn
   expect(await screen.findByRole('table')).toBeVisible()
   await user.click(screen.getByRole('button', { name: 'View' }))
   expect(
-    await screen.findByRole('menuitemcheckbox', { name: 'Weight' })
+    await screen.findByRole('menuitemcheckbox', { name: 'Priority:Weight' })
   ).toBeVisible()
+  expect(
+    screen.getByRole('menuitemcheckbox', { name: 'Concurrency' })
+  ).toBeVisible()
+  expect(screen.getByRole('menuitemcheckbox', { name: 'Usage' })).toBeVisible()
+  expect(
+    screen.queryByRole('menuitemcheckbox', { name: 'Used / Remaining' })
+  ).toBeNull()
 })
 
 function pointerGeometry(cardColumns = 3) {

@@ -164,6 +164,56 @@ func TestUpdateChannelStatusPersistsMultiKeyState(t *testing.T) {
 	assert.Equal(t, 1, stored.ChannelInfo.MultiKeyPollingIndex)
 }
 
+func TestMultiKeyWeightAndMetadataFollowKeyContent(t *testing.T) {
+	setupChannelStatusTest(t)
+
+	channel := Channel{
+		Name:   "weighted-multi-key",
+		Key:    "key-a\nkey-b",
+		Status: common.ChannelStatusEnabled,
+		ChannelInfo: ChannelInfo{
+			IsMultiKey:             true,
+			MultiKeySize:           2,
+			MultiKeyMode:           constant.MultiKeyModePolling,
+			MultiKeyWeight:         map[int]int{0: 2, 1: 1},
+			MultiKeyStatusList:     map[int]int{},
+			MultiKeyDisabledReason: map[int]string{},
+		},
+	}
+	require.NoError(t, DB.Create(&channel).Error)
+
+	for _, want := range []struct {
+		key   string
+		index int
+	}{{"key-a", 0}, {"key-a", 0}, {"key-b", 1}, {"key-a", 0}} {
+		key, index, err := channel.GetNextEnabledKey()
+		require.Nil(t, err)
+		assert.Equal(t, want.key, key)
+		assert.Equal(t, want.index, index)
+	}
+
+	info := ChannelInfo{
+		MultiKeyStatusList:     map[int]int{0: common.ChannelStatusManuallyDisabled, 1: common.ChannelStatusAutoDisabled},
+		MultiKeyDisabledReason: map[int]string{0: "manual", 1: "expired"},
+		MultiKeyDisabledTime:   map[int]int64{0: 10, 1: 20},
+		MultiKeyWeight:         map[int]int{0: 2, 1: 5},
+		MultiKeyRemark:         map[int]string{0: "first", 1: "second"},
+	}
+	info.ReconcileMultiKeyMetadata(
+		[]string{"key-a", "key-b"},
+		[]string{"key-b", "key-a", "key-c"},
+	)
+
+	assert.Equal(t, 3, info.MultiKeySize)
+	assert.Equal(t, common.ChannelStatusAutoDisabled, info.MultiKeyStatusList[0])
+	assert.Equal(t, common.ChannelStatusManuallyDisabled, info.MultiKeyStatusList[1])
+	assert.Equal(t, 5, info.MultiKeyWeight[0])
+	assert.Equal(t, 2, info.MultiKeyWeight[1])
+	assert.Equal(t, "second", info.MultiKeyRemark[0])
+	assert.Equal(t, "first", info.MultiKeyRemark[1])
+	assert.NotContains(t, info.MultiKeyStatusList, 2)
+}
+
 // writeAfterNextChannelRead stands for another node: right after the next
 // read of the channel, before the writer under test writes, it stores the
 // columns write returns for the channel it reads.

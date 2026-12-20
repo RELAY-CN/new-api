@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,7 +16,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
-	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -64,7 +64,8 @@ type Channel struct {
 	Keys []string `json:"-" gorm:"-"`
 	// BalanceDetail is the last balance query in channel responses; see
 	// GetBalanceDetail.
-	BalanceDetail *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+	BalanceDetail      *ChannelBalanceDetail `json:"balance_detail,omitempty" gorm:"-"`
+	CurrentConcurrency *int                  `json:"current_concurrency,omitempty" gorm:"-"`
 }
 
 const ChannelStatusReasonAllKeysDisabled = "All keys are disabled"
@@ -75,8 +76,81 @@ type ChannelInfo struct {
 	MultiKeyStatusList     map[int]int           `json:"multi_key_status_list"`               // key状态列表，key index -> status
 	MultiKeyDisabledReason map[int]string        `json:"multi_key_disabled_reason,omitempty"` // key禁用原因列表，key index -> reason
 	MultiKeyDisabledTime   map[int]int64         `json:"multi_key_disabled_time,omitempty"`   // key禁用时间列表，key index -> time
-	MultiKeyPollingIndex   int                   `json:"multi_key_polling_index"`             // 多Key模式下轮询的key索引
+	MultiKeyWeight         map[int]int           `json:"multi_key_weight,omitempty"`          // key权重列表，key index -> weight
+	MultiKeyRemark         map[int]string        `json:"multi_key_remark,omitempty"`          // key备注列表，key index -> remark
+	MultiKeyMaxConcurrency map[int]int           `json:"multi_key_max_concurrency,omitempty"`
+	MultiKeyPollingIndex   int                   `json:"multi_key_polling_index"` // 多Key模式下轮询的key索引
 	MultiKeyMode           constant.MultiKeyMode `json:"multi_key_mode"`
+}
+
+const MaxMultiKeyWeight = 1_000_000
+
+// GetMultiKeyWeight 返回密钥的有效权重。缺少或非法历史值按 1 处理，保持旧渠道的均匀调度。
+func (info ChannelInfo) GetMultiKeyWeight(index int) int {
+	weight := info.MultiKeyWeight[index]
+	if weight <= 0 || weight > MaxMultiKeyWeight {
+		return 1
+	}
+	return weight
+}
+
+// ChannelKeyFingerprint 用稳定的账号标识关联会话和并发租约，不在缓存中保存密钥原文。
+func ChannelKeyFingerprint(key string) string {
+	normalized := strings.TrimSpace(key)
+	if normalized == "" {
+		return ""
+	}
+	if credential, ok := jsplugin.ParseCredential(normalized); ok && credential.AccountID != "" {
+		// 插件凭据刷新后密文会变，但账号身份仍可用于保留该账号的元数据。
+		normalized = "plugin:" + credential.Plugin + "\x00" + credential.AccountID
+	} else {
+		normalized = "key:" + normalized
+	}
+	return hex.EncodeToString(common.Sha256Raw([]byte(normalized)))
+}
+
+func remapKeyValues[T any](values map[int]T, indices []int) map[int]T {
+	var result map[int]T
+	for i, old := range indices {
+		if value, ok := values[old]; ok && old >= 0 {
+			if result == nil {
+				result = make(map[int]T)
+			}
+			result[i] = value
+		}
+	}
+	return result
+}
+
+// RetainMultiKeys 按保留行的原始下标迁移状态与配置，重复密钥也只保留指定行。
+func (info *ChannelInfo) RetainMultiKeys(indices []int) {
+	info.MultiKeyStatusList = remapKeyValues(info.MultiKeyStatusList, indices)
+	info.MultiKeyDisabledReason = remapKeyValues(info.MultiKeyDisabledReason, indices)
+	info.MultiKeyDisabledTime = remapKeyValues(info.MultiKeyDisabledTime, indices)
+	info.MultiKeyWeight = remapKeyValues(info.MultiKeyWeight, indices)
+	info.MultiKeyRemark = remapKeyValues(info.MultiKeyRemark, indices)
+	info.MultiKeyMaxConcurrency = remapKeyValues(info.MultiKeyMaxConcurrency, indices)
+	info.MultiKeySize = len(indices)
+	info.MultiKeyPollingIndex = 0
+}
+
+// ReconcileMultiKeyMetadata 覆盖密钥列表时按账号匹配，新增账号使用默认配置。
+func (info *ChannelInfo) ReconcileMultiKeyMetadata(oldKeys, newKeys []string) {
+	byKey := make(map[string][]int, len(oldKeys))
+	for i, key := range oldKeys {
+		if id := ChannelKeyFingerprint(key); id != "" {
+			byKey[id] = append(byKey[id], i)
+		}
+	}
+	indices := make([]int, len(newKeys))
+	for i, key := range newKeys {
+		indices[i] = -1
+		id := ChannelKeyFingerprint(key)
+		if rows := byKey[id]; len(rows) > 0 {
+			indices[i], byKey[id] = rows[0], rows[1:]
+		}
+	}
+	info.RetainMultiKeys(indices)
 }
 
 type ChannelSortOptions struct {
@@ -217,93 +291,88 @@ func (channel *Channel) GetKeys() []string {
 }
 
 func (channel *Channel) GetNextEnabledKey() (string, int, *types.NewAPIError) {
-	// If not in multi-key mode, return the original key string directly.
 	if !channel.ChannelInfo.IsMultiKey {
 		return channel.Key, 0, nil
 	}
-
-	// Obtain all keys (split by \n)
-	keys := channel.GetKeys()
-	if len(keys) == 0 {
-		// No keys available, return error, should disable the channel
-		return "", 0, types.NewError(errors.New("no keys available"), types.ErrorCodeChannelNoAvailableKey)
+	indices := channel.EnabledKeyIndices()
+	if len(indices) == 0 {
+		return "", 0, types.NewError(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey)
 	}
+	index, err := channel.PickKeyIndex(indices)
+	if err != nil {
+		return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
+	}
+	return channel.GetKeys()[index], index, nil
+}
 
+// EnabledKeyIndices 在状态锁内取得候选快照，外部准入无需持锁等待 Redis。
+func (channel *Channel) EnabledKeyIndices() []int {
 	lock := GetChannelPollingLock(channel.Id)
 	lock.Lock()
 	defer lock.Unlock()
-
-	statusList := channel.ChannelInfo.MultiKeyStatusList
-	// helper to get key status, default to enabled when missing
-	getStatus := func(idx int) int {
-		if statusList == nil {
-			return common.ChannelStatusEnabled
-		}
-		if status, ok := statusList[idx]; ok {
-			return status
-		}
-		return common.ChannelStatusEnabled
-	}
-
-	// Collect indexes of enabled keys
-	enabledIdx := make([]int, 0, len(keys))
-	for i := range keys {
-		if getStatus(i) == common.ChannelStatusEnabled {
-			enabledIdx = append(enabledIdx, i)
+	keys := channel.GetKeys()
+	indices := make([]int, 0, len(keys))
+	for i, key := range keys {
+		status, exists := channel.ChannelInfo.MultiKeyStatusList[i]
+		if key != "" && (!exists || status == common.ChannelStatusEnabled) {
+			indices = append(indices, i)
 		}
 	}
-	// If no specific status list or none enabled, return an explicit error so caller can
-	// properly handle a channel with no available keys (e.g. mark channel disabled).
-	// Returning the first key here caused requests to keep using an already-disabled key.
-	if len(enabledIdx) == 0 {
-		return "", 0, types.NewError(errors.New("no enabled keys"), types.ErrorCodeChannelNoAvailableKey)
-	}
-
-	switch channel.ChannelInfo.MultiKeyMode {
-	case constant.MultiKeyModeRandom:
-		// Randomly pick one enabled key
-		selectedIdx := enabledIdx[rand.Intn(len(enabledIdx))]
-		return keys[selectedIdx], selectedIdx, nil
-	case constant.MultiKeyModePolling:
-		// Use channel-specific lock to ensure thread-safe polling
-
-		channelInfo, err := CacheGetChannelInfo(channel.Id)
-		if err != nil {
-			return "", 0, types.NewError(err, types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
-		}
-		defer func() {
-			if common.DebugEnabled {
-				logger.LogDebug(nil, "channel %d polling index: %d", channel.Id, channel.ChannelInfo.MultiKeyPollingIndex)
-			}
-			if !common.MemoryCacheEnabled {
-				_ = channel.SaveChannelInfo()
-			} else {
-				// CacheUpdateChannel(channel)
-			}
-		}()
-		// Start from the saved polling index and look for the next enabled key
-		start := channelInfo.MultiKeyPollingIndex
-		if start < 0 || start >= len(keys) {
-			start = 0
-		}
-		for i := range keys {
-			idx := (start + i) % len(keys)
-			if getStatus(idx) == common.ChannelStatusEnabled {
-				// update polling index for next call (point to the next position)
-				channel.ChannelInfo.MultiKeyPollingIndex = (idx + 1) % len(keys)
-				return keys[idx], idx, nil
-			}
-		}
-		// Fallback – should not happen, but return first enabled key
-		return keys[enabledIdx[0]], enabledIdx[0], nil
-	default:
-		// Unknown mode, default to first enabled key (or original key string)
-		return keys[enabledIdx[0]], enabledIdx[0], nil
-	}
+	return indices
 }
 
-func (channel *Channel) SaveChannelInfo() error {
-	return DB.Model(channel).Update("channel_info", channel.ChannelInfo).Error
+// PickKeyIndex 按给定的非空可用集合选取密钥，满载的账号可从本次候选中移除。
+func (channel *Channel) PickKeyIndex(indices []int) (int, error) {
+	if len(indices) == 1 {
+		return indices[0], nil
+	}
+	var total int64
+	for _, i := range indices {
+		total += int64(channel.ChannelInfo.GetMultiKeyWeight(i))
+	}
+	var ticket int64
+	switch channel.ChannelInfo.MultiKeyMode {
+	case constant.MultiKeyModePolling:
+		// 渠道候选是请求快照，轮询进度必须从共享缓存或锁内最新行读取并推进。
+		advance := func(current *Channel) error {
+			if current.Key != channel.Key {
+				return ErrChannelKeyChanged
+			}
+			ticket = int64(max(0, current.ChannelInfo.MultiKeyPollingIndex)) % total
+			current.ChannelInfo.MultiKeyPollingIndex = int((ticket + 1) % total)
+			return nil
+		}
+		if common.MemoryCacheEnabled {
+			channelSyncLock.Lock()
+			current := channelsIDM[channel.Id]
+			if current == nil {
+				channelSyncLock.Unlock()
+				return 0, gorm.ErrRecordNotFound
+			}
+			err := advance(current)
+			channelSyncLock.Unlock()
+			if err != nil {
+				return 0, err
+			}
+		} else {
+			lock := GetChannelPollingLock(channel.Id)
+			lock.Lock()
+			_, err := updateChannelLocked(channel.Id, advance, false)
+			lock.Unlock()
+			if err != nil {
+				return 0, err
+			}
+		}
+	default:
+		ticket = rand.Int63n(total)
+	}
+	for _, i := range indices {
+		ticket -= int64(channel.ChannelInfo.GetMultiKeyWeight(i))
+		if ticket < 0 {
+			return i, nil
+		}
+	}
+	return 0, errors.New("invalid key weight")
 }
 
 func (channel *Channel) GetModels() []string {
@@ -620,41 +689,8 @@ func (channel *Channel) Insert() error {
 // UpdateChannelLocked, so an edit never writes back a key a refresh replaced
 // after the edit read it.
 func (channel *Channel) Update() error {
-	// If this is a multi-key channel, recalculate MultiKeySize based on the stored key list to avoid inconsistency after editing keys
-	if channel.ChannelInfo.IsMultiKey {
-		var keyStr string
-		if existing, err := GetChannelById(channel.Id, true); err == nil {
-			keyStr = existing.Key
-		}
-		// Parse the key list (supports newline separation or JSON array)
-		keys := []string{}
-		if keyStr != "" {
-			trimmed := strings.TrimSpace(keyStr)
-			if strings.HasPrefix(trimmed, "[") {
-				var arr []json.RawMessage
-				if err := common.Unmarshal([]byte(trimmed), &arr); err == nil {
-					keys = make([]string, len(arr))
-					for i, v := range arr {
-						keys[i] = string(v)
-					}
-				}
-			}
-			if len(keys) == 0 { // fallback to newline split
-				keys = strings.Split(strings.Trim(keyStr, "\n"), "\n")
-			}
-		}
-		channel.ChannelInfo.MultiKeySize = len(keys)
-		// Clean up status data that exceeds the new key count to prevent index out of range
-		if channel.ChannelInfo.MultiKeyStatusList != nil {
-			for idx := range channel.ChannelInfo.MultiKeyStatusList {
-				if idx >= channel.ChannelInfo.MultiKeySize {
-					delete(channel.ChannelInfo.MultiKeyStatusList, idx)
-				}
-			}
-		}
-	}
-	var err error
-	err = DB.Model(channel).Omit("key").Updates(channel).Error
+	// 密钥与逐密钥配置只在行锁内写入，普通编辑不能覆盖更新后的状态和轮询游标。
+	err := DB.Model(channel).Omit("key", "channel_info").Updates(channel).Error
 	if err != nil {
 		return err
 	}

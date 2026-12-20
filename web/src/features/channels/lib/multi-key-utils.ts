@@ -20,7 +20,64 @@ import {
   MULTI_KEY_STATUS_CONFIG,
   MULTI_KEY_CONFIRM_MESSAGES,
 } from '../constants'
-import type { MultiKeyConfirmAction } from '../types'
+import type { KeyStatus, MultiKeyConfirmAction } from '../types'
+
+export function keyMetadataDraft(key?: KeyStatus) {
+  return {
+    weight: String(key?.weight ?? 1),
+    max_concurrency: String(key?.max_concurrency ?? 0),
+    remark: key?.remark ?? '',
+  }
+}
+
+export type KeyMetadataDraft = ReturnType<typeof keyMetadataDraft>
+
+export function parseKeyMetadata(draft: KeyMetadataDraft) {
+  const weight = Number(draft.weight)
+  const max_concurrency = Number(draft.max_concurrency)
+  const remark = draft.remark.trim()
+  if (!Number.isInteger(weight) || weight < 1 || weight > 1_000_000) {
+    return { error: 'Key weight must be between 1 and 1000000' }
+  }
+  if (
+    !draft.max_concurrency.trim() ||
+    !Number.isSafeInteger(max_concurrency) ||
+    max_concurrency < 0
+  ) {
+    return { error: 'Maximum concurrency must be non-negative' }
+  }
+  if ([...remark].length > 255) {
+    return { error: 'Key remark cannot exceed 255 characters' }
+  }
+  return { data: { weight, max_concurrency, remark } }
+}
+
+// 仅在创建抽屉内用密钥和出现次数匹配草稿，提交配置只使用原始行号。
+export function multiKeyInputs(text: string, vertex: boolean) {
+  let items: unknown[]
+  if (vertex) {
+    try {
+      const parsed: unknown = JSON.parse(text)
+      if (!Array.isArray(parsed)) return []
+      items = parsed
+    } catch {
+      // 输入未完成时不显示错误的行，提交时由服务端校验整个 JSON。
+      return []
+    }
+  } else {
+    items = text.split('\n')
+  }
+  const occurrences = new Map<string, number>()
+  const rows: { index: number; identity: string }[] = []
+  items.forEach((item, index) => {
+    const value = typeof item === 'string' ? item.trim() : JSON.stringify(item)
+    if (!value) return
+    const occurrence = occurrences.get(value) ?? 0
+    occurrences.set(value, occurrence + 1)
+    rows.push({ index, identity: `${occurrence}:${value}` })
+  })
+  return rows
+}
 
 /**
  * Get status badge configuration for multi-key status

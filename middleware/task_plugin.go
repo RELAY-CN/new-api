@@ -37,9 +37,10 @@ const contextKeyTaskPluginEndpointModel = "task_plugin_endpoint_model_request"
 const contextKeyTaskPluginEndpointSelection = "task_plugin_endpoint_channel_selection"
 
 type taskPluginEndpointSelection struct {
-	Generation *pluginruntime.RoutingGeneration
-	Channel    *model.Channel
-	Model      string
+	Generation     *pluginruntime.RoutingGeneration
+	Channel        *model.Channel
+	Model          string
+	KeyFingerprint string
 }
 
 var errTaskPluginUnsupportedMediaType = errors.New("unsupported task plugin media type")
@@ -576,9 +577,10 @@ func RouteTaskPluginEndpoint() gin.HandlerFunc {
 			RequestPath: c.Request.URL.Path, Retry: common.GetPointer(0),
 		})
 		// 预选只保存候选，不把渠道租约带入 Distribute；最终准入必须在用户租约之后完成。
+		keyFingerprint := service.SelectedChannelKeyFingerprint(c, channel)
 		service.ReleaseChannelCapacity(c)
 		c.Set(contextKeyTaskPluginEndpointSelection, taskPluginEndpointSelection{
-			Generation: generation, Channel: channel, Model: request.Model,
+			Generation: generation, Channel: channel, Model: request.Model, KeyFingerprint: keyFingerprint,
 		})
 		if selectErr != nil {
 			// Keep the existing plugin diagnostics and canonical-model lookup

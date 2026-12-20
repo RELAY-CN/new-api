@@ -260,6 +260,16 @@ export const channelFormSchema = z
     // Multi-key options (not sent to backend directly)
     multi_key_mode: z.enum(['single', 'batch', 'multi_to_single']).optional(),
     multi_key_type: z.enum(['random', 'polling']).optional(),
+    multi_key_metadata: z
+      .array(
+        z.object({
+          index: z.number().int().nonnegative(),
+          weight: z.number().int().positive(),
+          max_concurrency: z.number().int().nonnegative(),
+          remark: z.string(),
+        })
+      )
+      .optional(),
     batch_add_set_key_prefix_2_name: z.boolean().optional(),
     key_mode: z.enum(['append', 'replace']).optional(), // For editing multi-key channels
     // Channel extra settings (stored in setting JSON, not sent directly)
@@ -972,6 +982,31 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+  }
+
+  if (mode === 'multi_to_single' && formData.multi_key_metadata?.length) {
+    if (formData.type !== 41 || formData.vertex_key_type === 'api_key') {
+      channel.key = formData.key
+        ?.split('\n')
+        .map((line) => line.trim())
+        .join('\n')
+    }
+    const rows = formData.multi_key_metadata
+    channel.channel_info = {
+      is_multi_key: true,
+      multi_key_mode: formData.multi_key_type ?? 'random',
+      multi_key_size: rows.length,
+      multi_key_polling_index: 0,
+      multi_key_weight: Object.fromEntries(
+        rows.map((row) => [row.index, row.weight])
+      ),
+      multi_key_max_concurrency: Object.fromEntries(
+        rows.map((row) => [row.index, row.max_concurrency])
+      ),
+      multi_key_remark: Object.fromEntries(
+        rows.map((row) => [row.index, row.remark])
+      ),
+    }
   }
 
   // Clean up empty strings to null for optional fields

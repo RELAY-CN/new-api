@@ -233,7 +233,7 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(rule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9528, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelBinding{channelID: 9528}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -267,7 +267,7 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	cacheKeySuffix := fmt.Sprintf("codex cli trace:default:clear-current-%d", time.Now().UnixNano())
 	cacheKeyFull := channelAffinityCacheNamespace + ":" + cacheKeySuffix
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelBinding{channelID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -286,6 +286,33 @@ func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	require.NoError(t, err)
 	require.False(t, found)
 	require.False(t, ShouldSkipRetryAfterChannelAffinityFailure(ctx))
+}
+
+func TestChannelBindingMatchesEnabledAccountAfterReorder(t *testing.T) {
+	codec := channelBindingCodec{}
+	legacy, err := codec.Decode("17")
+	require.NoError(t, err)
+	assert.Equal(t, channelBinding{channelID: 17}, legacy)
+	binding := channelBinding{channelID: 17, fingerprint: model.ChannelKeyFingerprint("account-b")}
+	value, err := codec.Encode(binding)
+	require.NoError(t, err)
+	assert.NotContains(t, value, "account-b")
+	decoded, err := codec.Decode(value)
+	require.NoError(t, err)
+	assert.Equal(t, binding, decoded)
+	channel := &model.Channel{
+		Key: "account-a\naccount-b",
+		ChannelInfo: model.ChannelInfo{
+			IsMultiKey:   true,
+			MultiKeySize: 2,
+		},
+	}
+
+	assert.Equal(t, 1, boundKeyIndex(channel, decoded.fingerprint))
+	channel.Key = "account-b\naccount-a"
+	assert.Zero(t, boundKeyIndex(channel, decoded.fingerprint))
+	channel.ChannelInfo.MultiKeyStatusList = map[int]int{0: common.ChannelStatusAutoDisabled}
+	assert.Equal(t, -1, boundKeyIndex(channel, decoded.fingerprint))
 }
 
 func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {
@@ -308,7 +335,7 @@ func TestChannelAffinityHitCodexTemplatePassHeadersEffective(t *testing.T) {
 	cacheKeySuffix := buildChannelAffinityCacheKeySuffix(*codexRule, "gpt-5", "default", affinityValue)
 
 	cache := getChannelAffinityCache()
-	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, 9527, time.Minute))
+	require.NoError(t, cache.SetWithTTL(cacheKeySuffix, channelBinding{channelID: 9527}, time.Minute))
 	t.Cleanup(func() {
 		_, _ = cache.DeleteMany([]string{cacheKeySuffix})
 	})
@@ -439,7 +466,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 				key := t.Name()
 				cacheKey := buildChannelAffinityCacheKeySuffix(rule, "test-model", "default", key)
 				cache := getChannelAffinityCache()
-				require.NoError(t, cache.SetWithTTL(cacheKey, 1, time.Minute))
+				require.NoError(t, cache.SetWithTTL(cacheKey, channelBinding{channelID: 1}, time.Minute))
 				t.Cleanup(func() { _, err := cache.DeleteMany([]string{cacheKey}); assert.NoError(t, err) })
 				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
 				ctx.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
@@ -472,7 +499,7 @@ func TestSessionRulesInheritOrOverrideGlobalDefault(t *testing.T) {
 					cached, found, err := cache.Get(cacheKey)
 					require.NoError(t, err)
 					assert.True(t, found)
-					assert.Equal(t, 1, cached, "off does not refresh session bindings")
+					assert.Equal(t, 1, cached.channelID, "off does not refresh session bindings")
 					_, err = cache.DeleteMany([]string{cacheKey})
 					require.NoError(t, err)
 					RecordChannelAffinity(ctx, 9)

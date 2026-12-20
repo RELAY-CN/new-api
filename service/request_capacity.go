@@ -26,25 +26,36 @@ var requestCapacity = struct {
 var acquireRequestCapacityLease = redis.NewScript(`
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
-redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now)
-if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
-redis.call('ZADD', KEYS[1], now + tonumber(ARGV[3]), ARGV[2])
-redis.call('PEXPIRE', KEYS[1], ARGV[3])
+for i, key in ipairs(KEYS) do
+  redis.call('ZREMRANGEBYSCORE', key, '-inf', now)
+  local limit = tonumber(ARGV[2+i])
+  if limit > 0 and redis.call('ZCARD', key) >= limit then return -i end
+end
+for _, key in ipairs(KEYS) do
+  redis.call('ZADD', key, now + tonumber(ARGV[2]), ARGV[1])
+  redis.call('PEXPIRE', key, ARGV[2])
+end
 return 1`)
 
 var renewRequestCapacityLease = redis.NewScript(`
 local t = redis.call('TIME')
 local now = t[1] * 1000 + math.floor(t[2] / 1000)
-local expires = redis.call('ZSCORE', KEYS[1], ARGV[1])
-if not expires or tonumber(expires) <= now then return 0 end
-redis.call('ZADD', KEYS[1], 'XX', now + tonumber(ARGV[2]), ARGV[1])
-redis.call('PEXPIRE', KEYS[1], ARGV[2])
+for _, key in ipairs(KEYS) do
+  local expires = redis.call('ZSCORE', key, ARGV[1])
+  if not expires or tonumber(expires) <= now then return 0 end
+end
+for _, key in ipairs(KEYS) do
+  redis.call('ZADD', key, 'XX', now + tonumber(ARGV[2]), ARGV[1])
+  redis.call('PEXPIRE', key, ARGV[2])
+end
 return 1`)
 
 type requestCapacityLease struct {
 	mu              sync.Mutex
 	owner           string
 	requestKey      string
+	keyIndex        int
+	keyFingerprint  string
 	parent          context.Context
 	requestCtx      context.Context
 	cancel          context.CancelFunc
@@ -199,34 +210,37 @@ func startRequestCapacityLeaseRenewal(
 	}()
 }
 
-func acquireRequestCapacity(c *gin.Context, contextKey, owner, requestKey string, limit int) (bool, error) {
+// 同一个租约原子占用渠道和账号，续期、异步交接与释放也保持一致。上限 0 仍统计使用量。
+func acquireRequestCapacity(c *gin.Context, lease *requestCapacityLease, limit, keyLimit int) (bool, error) {
 	if c.Request != nil && c.Request.Context().Err() != nil {
 		return false, c.Request.Context().Err()
 	}
-	if value, exists := c.Get(contextKey); exists {
-		if lease, ok := value.(*requestCapacityLease); ok && lease.owner == owner {
-			return true, nil
-		}
+	keys := []string{lease.requestKey}
+	if lease.keyFingerprint != "" {
+		keys = append(keys, lease.requestKey+":"+lease.keyFingerprint)
 	}
-	releaseRequestCapacity(c, contextKey)
-	if limit <= 0 {
-		return true, nil
-	}
-	lease := &requestCapacityLease{owner: owner, requestKey: requestKey}
 	if !common.RedisEnabled {
 		requestCapacity.Lock()
-		if requestCapacity.counts[requestKey] >= limit {
+		if limit > 0 && requestCapacity.counts[keys[0]] >= limit {
 			requestCapacity.Unlock()
 			return false, nil
 		}
-		requestCapacity.counts[requestKey]++
+		if len(keys) > 1 && keyLimit > 0 && requestCapacity.counts[keys[1]] >= keyLimit {
+			requestCapacity.Unlock()
+			return false, errKeyCapacity
+		}
+		for _, key := range keys {
+			requestCapacity.counts[key]++
+		}
 		requestCapacity.Unlock()
 		lease.stop = func() {
 			requestCapacity.Lock()
 			defer requestCapacity.Unlock()
-			requestCapacity.counts[requestKey]--
-			if requestCapacity.counts[requestKey] == 0 {
-				delete(requestCapacity.counts, requestKey)
+			for _, key := range keys {
+				requestCapacity.counts[key]--
+				if requestCapacity.counts[key] == 0 {
+					delete(requestCapacity.counts, key)
+				}
 			}
 		}
 	} else {
@@ -236,12 +250,15 @@ func acquireRequestCapacity(c *gin.Context, contextKey, owner, requestKey string
 		}
 		token := uuid.NewString()
 		ctx, cancel := context.WithTimeout(c.Request.Context(), 5*time.Second)
-		accepted, err := acquireRequestCapacityLease.Run(ctx, client, []string{requestKey}, limit, token, requestCapacityLeaseTTL.Milliseconds()).Int()
+		accepted, err := acquireRequestCapacityLease.Run(ctx, client, keys, token, requestCapacityLeaseTTL.Milliseconds(), limit, keyLimit).Int()
 		cancel()
 		if err != nil {
 			return false, fmt.Errorf("%w: %v", ErrRequestCapacityStore, err)
 		}
-		if accepted == 0 {
+		if accepted == -2 {
+			return false, errKeyCapacity
+		}
+		if accepted != 1 {
 			return false, nil
 		}
 		lease.parent = c.Request.Context()
@@ -254,17 +271,23 @@ func acquireRequestCapacity(c *gin.Context, contextKey, owner, requestKey string
 		lease.stop = func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			if err := client.ZRem(ctx, requestKey, token).Err(); err != nil {
-				common.SysError(fmt.Sprintf("release request concurrency lease: key=%s error=%v", requestKey, err))
+			_, err := client.TxPipelined(ctx, func(pipe redis.Pipeliner) error {
+				for _, key := range keys {
+					pipe.ZRem(ctx, key, token)
+				}
+				return nil
+			})
+			if err != nil {
+				common.SysError(fmt.Sprintf("release request concurrency lease: key=%s error=%v", lease.requestKey, err))
 			}
 		}
 		startRequestCapacityLeaseRenewal(lease, func(ctx context.Context) (bool, error) {
-			ok, err := renewRequestCapacityLease.Run(ctx, client, []string{requestKey}, token, requestCapacityLeaseTTL.Milliseconds()).Int()
+			ok, err := renewRequestCapacityLease.Run(ctx, client, keys, token, requestCapacityLeaseTTL.Milliseconds()).Int()
 			return ok == 1, err
-		}, fmt.Sprintf("request key=%s", requestKey))
+		}, fmt.Sprintf("request key=%s", lease.requestKey))
 	}
 
-	registerRequestCapacityLease(c, contextKey, lease)
+	registerRequestCapacityLease(c, channelLeaseKey, lease)
 	return true, nil
 }
 

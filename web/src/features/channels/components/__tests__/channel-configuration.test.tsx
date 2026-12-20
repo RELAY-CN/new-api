@@ -1085,6 +1085,27 @@ test.each([
   fireEvent.change(screen.getByLabelText('API Key *'), {
     target: { value: 'first-key\nsecond-key' },
   })
+  if (mode === 'multi_to_single') {
+    const first = within(screen.getByRole('row', { name: /#1/ }))
+    fireEvent.change(first.getByLabelText('Key weight'), {
+      target: { value: '3' },
+    })
+    fireEvent.change(first.getByLabelText('Key remark'), {
+      target: { value: 'Main' },
+    })
+    fireEvent.change(first.getByLabelText('Maximum concurrency'), {
+      target: { value: '4' },
+    })
+    fireEvent.change(screen.getByLabelText('API Key *'), {
+      target: { value: 'second-key\nfirst-key\nfirst-key' },
+    })
+    await user.click(screen.getByRole('button', { name: 'Remove Duplicates' }))
+    expect(screen.getByDisplayValue('Main').closest('tr')).toHaveTextContent(
+      '#2'
+    )
+  } else {
+    expect(screen.queryByLabelText('Key weight')).not.toBeInTheDocument()
+  }
   await user.click(screen.getByRole('button', { name: 'Create Channel' }))
   await waitFor(() =>
     expect(post).toHaveBeenCalledWith(
@@ -1092,7 +1113,17 @@ test.each([
       expect.objectContaining({
         mode,
         channel: expect.objectContaining({
-          key: 'first-key\nsecond-key',
+          key:
+            mode === 'batch'
+              ? 'first-key\nsecond-key'
+              : 'second-key\nfirst-key',
+          ...(mode === 'multi_to_single' && {
+            channel_info: expect.objectContaining({
+              multi_key_weight: expect.objectContaining({ 1: 3 }),
+              multi_key_remark: expect.objectContaining({ 1: 'Main' }),
+              multi_key_max_concurrency: expect.objectContaining({ 1: 4 }),
+            }),
+          }),
           type: 61,
         }),
       }),
