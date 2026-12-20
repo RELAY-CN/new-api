@@ -1,12 +1,14 @@
 package service
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -222,6 +224,61 @@ func TestUpstreamAddressesMaskOnlyConfiguredAddresses(t *testing.T) {
 			assert.Equal(t, tc.want, apiErr.ToOpenAIError(common.UpstreamAddresses(c)...).Message)
 		})
 	}
+}
+
+func TestStatusRetryTimingAndCancellation(t *testing.T) {
+	snapshot, err := model.BuildRequestPolicy(map[string]string{
+		"StatusRetryEnabled": "true", "StatusRetryCodes": "429,500-599",
+		"StatusRetryMinMs": "20", "StatusRetryMaxMs": "40",
+	})
+	require.NoError(t, err)
+	rule := &snapshot.StatusRetry
+	rule.Mode = "random"
+	delay := rule.Delay(1)
+	assert.GreaterOrEqual(t, delay, 20*time.Millisecond)
+	assert.LessOrEqual(t, delay, 40*time.Millisecond)
+	rule.Mode = "codex"
+	for _, n := range []int{1, 2, 8} {
+		delay := rule.Delay(n)
+		assert.GreaterOrEqual(t, delay, 180*time.Millisecond<<(n-1))
+		assert.LessOrEqual(t, delay, 220*time.Millisecond<<(n-1))
+	}
+	assert.Equal(t, 30*time.Second, rule.Delay(99))
+	rule.Mode = "fixed"
+	synctest.Test(t, func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		c.Request = httptest.NewRequestWithContext(ctx, http.MethodPost, "/", nil)
+		state := RequestPolicy(c)
+		state.statusRetry = rule
+		p := &RetryParam{Ctx: c, TokenGroup: "auto"}
+		upstream := types.NewOpenAIError(errors.New("busy"), types.ErrorCodeBadResponseStatusCode, 429)
+		state.BeginAttempt(&model.Channel{Id: 1}, "first")
+		start := time.Now()
+		require.True(t, p.NextAttempt(DecideRelayRetry(c, upstream, 0)))
+		assert.Equal(t, time.Second, time.Since(start))
+		state.BeginAttempt(&model.Channel{Id: 2}, "second")
+		p.SetRetry(0)
+		assert.Equal(t, common.RetryTimes-1, p.RemainingRetries())
+		local := types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, 429)
+		assert.Equal(t, "stop", DecideRelayRetry(c, local, 0).Action)
+		time.AfterFunc(time.Millisecond, cancel)
+		assert.False(t, p.NextAttempt(DecideRelayRetry(c, upstream, 0)))
+		assert.Equal(t, time.Second+time.Millisecond, time.Since(start))
+		state.BeginAttempt(&model.Channel{Id: 3}, "third")
+		p.SetRetry(0)
+		rule.MaxRetries = 2
+		assert.Equal(t, "stop", DecideRelayRetry(c, upstream, 3).Action)
+	})
+	t.Run("partial output cannot be replayed", func(t *testing.T) {
+		c, _ := gin.CreateTestContext(httptest.NewRecorder())
+		RequestPolicy(c).statusRetry = rule
+		_, err := c.Writer.WriteString("data: partial\n\n")
+		require.NoError(t, err)
+		upstream := types.NewOpenAIError(errors.New("busy"), types.ErrorCodeBadResponseStatusCode, 429)
+		assert.Equal(t, "stop", DecideRelayRetry(c, upstream, 3).Action)
+	})
 }
 
 func TestDecideRelayRetryReasons(t *testing.T) {

@@ -48,6 +48,7 @@ type RequestPolicyState struct {
 	RuleName          string
 	Successful        bool
 	OutcomeRecorded   bool
+	statusRetry       *operation_setting.StatusRetryPolicy
 	mu                sync.Mutex
 	events            []PolicyEvent
 }
@@ -113,8 +114,8 @@ func RecordPolicyFailure(c *gin.Context, channelID int, err *types.NewAPIError, 
 		return
 	}
 	source := RelayErrorSource(err)
-	// 单个失效凭据已被停用，多密钥渠道仍可以使用其他密钥。
-	if decision.Action == "retry" && !(common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) && errors.Is(err, ErrPluginCredentialNeedsLogin)) {
+	// 指定状态码允许等待后再选同一渠道。单个失效凭据也不应排除整个多密钥渠道。
+	if decision.Action == "retry" && decision.Source != "status_retry" && !(common.GetContextKeyBool(c, constant.ContextKeyChannelIsMultiKey) && errors.Is(err, ErrPluginCredentialNeedsLogin)) {
 		GetChannelConstraints(c).AddFilter(dto.ChannelFilter{Kind: dto.FilterFailedChannels, FailedChannelID: channelID})
 	}
 	state := RequestPolicy(c)

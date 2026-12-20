@@ -91,14 +91,16 @@ function RoutingPolicyEditor(props: { config: PolicyConfig }) {
     ).normalized
     const delta = Object.fromEntries(
       Object.entries(next).filter(([key, value]) => {
-        const previous = props.config.options[key]
+        const previous =
+          props.config.options[key] ??
+          (key === 'StatusRetryEnabled' ? 'false' : undefined)
         if (key === 'channel_affinity_setting.rules') {
           return (
             JSON.stringify(JSON.parse(value)) !==
             JSON.stringify(JSON.parse(previous || '[]'))
           )
         }
-        if (key === 'AutomaticRetryStatusCodes') {
+        if (key === 'AutomaticRetryStatusCodes' || key === 'StatusRetryCodes') {
           return value !== parseHttpStatusCodeRules(previous).normalized
         }
         return value !== previous

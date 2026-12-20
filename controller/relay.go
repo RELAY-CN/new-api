@@ -199,7 +199,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	relayInfo.RetryIndex = 0
 	relayInfo.LastError = nil
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for {
 		relayInfo.StreamStatus = nil
 		relayInfo.PerformanceBusinessRejection = false
 		relayInfo.PerformanceOutputTokens = 0
@@ -258,11 +258,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			break
 		}
 
-		decision := service.DecideRelayRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry())
+		decision := service.DecideRelayRetry(c, newAPIError, retryParam.RemainingRetries())
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
-		if decision.Action != "retry" {
+		if !retryParam.NextAttempt(decision) {
 			break
 		}
 	}
@@ -654,7 +654,7 @@ func executeTaskSubmissionWith(
 		Retry:       common.GetPointer(0),
 	}
 
-	for ; retryParam.GetRetry() <= common.RetryTimes; retryParam.IncreaseRetry() {
+	for {
 		relayInfo.RetryIndex = retryParam.GetRetry()
 		relayInfo.RuntimeHeadersOverride = nil
 		relayInfo.UseRuntimeHeadersOverride = false
@@ -717,7 +717,7 @@ func executeTaskSubmissionWith(
 
 		taskAPIError := taskSubmissionAPIError(taskErr)
 		relayInfo.LastError = taskAPIError
-		decision := decideTaskRetry(c, taskErr, common.RetryTimes-retryParam.GetRetry())
+		decision := decideTaskRetry(c, taskErr, retryParam.RemainingRetries())
 		service.RecordPolicyFailure(c, channel.Id, taskAPIError, decision)
 		if !taskErr.LocalError {
 			processChannelError(c,
@@ -738,6 +738,13 @@ func executeTaskSubmissionWith(
 		}
 		if relayInfo.LockedChannel == nil {
 			service.ReleaseChannelCapacity(c)
+		}
+		if !retryParam.NextAttempt(decision) {
+			if err := c.Request.Context().Err(); err != nil {
+				diagnostics.cancelled("before_attempt", retryParam.GetRetry()+1)
+				taskErr = service.TaskErrorWrapperLocal(err, "request_cancelled", http.StatusRequestTimeout)
+			}
+			break
 		}
 	}
 
@@ -994,10 +1001,20 @@ func decideTaskRetry(c *gin.Context, taskErr *taskdto.TaskError, retryTimes int)
 		if source := service.RequestPolicy(c).SessionModeSource; source != "" {
 			stop.Source = source
 		}
-	case retryTimes <= 0:
-		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 	case service.GetChannelConstraints(c).SuppressesRetry():
 		stop.Reason, stop.Source = "pinned_channel", "channel_constraint"
+	}
+	if stop.Reason != "" {
+		return stop
+	}
+	if !taskErr.LocalError && taskErr.StatusCode != http.StatusBadRequest && taskErr.StatusCode != http.StatusRequestTimeout {
+		if decision, matched := service.DecideStatusRetry(c, taskErr.StatusCode); matched {
+			return decision
+		}
+	}
+	switch {
+	case retryTimes <= 0:
+		stop.Reason, stop.Source = "attempt_budget_exhausted", "global"
 	case taskErr.StatusCode == http.StatusTooManyRequests, taskErr.StatusCode == 307:
 		return retry
 	case taskErr.StatusCode/100 == 5:

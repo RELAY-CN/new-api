@@ -44,6 +44,8 @@ export function policyLabel(t: TFunction, value: string): string {
       return t('Channel')
     case 'global':
       return t('Global default')
+    case 'status_retry':
+      return t('Retry specific status codes')
     case 'global_and_channel':
       return t('Global and channel settings')
     case 'session_rule':

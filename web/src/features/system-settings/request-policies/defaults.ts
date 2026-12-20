@@ -21,6 +21,13 @@ import type { ChannelAffinitySettings } from '../general/channel-affinity/types'
 export type RetrySettings = {
   RetryTimes: number
   AutomaticRetryStatusCodes: string
+  StatusRetryEnabled: boolean
+  StatusRetryCodes: string
+  StatusRetryMax: number
+  StatusRetryMode: 'fixed' | 'random' | 'codex'
+  StatusRetryIntervalMs: number
+  StatusRetryMinMs: number
+  StatusRetryMaxMs: number
 }
 export type HealthSettings = {
   ChannelDisableThreshold: string
@@ -42,6 +49,13 @@ export type RequestPolicySettings = RetrySettings &
 
 export const defaultRequestPolicySettings: RequestPolicySettings = {
   RetryTimes: 0,
+  StatusRetryEnabled: false,
+  StatusRetryCodes: '429',
+  StatusRetryMax: 10,
+  StatusRetryMode: 'fixed',
+  StatusRetryIntervalMs: 1000,
+  StatusRetryMinMs: 1000,
+  StatusRetryMaxMs: 3000,
   AutomaticRetryStatusCodes:
     '100-199,300-399,401-407,409-499,500-503,505-523,525-599',
   ChannelDisableThreshold: '',

@@ -118,6 +118,90 @@ function show() {
     </QueryClientProvider>
   )
 }
+it('saves a bounded status retry rule without changing the default retries', async () => {
+  show()
+  const toggle = await screen.findByRole('switch', {
+    name: 'Retry specific status codes',
+  })
+  expect(toggle).not.toBeChecked()
+  await userEvent.click(toggle)
+  const limit = screen.getByLabelText('Retry limit for matching statuses')
+  expect(limit).toHaveValue(10)
+  const save = screen.getByRole('button', { name: 'Save Changes' })
+  fireEvent.change(limit, { target: { value: '0' } })
+  await userEvent.click(save)
+  expect(limit).toHaveAttribute('aria-invalid', 'true')
+  fireEvent.change(limit, { target: { value: '6' } })
+  const codes = screen.getByLabelText('Target status codes')
+  fireEvent.change(codes, { target: { value: '504,524' } })
+  await userEvent.click(save)
+  expect(codes).toHaveAttribute('aria-invalid', 'true')
+  fireEvent.change(codes, { target: { value: '503，429' } })
+  expect(screen.getByLabelText('Retry interval (ms)')).toHaveValue(1000)
+  const mode = screen.getByLabelText('Retry timing')
+  await userEvent.selectOptions(mode, 'random')
+  const min = screen.getByLabelText('Minimum interval (ms)')
+  fireEvent.change(min, { target: { value: '4000' } })
+  await userEvent.click(save)
+  expect(api.patch).not.toHaveBeenCalled()
+  expect(screen.getByLabelText('Maximum interval (ms)')).toHaveAttribute(
+    'aria-invalid',
+    'true'
+  )
+  await userEvent.selectOptions(mode, 'codex')
+  expect(
+    screen.queryByLabelText('Minimum interval (ms)')
+  ).not.toBeInTheDocument()
+  await userEvent.click(save)
+  await waitFor(() =>
+    expect(api.patch).toHaveBeenCalledWith('/api/option/request_policy', {
+      options: {
+        StatusRetryEnabled: 'true',
+        StatusRetryMax: '6',
+        StatusRetryCodes: '429,503',
+        StatusRetryMode: 'codex',
+      },
+    })
+  )
+  expect(screen.getByLabelText('Maximum retries')).toHaveValue(2)
+})
+
+it('preserves inactive intervals and can disable retries with an invalid draft', async () => {
+  currentOptions = {
+    ...currentOptions,
+    StatusRetryEnabled: 'true',
+    StatusRetryCodes: '429',
+    StatusRetryMode: 'fixed',
+    StatusRetryMax: '4',
+    StatusRetryIntervalMs: '700',
+    StatusRetryMinMs: '200',
+    StatusRetryMaxMs: '600',
+  }
+  show()
+  const interval = await screen.findByLabelText('Retry interval (ms)')
+  const save = screen.getByRole('button', { name: 'Save Changes' })
+  fireEvent.change(interval, { target: { value: '800' } })
+  await userEvent.click(save)
+  await waitFor(() => expect(currentOptions.StatusRetryIntervalMs).toBe('800'))
+  await userEvent.selectOptions(screen.getByLabelText('Retry timing'), 'random')
+  const max = screen.getByLabelText('Maximum interval (ms)')
+  expect(max).toHaveValue(600)
+  fireEvent.change(max, { target: { value: '900' } })
+  await userEvent.click(save)
+  await waitFor(() => expect(currentOptions.StatusRetryMaxMs).toBe('900'))
+  expect(currentOptions.StatusRetryIntervalMs).toBe('800')
+  fireEvent.change(max, { target: { value: '0' } })
+  await userEvent.click(
+    screen.getByRole('switch', { name: 'Retry specific status codes' })
+  )
+  await userEvent.click(save)
+  await waitFor(() =>
+    expect(api.patch).toHaveBeenLastCalledWith('/api/option/request_policy', {
+      options: { StatusRetryEnabled: 'false' },
+    })
+  )
+})
+
 it('opens global affinity settings and the complete rules table without switching views', async () => {
   show()
   expect(await screen.findByRole('table')).toBeVisible()

@@ -237,6 +237,68 @@ func normalizedReply(text string) string {
 	return volatileReplyFields.ReplaceAllString(text, `"$1":0`)
 }
 
+func TestRelayStatusRetryBudget(t *testing.T) {
+	h := newRelayHarness(t)
+	require.NoError(t, model.DB.AutoMigrate(&model.SystemTask{}))
+	previous, retries := common.OptionMap, common.RetryTimes
+	options := model.CurrentRequestPolicy().Options
+	common.OptionMap = maps.Clone(options)
+	t.Cleanup(func() {
+		defer func() { common.OptionMap, common.RetryTimes = previous, retries }()
+		require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+			"StatusRetryEnabled": options["StatusRetryEnabled"], "StatusRetryMax": options["StatusRetryMax"],
+			"StatusRetryIntervalMs": options["StatusRetryIntervalMs"], "StatusRetryCodes": options["StatusRetryCodes"],
+		}))
+	})
+	for _, tc := range []struct {
+		name                     string
+		enabled                  bool
+		normal, limit            int
+		failures                 []int
+		wantAttempts, wantStatus int
+	}{
+		{"single channel beyond default", true, 0, 2, []int{429, 429, 429}, 3, 429},
+		{"three and ten never multiply", true, 3, 10, slices.Repeat([]int{429}, 11), 11, 429},
+		{"lower limit overrides default", true, 3, 1, []int{429, 429}, 2, 429},
+		{"success stops retries", true, 1, 5, []int{429, 503}, 3, 200},
+		{"ordinary failure uses remaining budget", true, 1, 5, []int{429, 502}, 2, 502},
+		{"ordinary retry counts against limit", true, 3, 2, []int{502, 429, 503}, 3, 503},
+		{"matching retry does not consume all ordinary retries", true, 2, 1, []int{429, 502}, 3, 200},
+		{"gateway timeout excluded inside range", true, 3, 2, []int{504}, 1, 504},
+		{"disabled preserves default", false, 1, 5, []int{429, 429}, 2, 429},
+		{"unmatched preserves default", true, 1, 5, []int{502, 502}, 2, 502},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			common.RetryTimes = tc.normal
+			require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+				"StatusRetryEnabled": strconv.FormatBool(tc.enabled), "StatusRetryMax": strconv.Itoa(tc.limit),
+				"StatusRetryIntervalMs": "1", "StatusRetryCodes": "429,503-505",
+			}))
+			h.install(t, h.newChannel(constant.ChannelTypeOpenAI, relayTestToken))
+			if tc.normal > 0 {
+				require.NoError(t, h.newChannel(constant.ChannelTypeOpenAI, relayTestToken).Insert())
+				model.InitChannelCache()
+			}
+			h.upstream.reset()
+			h.upstream.respond = func(w http.ResponseWriter, attempt int, request capturedRequest) {
+				if attempt > len(tc.failures) {
+					writeChat(w, request)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(tc.failures[attempt-1])
+				_, _ = io.WriteString(w, `{"error":{"message":"busy","type":"server_error"}}`)
+			}
+			outcome := h.post(t, "/v1/chat/completions", relayTestBody)
+			assert.Len(t, h.upstream.captured(), tc.wantAttempts)
+			assert.Equal(t, tc.wantStatus, outcome.status, outcome.body)
+			if tc.wantStatus != http.StatusOK {
+				assert.Zero(t, outcome.quota)
+			}
+		})
+	}
+}
+
 func TestRelayErrorOrigin(t *testing.T) {
 	h := newRelayHarness(t)
 	h.install(t, h.newChannel(constant.ChannelTypeOpenAI, relayTestToken))

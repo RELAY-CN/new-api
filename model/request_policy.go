@@ -24,6 +24,7 @@ type RequestPolicySnapshot struct {
 	Affinity        operation_setting.ChannelAffinitySetting
 	RetryTimes      int
 	RetryCodes      []operation_setting.StatusCodeRange
+	StatusRetry     operation_setting.StatusRetryPolicy
 	DisableCodes    []operation_setting.StatusCodeRange
 	DisableKeywords []string
 	AutoDisable     bool
@@ -49,6 +50,13 @@ func requestPolicyDefaultOptions() map[string]string {
 		}
 	}
 	defaults["RetryTimes"] = strconv.Itoa(common.RetryTimes)
+	defaults["StatusRetryEnabled"] = "false"
+	defaults["StatusRetryCodes"] = "429"
+	defaults["StatusRetryMax"] = "10"
+	defaults["StatusRetryMode"] = "fixed"
+	defaults["StatusRetryIntervalMs"] = "1000"
+	defaults["StatusRetryMinMs"] = "1000"
+	defaults["StatusRetryMaxMs"] = "3000"
 	defaults["AutomaticRetryStatusCodes"] = operation_setting.AutomaticRetryStatusCodesToString()
 	defaults["AutomaticDisableStatusCodes"] = operation_setting.AutomaticDisableStatusCodesToString()
 	defaults["AutomaticDisableKeywords"] = operation_setting.AutomaticDisableKeywordsToString()
@@ -63,6 +71,8 @@ func IsRequestPolicyOption(key string) bool {
 		return true
 	}
 	switch key {
+	case "StatusRetryEnabled", "StatusRetryCodes", "StatusRetryMax", "StatusRetryMode", "StatusRetryIntervalMs", "StatusRetryMinMs", "StatusRetryMaxMs":
+		return true
 	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords":
 		return true
 	}
@@ -123,6 +133,10 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 	snapshot.RetryTimes, err = strconv.Atoi(raw["RetryTimes"])
 	if err != nil || snapshot.RetryTimes < 0 || snapshot.RetryTimes == math.MaxInt {
 		return nil, fmt.Errorf("retry times must be a non-negative integer with room for the initial attempt")
+	}
+	snapshot.StatusRetry, err = operation_setting.ParseStatusRetryPolicy(raw)
+	if err != nil {
+		return nil, err
 	}
 	snapshot.AutoDisable, err = strconv.ParseBool(raw["AutomaticDisableChannelEnabled"])
 	if err != nil {

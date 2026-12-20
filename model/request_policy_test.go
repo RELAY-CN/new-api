@@ -53,7 +53,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			common.SetMainDatabaseType(common.DatabaseType(dialect))
 			initCol()
 			t.Cleanup(func() {
-				require.NoError(t, db.Migrator().DropTable(&Option{}))
+				require.NoError(t, db.Migrator().DropTable(&Option{}, &SystemTask{}))
 				for k, v := range previousSnapshot.Options {
 					require.NoError(t, updateOptionMap(k, v))
 				}
@@ -66,7 +66,7 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 				initCol()
 				require.NoError(t, sqlDB.Close())
 			})
-			require.NoError(t, db.AutoMigrate(&Option{}))
+			require.NoError(t, db.AutoMigrate(&Option{}, &SystemTask{}))
 			var version string
 			query := "SELECT version()"
 			if dialect == "sqlite" {
@@ -75,7 +75,11 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(query).Scan(&version).Error)
 			t.Logf("database version: %s", version)
 			rules := `[{"name":"session","model_regex":[".*"],"key_sources":[{"type":"request_header","key":"X-Session"}],"ttl_seconds":0,"skip_retry_on_failure":false,"include_using_group":false,"param_override_template":{"temperature":0},"future_field":{"enabled":false}}]`
-			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"RetryTimes": "2", "channel_affinity_setting.rules": rules}))
+			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{
+				"RetryTimes": "2", "channel_affinity_setting.rules": rules,
+				"StatusRetryEnabled": "true", "StatusRetryCodes": "429,500-599", "StatusRetryMax": "6",
+				"StatusRetryMode": "random", "StatusRetryMinMs": "80", "StatusRetryMaxMs": "100",
+			}))
 			assert.Equal(t, 2, CurrentRequestPolicy().RetryTimes)
 			assert.Equal(t, 2, common.RetryTimes, "the runtime global follows the same write")
 			require.NoError(t, UpdateOption("AutomaticRetryStatusCodes", "429,500-503"))
@@ -93,6 +97,19 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "strict", CurrentRequestPolicy().Affinity.SessionMode)
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "a global mode never rewrites rule fields")
 			snapshot := CurrentRequestPolicy()
+			assert.True(t, snapshot.StatusRetry.Matches(503))
+			assert.False(t, snapshot.StatusRetry.Matches(504))
+			assert.False(t, snapshot.StatusRetry.Matches(524))
+			assert.Equal(t, 6, snapshot.StatusRetry.MaxRetries)
+			for _, invalid := range []map[string]string{
+				{"StatusRetryEnabled": "1"}, {"StatusRetryCodes": ""}, {"StatusRetryCodes": "200,429"},
+				{"StatusRetryCodes": "504,524"}, {"StatusRetryCodes": "599-600"}, {"StatusRetryMode": "unknown"},
+				{"StatusRetryMax": "0"}, {"StatusRetryMax": "100"}, {"StatusRetryMax": "1.1"},
+				{"StatusRetryIntervalMs": "0"}, {"StatusRetryMinMs": "101"}, {"StatusRetryMaxMs": "300001"},
+			} {
+				assert.Error(t, UpdateRequestPolicyOptions(invalid), "%v", invalid)
+				assert.Same(t, snapshot, CurrentRequestPolicy())
+			}
 			assert.Error(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "unknown"}))
 			assert.Same(t, snapshot, CurrentRequestPolicy())
 			for _, value := range []string{"-1", "1.5", "bad", strconv.Itoa(math.MaxInt)} {

@@ -32,10 +32,19 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 		return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
 	}
 	if types.IsChannelError(err) {
+		if retryTimes <= 0 && RequestPolicy(c).statusRetry != nil {
+			return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
+		}
 		return PolicyDecision{Action: "retry", Reason: "channel_error", Source: "system"}
 	}
 	if types.IsSkipRetryError(err) {
 		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
+	}
+	skipCode := operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode())
+	if !skipCode && err.Source() != "local" {
+		if decision, matched := DecideStatusRetry(c, err.StatusCode); matched {
+			return decision
+		}
 	}
 	if retryTimes <= 0 {
 		return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "global"}
@@ -47,13 +56,70 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	if code < 100 || code > 599 {
 		return PolicyDecision{Action: "retry", Reason: "unrecognized_status", Source: "system"}
 	}
-	if operation_setting.IsAlwaysSkipRetryCode(err.GetErrorCode()) || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
+	if skipCode || operation_setting.IsAlwaysSkipRetryStatusCode(code) {
 		return PolicyDecision{Action: "stop", Reason: "system_retry_exclusion", Source: "system"}
 	}
 	if operation_setting.ShouldRetryByStatusCode(code) {
 		return PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "global"}
 	}
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
+}
+
+// DecideStatusRetry 命中时独占本次决策，耗尽后也不能回退到普通重试。
+func DecideStatusRetry(c *gin.Context, code int) (PolicyDecision, bool) {
+	state := RequestPolicy(c)
+	rule := state.statusRetry
+	if rule == nil {
+		rule = &model.CurrentRequestPolicy().StatusRetry
+	}
+	if !rule.Matches(code) {
+		return PolicyDecision{}, false
+	}
+	// 部分响应已送达客户端时，不可再从头重放。
+	if c != nil && c.Writer != nil && c.Writer.Written() {
+		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}, true
+	}
+	// Attempts 包括首次请求，换组或错误码变化不会重置它。
+	state.statusRetry = rule
+	if state.Attempts > rule.MaxRetries {
+		return PolicyDecision{Action: "stop", Reason: "attempt_budget_exhausted", Source: "status_retry"}, true
+	}
+	return PolicyDecision{Action: "retry", Reason: "retry_status_matched", Source: "status_retry"}, true
+}
+
+// RemainingRetries 保留普通请求的分组计数。命中过指定规则后，已用次数也从默认额度中扣除。
+func (p *RetryParam) RemainingRetries() int {
+	used := p.GetRetry()
+	if state := RequestPolicy(p.Ctx); state.statusRetry != nil {
+		used = max(used, state.Attempts-1)
+	}
+	return common.RetryTimes - used
+}
+
+// NextAttempt 在释放渠道名额后等待，客户端取消时不再发起下一次请求。
+func (p *RetryParam) NextAttempt(decision PolicyDecision) bool {
+	if decision.Action != "retry" {
+		return false
+	}
+	p.IncreaseRetry()
+	if decision.Source != "status_retry" {
+		return p.GetRetry() <= common.RetryTimes
+	}
+	state := RequestPolicy(p.Ctx)
+	ctx := p.Ctx.Request.Context()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-time.After(state.statusRetry.Delay(state.Attempts)):
+	}
+	// 默认分组额度耗尽时，选路可能已经预置了末组之后的下标。
+	if p.TokenGroup == "auto" && common.GetContextKeyBool(p.Ctx, constant.ContextKeyTokenCrossGroupRetry) {
+		groups := GetRequestAutoGroups(p.Ctx, common.GetContextKeyString(p.Ctx, constant.ContextKeyUserGroup))
+		if p.Ctx.GetInt(string(constant.ContextKeyAutoGroupIndex)) >= len(groups) {
+			common.SetContextKey(p.Ctx, constant.ContextKeyAutoGroupIndex, 0)
+		}
+	}
+	return ctx.Err() == nil
 }
 
 func ShouldRetryRelayError(c *gin.Context, openaiErr *types.NewAPIError, retryTimes int) bool {
