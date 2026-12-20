@@ -16,16 +16,30 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { AlertTriangle } from 'lucide-react'
+import { AlertTriangle, Info } from 'lucide-react'
 import { type ReactNode, useId, useState } from 'react'
 import { type UseFormReturn, useFormContext, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
-import { FieldGroup } from '@/components/ui/field'
+import { Button } from '@/components/ui/button'
+import { Field, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Label } from '@/components/ui/label'
+import {
+  Popover,
+  PopoverContent,
+  PopoverTitle,
+  PopoverTrigger,
+} from '@/components/ui/popover'
+import {
+  Select,
+  SelectContent,
+  SelectGroup,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
-import { SettingsSwitchField } from '@/features/system-settings/components/settings-form-layout'
 import { ChannelHealthSource } from '@/features/system-settings/request-policies/related-policy-link'
 import { cn } from '@/lib/utils'
 
@@ -51,12 +65,8 @@ type ChannelQuickOptionsProps = {
   responsesWebsocket?: boolean
   sensitiveLocked: boolean
   disabled: boolean
-  /**
-   * `stacked` is the full list with descriptions used inside the form;
-   * `inline` is a compact toggle strip for the drawer header on wide screens.
-   */
+  /** 表单内显示标题和说明入口，宽屏抽屉顶部只显示控件。 */
   layout?: 'stacked' | 'inline'
-  className?: string
   /** Required when rendered outside the form provider, e.g. in the drawer header. */
   form?: UseFormReturn<ChannelFormValues>
   /**
@@ -121,43 +131,36 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       setHeaderPassthrough(form.getValues('header_override'), value),
       { shouldDirty: true, shouldValidate: true }
     )
-  const clientHeaderPresetStates = {
-    codex: getClientHeaderPresetState(headerOverride, 'codex'),
-    'claude-code': getClientHeaderPresetState(headerOverride, 'claude-code'),
-  }
-  const codexHeadersEnabled = clientHeaderPresetStates.codex === 'enabled'
-  const claudeHeadersEnabled =
-    clientHeaderPresetStates['claude-code'] === 'enabled'
+  const presetItems = [
+    { value: 'none', label: t('None') },
+    { value: 'codex', label: t('Codex') },
+    { value: 'claude-code', label: t('Claude') },
+    { value: 'antigravity', label: t('Antigravity') },
+  ] as const
+  const activePreset = presetItems.find(
+    ({ value }) =>
+      value !== 'none' &&
+      getClientHeaderPresetState(headerOverride, value) === 'enabled'
+  )?.value
   const applyClientHeaderPreset = (
-    preset: ClientHeaderPreset,
-    value: boolean
-  ) =>
+    value: ClientHeaderPreset | 'none' | null
+  ) => {
+    const preset = value === 'none' ? activePreset : value
+    if (!preset || preset === 'none') return
     form.setValue(
       'header_override',
-      setClientHeaderPreset(form.getValues('header_override'), preset, value),
+      setClientHeaderPreset(
+        form.getValues('header_override'),
+        preset,
+        value !== 'none'
+      ),
       { shouldDirty: true, shouldValidate: true }
     )
+  }
 
+  const showRequestOptions = props.channelType !== CHANNEL_TYPE_TASK_PLUGIN
   const options: QuickOption[] = []
-  if (props.channelType !== CHANNEL_TYPE_TASK_PLUGIN) {
-    options.push({
-      key: 'passthrough',
-      label: t('Pass Through Body'),
-      description: t(
-        'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'
-      ),
-      checked: passthrough === true,
-      onCheckedChange: (value) => {
-        if (!value) {
-          setOption('pass_through_body_enabled', false)
-          return
-        }
-        void props.confirmEnablePassthrough('body').then((confirmed) => {
-          if (confirmed) setOption('pass_through_body_enabled', true)
-        })
-      },
-      disabled: sensitiveDisabled,
-    })
+  if (showRequestOptions) {
     options.push({
       key: 'passthrough-headers',
       label: t('Pass Through Request Headers'),
@@ -180,42 +183,20 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
       disabled: sensitiveDisabled || headerPassthroughState === 'invalid',
     })
     options.push({
-      key: 'codex-client-headers',
-      label: t('Codex Client Headers'),
+      key: 'passthrough',
+      label: t('Pass Through Body'),
       description: t(
-        'Apply Codex CLI identity headers; replaces the Claude Code preset'
+        'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'
       ),
-      checked: codexHeadersEnabled,
-      onCheckedChange: (value) => applyClientHeaderPreset('codex', value),
-      disabled:
-        sensitiveDisabled || clientHeaderPresetStates.codex === 'invalid',
-    })
-    options.push({
-      key: 'claude-code-client-headers',
-      label: t('Claude Code Client Headers'),
-      description: t(
-        'Apply Claude Code identity headers; replaces the Codex preset'
-      ),
-      checked: claudeHeadersEnabled && !codexHeadersEnabled,
-      onCheckedChange: (value) => applyClientHeaderPreset('claude-code', value),
-      disabled:
-        sensitiveDisabled ||
-        clientHeaderPresetStates['claude-code'] === 'invalid',
-    })
-    options.push({
-      key: 'no-charge-empty-failure',
-      label: t("Don't charge failures without output"),
-      description: t(
-        'Users are not charged when the upstream returns nothing. If the upstream still bills, you pay.'
-      ),
-      checked: noChargeEmptyFailure === true,
-      warnWhenOn: true,
+      checked: passthrough === true,
       onCheckedChange: (value) => {
-        if (value) {
-          setNoChargeConfirmOpen(true)
+        if (!value) {
+          setOption('pass_through_body_enabled', false)
           return
         }
-        setOption('no_charge_empty_failure', false)
+        void props.confirmEnablePassthrough('body').then((confirmed) => {
+          if (confirmed) setOption('pass_through_body_enabled', true)
+        })
       },
       disabled: sensitiveDisabled,
     })
@@ -289,14 +270,125 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
     })
   }
 
-  if (props.layout === 'inline') {
-    return (
-      <>
-        <div
-          role='group'
-          aria-label={t('Quick options')}
-          className={cn('flex flex-wrap items-center gap-2', props.className)}
+  // 渠道少一个可选开关时，利用预设下方的空间，保持两组同类开关纵向对齐。
+  const pairWithPreset = showRequestOptions && options.length % 2 === 0
+  if (showRequestOptions) {
+    const noChargeOption: QuickOption = {
+      key: 'no-charge-empty-failure',
+      label: t("Don't charge failures without output"),
+      description: t(
+        'Users are not charged when the upstream returns nothing. If the upstream still bills, you pay.'
+      ),
+      checked: noChargeEmptyFailure === true,
+      warnWhenOn: true,
+      onCheckedChange: (value) => {
+        if (value) {
+          setNoChargeConfirmOpen(true)
+          return
+        }
+        setOption('no_charge_empty_failure', false)
+      },
+      disabled: sensitiveDisabled,
+    }
+    if (pairWithPreset) options.unshift(noChargeOption)
+    else options.push(noChargeOption)
+  }
+
+  const inline = props.layout === 'inline'
+  const invalidHeaders =
+    showRequestOptions && headerPassthroughState === 'invalid'
+  return (
+    <>
+      <section
+        role='group'
+        aria-label={t('Quick options')}
+        className={cn(
+          'min-w-0',
+          inline ? 'max-w-full' : 'border-border/60 border-t pt-3 pb-2'
+        )}
+      >
+        {!inline && (
+          <div className='mb-1.5 flex items-center gap-1'>
+            <h3 className='text-sm font-semibold'>{t('Quick options')}</h3>
+            <Popover>
+              <PopoverTrigger
+                render={
+                  <Button
+                    type='button'
+                    variant='ghost'
+                    size='icon'
+                    className='text-muted-foreground size-6'
+                    aria-label={t('Details')}
+                  />
+                }
+              >
+                <Info className='size-3.5' aria-hidden='true' />
+              </PopoverTrigger>
+              <PopoverContent
+                align='start'
+                className='max-h-(--available-height) w-[min(22rem,calc(100vw-2rem))] overflow-y-auto p-3'
+              >
+                <PopoverTitle>{t('Quick options')}</PopoverTitle>
+                {options.map((option) => (
+                  <div key={option.key} className='text-xs leading-relaxed'>
+                    <p className='font-medium'>{option.label}</p>
+                    <p className='text-muted-foreground'>
+                      {option.description}
+                    </p>
+                  </div>
+                ))}
+              </PopoverContent>
+            </Popover>
+          </div>
+        )}
+        <FieldGroup
+          className={cn(
+            'border-border/60 bg-muted/30 @container-normal/field-group grid w-fit max-w-full auto-cols-max grid-flow-col items-center gap-x-3 gap-y-0 overflow-x-auto rounded-lg border px-3 py-1.5',
+            showRequestOptions && 'grid-rows-2',
+            inline && 'gap-x-6'
+          )}
         >
+          {showRequestOptions && (
+            <Field
+              orientation={pairWithPreset ? 'horizontal' : 'vertical'}
+              className={cn(
+                'w-auto',
+                pairWithPreset
+                  ? 'justify-between gap-2'
+                  : 'border-border/70 row-span-2 justify-center gap-1 border-r pr-3'
+              )}
+            >
+              <FieldLabel
+                htmlFor={`${id}-preset`}
+                className='text-muted-foreground text-xs'
+              >
+                {t('Request header preset')}
+              </FieldLabel>
+              <Select<ClientHeaderPreset | 'none'>
+                items={presetItems}
+                value={activePreset ?? 'none'}
+                disabled={sensitiveDisabled || invalidHeaders}
+                onValueChange={applyClientHeaderPreset}
+              >
+                <SelectTrigger
+                  id={`${id}-preset`}
+                  size='sm'
+                  className='bg-background min-w-28 text-xs'
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent align='start' alignItemWithTrigger={false}>
+                  <SelectGroup>
+                    {presetItems.map((item) => (
+                      <SelectItem key={item.value} value={item.value}>
+                        {item.label}
+                      </SelectItem>
+                    ))}
+                  </SelectGroup>
+                </SelectContent>
+              </Select>
+            </Field>
+          )}
           {options.map((option) => (
             <div
               key={option.key}
@@ -306,14 +398,19 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
                   : undefined
               }
               className={cn(
-                'border-border/60 bg-muted/30 flex items-center gap-2 rounded-md border px-2.5 py-1.5',
+                'flex min-h-8 items-center gap-2 rounded-md',
                 option.warnWhenOn &&
                   option.checked &&
-                  'border-warning/50 bg-warning/10'
+                  'bg-warning/10 ring-warning/20 ring-1'
               )}
             >
               <Switch
                 id={`${id}-${option.key}`}
+                aria-description={
+                  typeof option.description === 'string'
+                    ? option.description
+                    : undefined
+                }
                 size='sm'
                 checked={option.checked}
                 onCheckedChange={option.onCheckedChange}
@@ -322,47 +419,18 @@ export function ChannelQuickOptions(props: ChannelQuickOptionsProps) {
               />
               <Label
                 htmlFor={`${id}-${option.key}`}
-                className='cursor-pointer text-xs font-medium'
+                className='flex-1 cursor-pointer self-stretch text-xs whitespace-nowrap peer-data-disabled:cursor-not-allowed peer-data-disabled:opacity-60'
               >
                 {option.label}
               </Label>
             </div>
           ))}
-        </div>
-        {noChargeConfirmDialog}
-      </>
-    )
-  }
-
-  return (
-    <>
-      <section
-        role='group'
-        aria-labelledby={`${id}-title`}
-        className={cn(
-          'border-border/60 @container border-t px-4 pt-4 pb-2',
-          props.className
-        )}
-      >
-        <h3 id={`${id}-title`} className='mb-1 text-sm font-semibold'>
-          {t('Quick options')}
-        </h3>
-        <FieldGroup className='grid gap-x-6 gap-y-0 @sm:grid-cols-2'>
-          {options.map((option) => (
-            <SettingsSwitchField
-              key={option.key}
-              controlId={`${id}-${option.key}`}
-              checked={option.checked}
-              onCheckedChange={option.onCheckedChange}
-              label={option.label}
-              description={option.description}
-              disabled={option.disabled}
-              switchClassName={
-                option.warnWhenOn ? WARNING_SWITCH_CLASS : undefined
-              }
-            />
-          ))}
         </FieldGroup>
+        {invalidHeaders && (
+          <p className='text-destructive mt-1 text-xs' role='alert'>
+            {t('Fix the Request Header Override JSON first')}
+          </p>
+        )}
       </section>
       {noChargeConfirmDialog}
     </>

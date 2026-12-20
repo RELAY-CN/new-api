@@ -100,8 +100,7 @@ function QuickOptionsHarness(props: HarnessProps) {
 
 const HEADERS_SWITCH = { name: 'Pass Through Request Headers' }
 const BODY_SWITCH = { name: 'Pass Through Body' }
-const CODEX_HEADERS_SWITCH = { name: 'Codex Client Headers' }
-const CLAUDE_HEADERS_SWITCH = { name: 'Claude Code Client Headers' }
+const HEADER_PRESET = { name: 'Request header preset' }
 
 beforeEach(() => {
   vi.spyOn(api, 'get').mockResolvedValue({
@@ -203,6 +202,7 @@ describe('header passthrough quick option', () => {
     )
     const toggle = screen.getByRole('switch', HEADERS_SWITCH)
     expect(toggle).toHaveAttribute('aria-disabled', 'true')
+    expect(screen.getByRole('combobox', HEADER_PRESET)).toBeDisabled()
     expect(toggle).not.toBeChecked()
     expect(
       screen.getByText('Fix the Request Header Override JSON first')
@@ -227,9 +227,57 @@ describe('header passthrough quick option', () => {
 })
 
 describe('client header preset quick options', () => {
-  test('shows the Codex preset as enabled when its static headers are configured', () => {
+  test.each(['stacked', 'inline'] as const)(
+    '%s keeps the preset beside a two-row column of header and body passthrough switches',
+    (layout) => {
+      render(
+        <QuickOptionsHarness
+          layout={layout}
+          confirm={() => Promise.resolve(true)}
+        />
+      )
+      const preset = screen.getByRole('combobox', HEADER_PRESET)
+      expect(preset).toHaveTextContent('None')
+      const grid = preset.closest('[data-slot="field-group"]')
+      expect(grid).toHaveClass(
+        'grid-flow-col',
+        'grid-rows-2',
+        'overflow-x-auto'
+      )
+      expect(preset.closest('[data-slot="field"]')).toHaveClass('row-span-2')
+      expect(screen.getAllByRole('switch').slice(0, 2)).toEqual([
+        screen.getByRole('switch', HEADERS_SWITCH),
+        screen.getByRole('switch', BODY_SWITCH),
+      ])
+    }
+  )
+
+  test('when WebSocket is unavailable, the preset shares its column without splitting the passthrough pair', () => {
     render(
       <QuickOptionsHarness
+        channelType={43}
+        confirm={() => Promise.resolve(true)}
+      />
+    )
+    const preset = screen.getByRole('combobox', HEADER_PRESET)
+    expect(preset.closest('[data-slot="field"]')).toHaveAttribute(
+      'data-orientation',
+      'horizontal'
+    )
+    expect(screen.getAllByRole('switch').slice(0, 3)).toEqual([
+      screen.getByRole('switch', {
+        name: "Don't charge failures without output",
+      }),
+      screen.getByRole('switch', HEADERS_SWITCH),
+      screen.getByRole('switch', BODY_SWITCH),
+    ])
+  })
+
+  test('opens with the keyboard and shows all four choices with Codex selected', async () => {
+    const user = userEvent.setup()
+    render(
+      <QuickOptionsHarness
+        layout='inline'
         values={{
           header_override: JSON.stringify(CLIENT_HEADER_PRESETS.codex),
         }}
@@ -237,8 +285,20 @@ describe('client header preset quick options', () => {
       />
     )
 
-    expect(screen.getByRole('switch', CODEX_HEADERS_SWITCH)).toBeChecked()
-    expect(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH)).not.toBeChecked()
+    const preset = screen.getByRole('combobox', HEADER_PRESET)
+    expect(preset).toHaveTextContent('Codex')
+    preset.focus()
+    await user.keyboard('{Enter}')
+    expect(preset).toHaveAttribute('aria-expanded', 'true')
+    expect(
+      (await screen.findAllByRole('option')).map((item) => item.textContent)
+    ).toEqual(['None', 'Codex', 'Claude', 'Antigravity'])
+    expect(screen.getByRole('option', { name: 'Codex' })).toHaveAttribute(
+      'aria-selected',
+      'true'
+    )
+    await user.keyboard('{Escape}')
+    expect(preset).toHaveAttribute('aria-expanded', 'false')
   })
 
   test('enabling Claude headers replaces Codex headers and keeps custom headers', async () => {
@@ -257,7 +317,9 @@ describe('client header preset quick options', () => {
       />
     )
 
-    await user.click(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH))
+    const preset = screen.getByRole('combobox', HEADER_PRESET)
+    await user.click(preset)
+    await user.click(await screen.findByRole('option', { name: 'Claude' }))
     await user.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(saved).toHaveLength(1))
 
@@ -268,18 +330,18 @@ describe('client header preset quick options', () => {
       'anthropic-version': '2023-06-01',
       'anthropic-beta': 'claude-code-20250219',
     })
-    expect(screen.getByRole('switch', CLAUDE_HEADERS_SWITCH)).toBeChecked()
-    expect(screen.getByRole('switch', CODEX_HEADERS_SWITCH)).not.toBeChecked()
+    expect(preset).toHaveTextContent('Claude')
   })
 
-  test('disabling a client preset removes only its headers', async () => {
+  test('switching from Claude to Antigravity and then None preserves passthrough and custom headers', async () => {
     const user = userEvent.setup()
     const saved: ChannelFormValues[] = []
     render(
       <QuickOptionsHarness
         values={{
           header_override: JSON.stringify({
-            ...CLIENT_HEADER_PRESETS.codex,
+            ...CLIENT_HEADER_PRESETS['claude-code'],
+            '*': true,
             'X-Foo': 'bar',
           }),
         }}
@@ -288,11 +350,26 @@ describe('client header preset quick options', () => {
       />
     )
 
-    await user.click(screen.getByRole('switch', CODEX_HEADERS_SWITCH))
+    const preset = screen.getByRole('combobox', HEADER_PRESET)
+    await user.click(preset)
+    await user.click(await screen.findByRole('option', { name: 'Antigravity' }))
     await user.click(screen.getByRole('button', { name: 'Save' }))
     await waitFor(() => expect(saved).toHaveLength(1))
-
-    expect(saved[0].header_override).toBe('{\n  "X-Foo": "bar"\n}')
+    expect(JSON.parse(saved[0].header_override ?? '')).toEqual({
+      '*': true,
+      'X-Foo': 'bar',
+      'User-Agent': 'antigravity/hub/2.23.0 windows/amd64',
+    })
+    expect(preset).toHaveTextContent('Antigravity')
+    await user.click(preset)
+    await user.click(await screen.findByRole('option', { name: 'None' }))
+    expect(screen.getByRole('switch', HEADERS_SWITCH)).toBeChecked()
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(2))
+    expect(JSON.parse(saved[1].header_override ?? '')).toEqual({
+      '*': true,
+      'X-Foo': 'bar',
+    })
   })
 })
 
@@ -365,10 +442,12 @@ describe('body passthrough quick option', () => {
     expect(saved[0].pass_through_body_enabled).toBe(false)
   })
 
-  test('shows the consequence warning as the switch description', () => {
+  test('keeps the consequence warning available in quick option details', async () => {
+    const user = userEvent.setup()
     render(<QuickOptionsHarness confirm={() => Promise.resolve(true)} />)
+    await user.click(screen.getByRole('button', { name: 'Details' }))
     expect(
-      screen.getByText(
+      await screen.findByText(
         'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'
       )
     ).toBeVisible()
@@ -480,12 +559,7 @@ test('task plugin channels hide both passthrough switches', () => {
   )
   expect(screen.queryByRole('switch', BODY_SWITCH)).not.toBeInTheDocument()
   expect(screen.queryByRole('switch', HEADERS_SWITCH)).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole('switch', CODEX_HEADERS_SWITCH)
-  ).not.toBeInTheDocument()
-  expect(
-    screen.queryByRole('switch', CLAUDE_HEADERS_SWITCH)
-  ).not.toBeInTheDocument()
+  expect(screen.queryByRole('combobox', HEADER_PRESET)).not.toBeInTheDocument()
   expect(
     screen.queryByRole('switch', {
       name: "Don't charge failures without output",

@@ -1468,7 +1468,10 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(8)
+  expect(quick.getAllByRole('switch')).toHaveLength(6)
+  expect(
+    quick.getByRole('combobox', { name: 'Request header preset' })
+  ).toHaveTextContent('None')
   expect(
     quick.queryByRole('switch', { name: 'Force Format' })
   ).not.toBeInTheDocument()
@@ -1486,7 +1489,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('button', { name: 'Change provider' }))
   await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(7)
+  expect(quick.getAllByRole('switch')).toHaveLength(5)
   expect(
     quick.queryByRole('switch', { name: 'Responses WebSocket' })
   ).not.toBeInTheDocument()
@@ -1496,6 +1499,7 @@ test('quick options show only applicable shortcuts when the provider changes', a
   await user.click(screen.getByRole('option', { name: /Video A/ }))
   quick = within(screen.getByRole('group', { name: 'Quick options' }))
   expect(quick.getAllByRole('switch')).toHaveLength(1)
+  expect(quick.queryByRole('combobox')).not.toBeInTheDocument()
   expect(
     quick.getByRole('switch', { name: 'Auto-disable channel' })
   ).toBeChecked()
@@ -2316,6 +2320,9 @@ test('an operator without sensitive write permission can discover saved models a
   expect(screen.getByRole('button', { name: 'Change provider' })).toBeDisabled()
   expect(screen.getByLabelText('API Key *')).toBeDisabled()
   const quick = within(screen.getByRole('group', { name: 'Quick options' }))
+  expect(
+    quick.getByRole('combobox', { name: 'Request header preset' })
+  ).toBeDisabled()
   for (const name of [
     'Pass Through Body',
     'Detect model updates',
@@ -3076,15 +3083,17 @@ test('on wide screens the quick options move into the header as a compact toggle
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
-  expect(quick.closest('[data-slot="sheet-header"]')).not.toBeNull()
-  expect(within(quick).getAllByRole('switch')).toHaveLength(8)
-  // Second header row: status badge and description on the left, toggles right.
-  const statusRow = quick.parentElement
-  if (!statusRow) throw new Error('status row missing')
-  expect(within(statusRow).getByText('Enabled')).toBeVisible()
+  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
   expect(
-    within(statusRow).queryByRole('heading', { name: /Edit Channel/ })
-  ).not.toBeInTheDocument()
+    within(quick).getByRole('combobox', { name: 'Request header preset' })
+  ).toBeVisible()
+  const header = quick.closest<HTMLElement>('[data-slot="sheet-header"]')
+  if (!header) throw new Error('channel header missing')
+  expect(header).toHaveClass('xl:flex-row', 'xl:flex-wrap')
+  expect(within(header).getByText('Enabled')).toBeVisible()
+  expect(
+    within(header).getByRole('heading', { name: /Edit Channel/ })
+  ).toBeVisible()
   expect(
     screen.queryByText(
       'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'

@@ -105,6 +105,7 @@ describe('client header presets', () => {
   test.each([
     ['codex', 'Originator', 'X-App'],
     ['claude-code', 'X-App', 'Version'],
+    ['antigravity', 'user-agent', 'X-Goog-Api-Client'],
   ] as const)(
     'enabling %s replaces only its own header names',
     (preset, key, custom) => {
@@ -173,6 +174,16 @@ describe('client header presets', () => {
     })
     expect(getClientHeaderPresetState(claude, 'codex')).toBe('disabled')
     expect(getClientHeaderPresetState(claude, 'claude-code')).toBe('enabled')
+  })
+
+  test('switching from Codex to Antigravity removes Codex-only headers', () => {
+    const codex = setClientHeaderPreset('{"*":true}', 'codex', true)
+    const next = setClientHeaderPreset(codex, 'antigravity', true)
+
+    expect(JSON.parse(next)).toEqual({
+      '*': true,
+      ...CLIENT_HEADER_PRESETS.antigravity,
+    })
   })
 
   test('disabling a preset keeps unrelated overrides', () => {

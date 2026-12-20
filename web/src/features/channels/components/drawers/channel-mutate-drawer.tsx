@@ -5209,8 +5209,12 @@ export function ChannelMutateDrawer({
           side={drawerSide}
           className={sideDrawerContentClassName('sm:max-w-7xl')}
         >
-          <SheetHeader className={sideDrawerHeaderClassName('pr-12 sm:pr-14')}>
-            <div className='flex flex-col gap-2'>
+          <SheetHeader
+            className={sideDrawerHeaderClassName(
+              'pr-12 sm:pr-14 xl:flex-row xl:flex-wrap xl:items-center xl:gap-x-6 xl:gap-y-2'
+            )}
+          >
+            <div className='flex min-w-0 flex-col gap-2 xl:flex-[1_1_26rem]'>
               <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
                 <div className='flex min-w-0 items-center gap-2 sm:gap-3'>
                   <SheetTitle className='flex shrink-0 items-center gap-2 sm:gap-3'>
@@ -5284,48 +5288,45 @@ export function ChannelMutateDrawer({
                   </Button>
                 )}
               </div>
-              <div className='flex flex-col gap-3'>
-                <div className='flex min-w-0 flex-wrap items-center gap-2'>
-                  {isEditing && channelData?.data && (
-                    <Badge variant='secondary' className='shrink-0'>
-                      {t(
-                        CHANNEL_STATUS_LABELS[
-                          currentStatus as keyof typeof CHANNEL_STATUS_LABELS
-                        ] || 'Unknown'
-                      )}
-                    </Badge>
-                  )}
-                  <SheetDescription
-                    className={cn(
-                      showProviderPicker && providerTarget && 'truncate'
+              <div className='flex min-w-0 flex-wrap items-center gap-2'>
+                {isEditing && channelData?.data && (
+                  <Badge variant='secondary' className='shrink-0'>
+                    {t(
+                      CHANNEL_STATUS_LABELS[
+                        currentStatus as keyof typeof CHANNEL_STATUS_LABELS
+                      ] || 'Unknown'
                     )}
-                    title={
-                      showProviderPicker && providerTarget
-                        ? description
-                        : undefined
-                    }
-                  >
-                    {description}
-                  </SheetDescription>
-                </div>
-                {viewportWide &&
-                  !showProviderPicker &&
-                  !channelError &&
-                  !isChannelDetailLoading && (
-                    <ChannelQuickOptions
-                      form={form}
-                      layout='inline'
-                      channelType={currentType}
-                      modelFetchable={modelFetchable}
-                      responsesWebsocket={responsesWebsocketSupported}
-                      sensitiveLocked={sensitiveLocked}
-                      disabled={isSubmitting}
-                      className='w-full justify-start'
-                      confirmEnablePassthrough={confirmEnablePassthrough}
-                    />
+                  </Badge>
+                )}
+                <SheetDescription
+                  className={cn(
+                    showProviderPicker && providerTarget && 'truncate'
                   )}
+                  title={
+                    showProviderPicker && providerTarget
+                      ? description
+                      : undefined
+                  }
+                >
+                  {description}
+                </SheetDescription>
               </div>
             </div>
+            {viewportWide &&
+              !showProviderPicker &&
+              !channelError &&
+              !isChannelDetailLoading && (
+                <ChannelQuickOptions
+                  form={form}
+                  layout='inline'
+                  channelType={currentType}
+                  modelFetchable={modelFetchable}
+                  responsesWebsocket={responsesWebsocketSupported}
+                  sensitiveLocked={sensitiveLocked}
+                  disabled={isSubmitting}
+                  confirmEnablePassthrough={confirmEnablePassthrough}
+                />
+              )}
           </SheetHeader>
 
           {showProviderPicker && (
