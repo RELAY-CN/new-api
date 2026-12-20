@@ -2051,7 +2051,7 @@ export function ChannelMutateDrawer({
       name='system_prompt_override'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('System Prompt Concatenation')}</FormLabel>
             <FormDescription>
               {t('Concatenate channel system prompt with user&apos;s prompt')}
@@ -2075,7 +2075,7 @@ export function ChannelMutateDrawer({
       name='pass_through_body_enabled'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Pass Through Body')}</FormLabel>
             <FormDescription>
               {t(
@@ -2109,7 +2109,7 @@ export function ChannelMutateDrawer({
       name='thinking_to_content'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Thinking to Content')}</FormLabel>
             <FormDescription>
               {t('Convert reasoning_content to <think> tag in content')}
@@ -2133,7 +2133,7 @@ export function ChannelMutateDrawer({
       name='disable_task_polling_sleep'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Skip async task polling delay')}</FormLabel>
             <FormDescription>
               {t(
@@ -2159,7 +2159,7 @@ export function ChannelMutateDrawer({
       name='force_format'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Force Format')}</FormLabel>
             <FormDescription>
               {t(
@@ -2185,7 +2185,7 @@ export function ChannelMutateDrawer({
       name='ollama_openai_chat'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Use OpenAI-compatible Ollama chat API')}</FormLabel>
             <FormDescription>
               {t(
@@ -2370,7 +2370,7 @@ export function ChannelMutateDrawer({
       name='tls_insecure_skip_verify'
       render={({ field }) => (
         <FormItem className='flex items-center justify-between px-4 py-3'>
-          <div className='space-y-0.5'>
+          <div className='min-w-0 space-y-0.5'>
             <FormLabel>{t('Skip Upstream TLS Verification')}</FormLabel>
             <FormDescription>
               {t(
@@ -2513,7 +2513,7 @@ export function ChannelMutateDrawer({
         name='auto_ban'
         render={({ field }) => (
           <FormItem className='flex items-center justify-between'>
-            <div className='space-y-0.5'>
+            <div className='min-w-0 space-y-0.5'>
               <FormLabel>{t('Auto Ban')}</FormLabel>
               <FormDescription>
                 {t(FIELD_DESCRIPTIONS.AUTO_BAN)}
@@ -2556,7 +2556,7 @@ export function ChannelMutateDrawer({
             name='upstream_model_update_check_enabled'
             render={({ field }) => (
               <FormItem className='flex items-center justify-between px-4 py-3'>
-                <div className='space-y-0.5'>
+                <div className='min-w-0 space-y-0.5'>
                   <FormLabel>{t('Upstream Model Update Check')}</FormLabel>
                   <FormDescription>
                     {t('Periodically check for upstream model changes')}
@@ -2578,7 +2578,7 @@ export function ChannelMutateDrawer({
             name='upstream_model_update_auto_sync_enabled'
             render={({ field }) => (
               <FormItem className='flex items-center justify-between px-4 py-3'>
-                <div className='space-y-0.5'>
+                <div className='min-w-0 space-y-0.5'>
                   <FormLabel>{t('Auto Sync Upstream Models')}</FormLabel>
                   <FormDescription>
                     {t(
@@ -3178,7 +3178,7 @@ export function ChannelMutateDrawer({
             name='allow_service_tier'
             render={({ field }) => (
               <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                <div className='space-y-0.5'>
+                <div className='min-w-0 space-y-0.5'>
                   <FormLabel className='text-sm'>
                     {t('Allow service_tier passthrough')}
                   </FormLabel>
@@ -3204,7 +3204,7 @@ export function ChannelMutateDrawer({
                 name='disable_store'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel className='text-sm'>
                         {t('Disable store passthrough')}
                       </FormLabel>
@@ -3228,7 +3228,7 @@ export function ChannelMutateDrawer({
                 name='allow_safety_identifier'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel className='text-sm'>
                         {t('Allow safety_identifier passthrough')}
                       </FormLabel>
@@ -3252,7 +3252,7 @@ export function ChannelMutateDrawer({
                 name='allow_include_obfuscation'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel className='text-sm'>
                         {t('Allow include usage obfuscation passthrough')}
                       </FormLabel>
@@ -3278,7 +3278,7 @@ export function ChannelMutateDrawer({
                 name='allow_inference_geo'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel className='text-sm'>
                         {t('Allow inference geography passthrough')}
                       </FormLabel>
@@ -3309,7 +3309,7 @@ export function ChannelMutateDrawer({
                   name='allow_inference_geo'
                   render={({ field }) => (
                     <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                      <div className='space-y-0.5'>
+                      <div className='min-w-0 space-y-0.5'>
                         <FormLabel className='text-sm'>
                           {t('Allow inference_geo passthrough')}
                         </FormLabel>
@@ -3336,7 +3336,7 @@ export function ChannelMutateDrawer({
                 name='allow_speed'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel className='text-sm'>
                         {t('Allow speed passthrough')}
                       </FormLabel>
@@ -3363,7 +3363,7 @@ export function ChannelMutateDrawer({
                   name='claude_beta_query'
                   render={({ field }) => (
                     <FormItem className='flex items-center justify-between gap-3 px-4 py-3'>
-                      <div className='space-y-0.5'>
+                      <div className='min-w-0 space-y-0.5'>
                         <FormLabel className='text-sm'>
                           {t('Allow Claude beta query passthrough')}
                         </FormLabel>
@@ -3971,7 +3971,7 @@ export function ChannelMutateDrawer({
                 name='is_enterprise_account'
                 render={({ field }) => (
                   <FormItem className='flex items-center justify-between'>
-                    <div className='space-y-0.5'>
+                    <div className='min-w-0 space-y-0.5'>
                       <FormLabel>{t('Enterprise Account')}</FormLabel>
                       <FormDescription>
                         {t(
@@ -4249,7 +4249,7 @@ export function ChannelMutateDrawer({
                   name='vertex_api_version'
                   render={({ field }) => (
                     <FormItem className='flex items-center justify-between'>
-                      <div className='space-y-0.5'>
+                      <div className='min-w-0 space-y-0.5'>
                         <FormLabel>
                           {t('Use Vertex AI v1beta1 endpoint')}
                         </FormLabel>
