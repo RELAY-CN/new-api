@@ -5211,7 +5211,7 @@ export function ChannelMutateDrawer({
         >
           <SheetHeader className={sideDrawerHeaderClassName('pr-12 sm:pr-14')}>
             <div className='flex flex-col gap-2'>
-              <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
+              <div className='flex flex-col gap-3'>
                 <div className='flex min-w-0 items-center gap-2 sm:gap-3'>
                   <SheetTitle className='flex shrink-0 items-center gap-2 sm:gap-3'>
                     <IconBadge tone='info' size='title'>
@@ -5285,7 +5285,7 @@ export function ChannelMutateDrawer({
                 )}
               </div>
               <div className='flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between'>
-                <div className='flex min-w-0 flex-wrap items-center gap-2 sm:flex-1'>
+                <div className='flex min-w-0 flex-wrap items-center gap-2'>
                   {isEditing && channelData?.data && (
                     <Badge variant='secondary' className='shrink-0'>
                       {t(
@@ -5320,7 +5320,7 @@ export function ChannelMutateDrawer({
                       responsesWebsocket={responsesWebsocketSupported}
                       sensitiveLocked={sensitiveLocked}
                       disabled={isSubmitting}
-                      className='sm:justify-end'
+                      className='w-full justify-start'
                       confirmEnablePassthrough={confirmEnablePassthrough}
                     />
                   )}
