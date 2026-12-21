@@ -342,7 +342,10 @@ export function HistoryLogCleanup() {
         description={t('This action cannot be undone.')}
         items={[
           t(
-            'Deletes all usage, error and audit logs, dashboard and performance statistics, and old system task records.'
+            'Deletes all usage, error and audit logs and old system task records. Deleted calls no longer count toward token list price totals.'
+          ),
+          t(
+            'Keeps quota history, 24-hour usage totals, usage rankings and performance metrics.'
           ),
           t(
             'Keeps users, balances, channels, settings, orders, subscriptions, business tasks and the latest system task of each type.'

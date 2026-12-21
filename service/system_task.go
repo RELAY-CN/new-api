@@ -10,7 +10,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
-	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 
 	"github.com/bytedance/gopkg/util/gopool"
 )
@@ -488,7 +487,6 @@ func runDatabaseLogPurge(ctx context.Context, task *model.SystemTask, runnerID s
 		failSystemTask(task, runnerID, err)
 		return
 	}
-	perfmetrics.DiscardPending()
 	err = model.PurgeDatabaseLogs(ctx)
 	// 任务启动审计也可能已被清除，在清理之后记录本次操作的实际结果。
 	model.RecordAuditLog(nil, model.AuditLog{

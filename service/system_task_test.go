@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
-	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -237,12 +236,10 @@ func TestEnqueueSystemTaskReportsCreatedAndExistingActive(t *testing.T) {
 func TestLogCleanupModes(t *testing.T) {
 	truncate(t)
 	db := model.DB
-	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.PerfMetric{}, &model.AuditLog{}))
+	require.NoError(t, db.AutoMigrate(&model.AuditLog{}))
 	require.NoError(t, db.Create(&model.User{Id: 41, Username: "operator", Role: common.RoleRootUser, Status: common.UserStatusEnabled}).Error)
 	require.NoError(t, db.Create(&[]model.Log{{Type: model.LogTypeConsume, CreatedAt: 1}, {Type: model.LogTypeError, CreatedAt: 5}}).Error)
 	require.NoError(t, db.Create(&model.AuditLog{EventId: "prior", Action: "prior"}).Error)
-	perfmetrics.Record(perfmetrics.Sample{Model: "pending", Success: true})
-	t.Cleanup(perfmetrics.DiscardPending)
 	t.Cleanup(func() { require.NoError(t, db.Exec("DELETE FROM audit_logs").Error) })
 	run := func(task *model.SystemTask, expected model.SystemTaskStatus) {
 		t.Helper()
@@ -288,13 +285,7 @@ func TestLogCleanupModes(t *testing.T) {
 	runLogCleanupTask(t.Context(), purge, "other-runner")
 	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
 	require.EqualValues(t, 1, count)
-	metrics, err := perfmetrics.Query(perfmetrics.QueryParams{Model: "pending"})
-	require.NoError(t, err)
-	require.NotNil(t, metrics.Summary)
 	run(purge, model.SystemTaskStatusSucceeded)
-	metrics, err = perfmetrics.Query(perfmetrics.QueryParams{Model: "pending"})
-	require.NoError(t, err)
-	assert.Nil(t, metrics.Summary)
 	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
 	assert.Zero(t, count)
 	var audit []model.AuditLog

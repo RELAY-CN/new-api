@@ -14,20 +14,15 @@ import (
 
 func TestPurgeDatabaseLogsFailure(t *testing.T) {
 	db := useMaintenanceDatabase(t, "sqlite")
-	require.NoError(t, db.AutoMigrate(&SystemTask{}, &QuotaData{}, &PerfMetric{}, &Log{}, &AuditLog{}))
+	require.NoError(t, db.AutoMigrate(&SystemTask{}, &Log{}, &AuditLog{}))
 	require.NoError(t, db.Create(&Log{Type: LogTypeConsume}).Error)
-	require.NoError(t, db.Create(&QuotaData{Count: 1}).Error)
-	previous := CacheQuotaData
-	CacheQuotaData = make(map[string]*QuotaData)
-	t.Cleanup(func() { CacheQuotaData = previous })
-	LogQuotaData(QuotaDataLogParams{UserID: 1, ModelName: "pending"})
+	require.NoError(t, db.Create(&AuditLog{EventId: "prior"}).Error)
 
-	// 在最后一张表触发真实写入错误，验证前面删除的日志与待写统计均可保留。
-	require.NoError(t, db.Exec("CREATE TRIGGER block_cleanup BEFORE DELETE ON quota_data BEGIN SELECT RAISE(ABORT, 'blocked'); END").Error)
-	require.ErrorContains(t, PurgeDatabaseLogs(t.Context()), "quota_data")
-	assert.NotEmpty(t, CacheQuotaData)
+	// 在最后一张日志表触发真实写入错误，验证同一事务内的删除会回滚。
+	require.NoError(t, db.Exec("CREATE TRIGGER block_cleanup BEFORE DELETE ON audit_logs BEGIN SELECT RAISE(ABORT, 'blocked'); END").Error)
+	require.ErrorContains(t, PurgeDatabaseLogs(t.Context()), "audit_logs")
 	require.NoError(t, db.First(&Log{}).Error)
-	require.NoError(t, db.First(&QuotaData{}).Error)
+	require.NoError(t, db.First(&AuditLog{}).Error)
 
 	// 在 WAL 上保留旧的读取快照，清空成功但无法截短 WAL 时必须报告优化失败。
 	require.NoError(t, db.Exec("DROP TRIGGER block_cleanup").Error)
@@ -46,7 +41,6 @@ func TestPurgeDatabaseLogsFailure(t *testing.T) {
 	require.ErrorContains(t, PurgeDatabaseLogs(t.Context()), "optimize main database")
 	require.NoError(t, db.Model(&Log{}).Count(&count).Error)
 	assert.Zero(t, count)
-	assert.Empty(t, CacheQuotaData)
 }
 
 func TestPurgeDatabaseLogsMatrix(t *testing.T) {
@@ -54,7 +48,7 @@ func TestPurgeDatabaseLogsMatrix(t *testing.T) {
 		t.Run(dialect, func(t *testing.T) {
 			db := useMaintenanceDatabase(t, dialect)
 			require.NoError(t, db.AutoMigrate(&User{}, &Channel{}, &TopUp{}, &Task{}, &Option{}, &SystemTask{}, &QuotaData{}, &PerfMetric{}, &Log{}, &AuditLog{}))
-			require.NoError(t, db.Create(&User{Username: "retained", Quota: 123, UsedQuota: 45}).Error)
+			require.NoError(t, db.Create(&User{Id: 1, Username: "retained", Quota: 123, UsedQuota: 45, RequestCount: 3}).Error)
 			require.NoError(t, db.Create(&Channel{Name: "upstream", BaseURL: common.GetPointer("https://example.org")}).Error)
 			require.NoError(t, db.Create(&TopUp{TradeNo: "order-1", Amount: 20}).Error)
 			require.NoError(t, db.Create(&Task{TaskID: "business-task"}).Error)
@@ -72,12 +66,19 @@ func TestPurgeDatabaseLogsMatrix(t *testing.T) {
 				{TaskID: "latest", Type: SystemTaskTypeChannelTest, Status: SystemTaskStatusSucceeded},
 				{TaskID: "active", Type: SystemTaskTypeLogCleanup, Status: SystemTaskStatusRunning},
 			}).Error)
-			require.NoError(t, db.Create(&QuotaData{Count: 1}).Error)
-			require.NoError(t, db.Create(&PerfMetric{RequestCount: 1}).Error)
+			// 同一小时的已入库和待写用量应在清理后正常合并，供仪表盘和排行榜共用。
+			require.NoError(t, db.Create(&QuotaData{
+				UserID: 1, Username: "retained", ModelName: "chat", CreatedAt: 3600,
+				Count: 2, Quota: 30, TokenUsed: 40,
+			}).Error)
+			require.NoError(t, db.Create(&PerfMetric{ModelName: "chat", BucketTs: 3600, RequestCount: 3}).Error)
 			previous := CacheQuotaData
 			CacheQuotaData = make(map[string]*QuotaData)
 			t.Cleanup(func() { CacheQuotaData = previous })
-			LogQuotaData(QuotaDataLogParams{UserID: 1, ModelName: "pending"})
+			LogQuotaData(QuotaDataLogParams{
+				UserID: 1, Username: "retained", ModelName: "chat", CreatedAt: 3601,
+				Quota: 15, TokenUsed: 20,
+			})
 			require.NoError(t, db.Create(&AuditLog{EventId: "history", Action: "login"}).Error)
 			require.NoError(t, db.Create(&Log{Type: LogTypeConsume, Content: strings.Repeat("x", 32000)}).Error)
 			var before int64
@@ -94,7 +95,7 @@ func TestPurgeDatabaseLogsMatrix(t *testing.T) {
 			require.NotEmpty(t, CacheQuotaData)
 			require.NoError(t, PurgeDatabaseLogs(t.Context()))
 			SaveQuotaDataCache()
-			for _, table := range []string{"logs", "audit_logs", "quota_data", "perf_metrics"} {
+			for _, table := range []string{"logs", "audit_logs"} {
 				var count int64
 				require.NoError(t, db.Table(table).Count(&count).Error)
 				assert.Zero(t, count, table)
@@ -116,6 +117,19 @@ func TestPurgeDatabaseLogsMatrix(t *testing.T) {
 			assert.Equal(t, "retained", user.Username)
 			assert.Equal(t, 123, user.Quota)
 			assert.Equal(t, 45, user.UsedQuota)
+			assert.Equal(t, 3, user.RequestCount)
+			usage, err := GetQuotaDataByUserId(user.Id, 0, 24*3600)
+			require.NoError(t, err)
+			require.Len(t, usage, 1)
+			assert.Equal(t, user.UsedQuota, usage[0].Quota)
+			assert.Equal(t, user.RequestCount, usage[0].Count)
+			ranking, err := GetRankingQuotaTotals(0, 24*3600)
+			require.NoError(t, err)
+			assert.Equal(t, []RankingQuotaTotal{{ModelName: "chat", TotalTokens: 60}}, ranking)
+			metrics, err := GetPerfMetrics("chat", "", 0, 24*3600)
+			require.NoError(t, err)
+			require.Len(t, metrics, 1)
+			assert.EqualValues(t, 3, metrics[0].RequestCount)
 			var channel Channel
 			require.NoError(t, db.First(&channel).Error)
 			assert.Equal(t, "https://example.org", channel.GetBaseURL())

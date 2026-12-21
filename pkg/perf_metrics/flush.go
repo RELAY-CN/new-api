@@ -2,7 +2,6 @@ package perfmetrics
 
 import (
 	"strconv"
-	"sync"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -23,18 +22,7 @@ func flushLoop() {
 	}
 }
 
-var flushMu sync.Mutex
-
-// DiscardPending 等待正在写入的批次结束，防止清库后重新写入旧的性能统计。
-func DiscardPending() {
-	flushMu.Lock()
-	defer flushMu.Unlock()
-	hotBuckets.Clear()
-}
-
 func flushCompletedBuckets() {
-	flushMu.Lock()
-	defer flushMu.Unlock()
 	currentBucket := bucketStart(time.Now().Unix())
 	hotBuckets.Range(func(key, value any) bool {
 		k := key.(bucketKey)

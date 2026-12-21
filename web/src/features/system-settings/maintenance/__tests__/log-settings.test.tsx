@@ -216,6 +216,16 @@ test('purging all logs requires confirmation and a dedicated proof, then shows t
   const purge = screen.getByRole('button', { name: 'Delete all database logs' })
   await user.click(purge)
   const dialog = within(await screen.findByRole('alertdialog'))
+  expect(
+    dialog.getByText(
+      /Keeps quota history, 24-hour usage totals, usage rankings and performance metrics/
+    )
+  ).toBeVisible()
+  expect(
+    dialog.getByText(
+      /Deleted calls no longer count toward token list price totals/
+    )
+  ).toBeVisible()
   const confirm = dialog.getByRole('button', { name: 'Continue' })
   expect(confirm).toBeDisabled()
   await user.type(dialog.getByRole('textbox'), 'PURGE LOGS')

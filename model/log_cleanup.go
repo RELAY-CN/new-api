@@ -20,7 +20,8 @@ func PurgeDatabaseLogs(ctx context.Context) error {
 		return errors.New("database unavailable")
 	}
 	mainDB := DB.WithContext(ctx)
-	tables := []string{"logs", "audit_logs"}
+	logTables := []string{"logs", "audit_logs"}
+	mainTables := logTables
 	// 分库后主库仍会迁移 logs，切换前也可能已经存在 audit_logs。
 	if LOG_DB != DB {
 		existing, err := mainDB.Migrator().GetTables()
@@ -28,30 +29,22 @@ func PurgeDatabaseLogs(ctx context.Context) error {
 			return fmt.Errorf("inspect main database: %w", err)
 		}
 		if !slices.Contains(existing, "audit_logs") {
-			tables = []string{"logs"}
+			mainTables = []string{"logs"}
 		}
 	}
-	tables = append(tables, "perf_metrics", "quota_data")
 	// 每类最新任务用于调度与节点同步，运行中的任务也必须保留。
 	if _, err := DeleteFinishedSystemTasks(ctx, common.GetTimestamp()+1); err != nil {
 		return fmt.Errorf("clean system task history: %w", err)
 	}
-	CacheQuotaDataLock.Lock()
-	err := purgeLogTables(mainDB, common.MainDatabaseType(), tables)
-	if err == nil {
-		// 与 SaveQuotaDataCache 互斥，避免下次落盘恢复已清理的统计。
-		clear(CacheQuotaData)
-	}
-	CacheQuotaDataLock.Unlock()
-	if err != nil {
+	// 仪表盘和排行榜依赖独立的汇总数据，清除明细时保留汇总表及其待写缓存。
+	if err := purgeLogTables(mainDB, common.MainDatabaseType(), mainTables); err != nil {
 		return fmt.Errorf("clear main database history: %w", err)
 	}
-	if err := optimizeLogTables(mainDB, common.MainDatabaseType(), append(tables, "system_tasks")); err != nil {
+	if err := optimizeLogTables(mainDB, common.MainDatabaseType(), append(mainTables, "system_tasks")); err != nil {
 		return fmt.Errorf("optimize main database: %w", err)
 	}
 	if LOG_DB != DB {
 		logs := LOG_DB.WithContext(ctx)
-		logTables := []string{"logs", "audit_logs"}
 		if err := purgeLogTables(logs, common.LogDatabaseType(), logTables); err != nil {
 			return fmt.Errorf("clear log database history: %w", err)
 		}
