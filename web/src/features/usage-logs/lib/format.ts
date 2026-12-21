@@ -569,6 +569,7 @@ const AUDIT_TEMPLATES: Record<string, string> = {
   // Logs
   'log.clear': 'Cleared historical logs',
   'log.cleanup_start': 'Log cleanup task started.',
+  'log.purge': 'Database log cleanup',
   // Generic middleware fallback
   generic: '{{method}} {{route}}',
 }

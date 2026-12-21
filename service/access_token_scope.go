@@ -234,6 +234,7 @@ var accessTokenVerificationScopes = map[string]string{
 	VerificationScopeAccessTokenGenerate:   "",
 	VerificationScopeAccessTokenUpdate:     "",
 	VerificationScopeAccessTokenRevoke:     "",
+	VerificationScopeLogPurge:              "",
 	VerificationScopeLogin:                 "",
 }
 

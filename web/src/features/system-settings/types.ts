@@ -112,6 +112,7 @@ export type SystemTask<
 }
 
 export type LogCleanupTaskPayload = {
+  purge_all?: boolean
   target_timestamp: number
   batch_size: number
 }

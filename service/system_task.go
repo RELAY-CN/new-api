@@ -10,6 +10,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 
 	"github.com/bytedance/gopkg/util/gopool"
 )
@@ -90,6 +91,8 @@ func init() {
 type LogCleanupPayload struct {
 	TargetTimestamp int64 `json:"target_timestamp"`
 	BatchSize       int   `json:"batch_size"`
+	PurgeAll        bool  `json:"purge_all,omitempty"`
+	RequestedBy     int   `json:"requested_by,omitempty"`
 }
 
 type LogCleanupState struct {
@@ -166,40 +169,47 @@ func StartSystemTaskRunner() {
 	})
 }
 
+var ErrLogCleanupConflict = common.NewMessage("A log cleanup task is already in progress.")
+
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
 	if targetTimestamp <= 0 {
 		return nil, errors.New("target timestamp is required")
 	}
-
-	activeTask, err := model.GetActiveSystemTask(model.SystemTaskTypeLogCleanup)
-	if err != nil {
+	task, created, err := enqueueSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{
+		TargetTimestamp: targetTimestamp, BatchSize: logCleanupBatchSize,
+	}, LogCleanupState{})
+	if err != nil || created {
+		return task, err
+	}
+	var active LogCleanupPayload
+	if err := task.DecodePayload(&active); err != nil {
 		return nil, err
 	}
-	if activeTask != nil {
-		return activeTask, nil
+	if active.PurgeAll {
+		return nil, ErrLogCleanupConflict
 	}
-
-	payload := LogCleanupPayload{
-		TargetTimestamp: targetTimestamp,
-		BatchSize:       logCleanupBatchSize,
-	}
-	state := LogCleanupState{}
-	task, err := model.CreateSystemTask(model.SystemTaskTypeLogCleanup, payload, state)
-	if err != nil {
-		activeTask, activeErr := model.GetActiveSystemTask(model.SystemTaskTypeLogCleanup)
-		if activeErr == nil && activeTask != nil {
-			return activeTask, nil
-		}
-		return nil, err
-	}
-	notifySystemTaskRunner()
 	return task, nil
+}
+
+// StartDatabaseLogPurge 与按日期清理共用互斥锁，不能把已有的任务当作本次全量清理。
+func StartDatabaseLogPurge(userID int) (*model.SystemTask, error) {
+	task, created, err := EnqueueSystemTask(model.SystemTaskTypeLogCleanup, LogCleanupPayload{
+		PurgeAll: true, RequestedBy: userID,
+	})
+	if err == nil && !created {
+		return nil, ErrLogCleanupConflict
+	}
+	return task, err
 }
 
 // EnqueueSystemTask creates an on-demand task of the given type. The returned
 // bool is true only when a new pending row was created; false means an active
 // task of the same type already exists and was returned.
 func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, error) {
+	return enqueueSystemTask(taskType, payload, nil)
+}
+
+func enqueueSystemTask(taskType string, payload, state any) (*model.SystemTask, bool, error) {
 	activeTask, err := model.GetActiveSystemTask(taskType)
 	if err != nil {
 		return nil, false, err
@@ -208,7 +218,7 @@ func EnqueueSystemTask(taskType string, payload any) (*model.SystemTask, bool, e
 		return activeTask, false, nil
 	}
 
-	task, err := model.CreateSystemTask(taskType, payload, nil)
+	task, err := model.CreateSystemTask(taskType, payload, state)
 	if err != nil {
 		activeTask, activeErr := model.GetActiveSystemTask(taskType)
 		if activeErr == nil && activeTask != nil {
@@ -307,6 +317,22 @@ func runSystemTaskScheduler() {
 // fn runs. The TTL is a crash-detection window, not a task time limit: an
 // arbitrarily long handler stays alive as long as the heartbeat succeeds.
 func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
+	if task.Type == model.SystemTaskTypeLogCleanup && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
+		var payload LogCleanupPayload
+		if task.DecodePayload(&payload) == nil && payload.PurgeAll {
+			// SQLite 压缩期间独占写锁，普通心跳也会被阻塞。预留结束任务的写入时间。
+			const maintenanceWindow = time.Hour
+			deadline := time.Now().Add(maintenanceWindow)
+			if err := model.RenewSystemTaskLock(task.TaskID, runnerID, deadline.Add(systemTaskLockTTL).Unix()); err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
+			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			defer cancel()
+			fn(ctx)
+			return
+		}
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -340,6 +366,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 	payload := LogCleanupPayload{}
 	if err := task.DecodePayload(&payload); err != nil {
 		failSystemTask(task, runnerID, err)
+		return
+	}
+	if payload.PurgeAll {
+		runDatabaseLogPurge(ctx, task, runnerID, payload)
 		return
 	}
 	if payload.TargetTimestamp <= 0 {
@@ -422,6 +452,56 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 
 	result := LogCleanupResult{DeletedCount: state.Processed}
 	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, ""); err != nil {
+		logSystemTaskLockError(ctx, task, err)
+	}
+}
+
+func runDatabaseLogPurge(ctx context.Context, task *model.SystemTask, runnerID string, payload LogCleanupPayload) {
+	// 避免主节点长时间离线后执行过期的破坏性操作，执行前重新检查操作者权限。
+	if payload.TargetTimestamp != 0 || payload.RequestedBy <= 0 {
+		failSystemTask(task, runnerID, common.NewMessage("Invalid parameters"))
+		return
+	}
+	if common.GetTimestamp() >= task.CreatedAt+int64(SecurityProofTTL.Seconds()) {
+		failSystemTask(task, runnerID, common.NewMessage("Security verification has expired. Please verify again."))
+		return
+	}
+	operator, err := model.GetUserById(payload.RequestedBy, false)
+	if err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
+	if operator.Role != common.RoleRootUser || operator.Status != common.UserStatusEnabled {
+		failSystemTask(task, runnerID, ErrVerificationForbidden)
+		return
+	}
+	// 破坏性写入前校验任务仍在运行且租约归本执行器所有。
+	if err := model.UpdateSystemTaskState(task.TaskID, runnerID, nil); err != nil {
+		if errors.Is(err, model.ErrSystemTaskLockLost) {
+			logSystemTaskLockError(ctx, task, err)
+		} else {
+			failSystemTask(task, runnerID, err)
+		}
+		return
+	}
+	if err := ctx.Err(); err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
+	perfmetrics.DiscardPending()
+	err = model.PurgeDatabaseLogs(ctx)
+	// 任务启动审计也可能已被清除，在清理之后记录本次操作的实际结果。
+	model.RecordAuditLog(nil, model.AuditLog{
+		UserId: operator.Id, Username: operator.Username, ActorRole: operator.Role,
+		Category: model.AuditCategoryOperation, Action: "log.purge", RequestId: task.TaskID,
+		Success: err == nil, Content: "Database log cleanup",
+		Other: model.AuditOther{Op: &model.AuditOperation{Action: "log.purge"}},
+	})
+	if err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
+	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, nil, ""); err != nil {
 		logSystemTaskLockError(ctx, task, err)
 	}
 }

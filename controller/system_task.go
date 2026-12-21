@@ -1,10 +1,12 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 
@@ -12,16 +14,39 @@ import (
 )
 
 func CreateLogCleanupSystemTask(c *gin.Context) {
-	targetTimestamp, _ := strconv.ParseInt(c.Query("target_timestamp"), 10, 64)
-	if targetTimestamp == 0 {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "target timestamp is required",
-		})
+	var task *model.SystemTask
+	var err error
+	if scope, specified := c.GetQuery("scope"); specified {
+		// 全量清理必须明确确认并使用专属的一次性凭证，旧的时间参数不能触发它。
+		var request struct {
+			Confirmation string `json:"confirmation"`
+		}
+		if scope != "all" || len(c.QueryArray("scope")) != 1 || c.Request.URL.Query().Has("target_timestamp") ||
+			c.ShouldBindJSON(&request) != nil || request.Confirmation != "PURGE LOGS" {
+			common.ApiErrorStatus(c, http.StatusBadRequest, common.NewMessage("Invalid parameters"))
+			return
+		}
+		if _, ok := middleware.GetSessionAuthIdentity(c); !ok {
+			common.ApiErrorStatus(c, http.StatusForbidden, service.ErrVerificationForbidden)
+			return
+		}
+		proof := middleware.RequireSecurityProof(c, service.VerificationOperation{Scope: service.VerificationScopeLogPurge})
+		if proof == nil {
+			return
+		}
+		task, err = service.StartDatabaseLogPurge(proof.UserID)
+	} else {
+		targetTimestamp, parseErr := strconv.ParseInt(c.Query("target_timestamp"), 10, 64)
+		if parseErr != nil || targetTimestamp <= 0 {
+			common.ApiErrorMsg(c, "target timestamp is required")
+			return
+		}
+		task, err = service.StartLogCleanupTask(targetTimestamp)
+	}
+	if errors.Is(err, service.ErrLogCleanupConflict) {
+		common.ApiErrorStatus(c, http.StatusConflict, err)
 		return
 	}
-
-	task, err := service.StartLogCleanupTask(targetTimestamp)
 	if err != nil {
 		common.ApiError(c, err)
 		return

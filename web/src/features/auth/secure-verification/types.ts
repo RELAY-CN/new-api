@@ -39,6 +39,7 @@ export type SecurityProofScope =
   | 'account.password.set'
   | 'account.password.change'
   | 'account.delete'
+  | 'admin.logs.purge'
   | 'admin.user.create'
   | 'admin.user.update'
   | 'admin.user.delete'

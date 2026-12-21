@@ -180,6 +180,110 @@ test('saving sends only the log export settings that changed', async () => {
   })
 })
 
+test('purging all logs requires confirmation and a dedicated proof, then shows the optimization result', async () => {
+  const user = userEvent.setup()
+  const scope = 'admin.logs.purge'
+  const task = { task_id: 'purge', payload: { purge_all: true } }
+  await renderSettings()
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/verify/methods'
+          ? {
+              scope,
+              methods: [{ method: 'password', available: true }],
+              oauth_providers: [],
+              password_encryption_enabled: false,
+            }
+          : { ...task, status: 'succeeded' },
+    },
+  }))
+  const post = vi.spyOn(api, 'post').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/verify'
+          ? {
+              method: 'password',
+              scope,
+              proof_token: 'test-proof',
+              expires_at: Math.floor(Date.now() / 1000) + 60,
+            }
+          : { ...task, status: 'pending' },
+    },
+  }))
+  const purge = screen.getByRole('button', { name: 'Delete all database logs' })
+  await user.click(purge)
+  const dialog = within(await screen.findByRole('alertdialog'))
+  const confirm = dialog.getByRole('button', { name: 'Continue' })
+  expect(confirm).toBeDisabled()
+  await user.type(dialog.getByRole('textbox'), 'PURGE LOGS')
+  await user.click(confirm)
+  expect(post).not.toHaveBeenCalled()
+  await user.type(
+    await screen.findByLabelText('Password', { selector: 'input' }),
+    'example'
+  )
+  await user.click(screen.getByRole('button', { name: 'Verify' }))
+  await waitFor(() =>
+    expect(post).toHaveBeenCalledWith(
+      '/api/system-task/log-cleanup',
+      { confirmation: 'PURGE LOGS' },
+      expect.objectContaining({
+        params: { scope: 'all' },
+        headers: { 'X-Security-Proof': 'test-proof' },
+      })
+    )
+  )
+  expect(purge).toBeDisabled()
+  expect(
+    await screen.findByText(
+      'Logs deleted and database optimized.',
+      {},
+      { timeout: 3000 }
+    )
+  ).toBeVisible()
+  expect(purge).toBeEnabled()
+})
+
+test('a status query failure retries without reporting a successful purge', async () => {
+  const task = { task_id: 'purge', payload: { purge_all: true } }
+  vi.spyOn(api, 'get').mockImplementation(async (url) => ({
+    data: {
+      success: true,
+      data:
+        url === '/api/system-task/current'
+          ? { ...task, status: 'running' }
+          : null,
+    },
+  }))
+  await renderSettings()
+  await screen.findByText('Cleaning logs and optimizing the database…')
+  vi.mocked(api.get)
+    .mockRejectedValueOnce(new Error('locked'))
+    .mockResolvedValueOnce({
+      data: {
+        success: true,
+        data: { ...task, status: 'failed', error: 'VACUUM failed' },
+      },
+    })
+  expect(
+    await screen.findByText(
+      'Unable to refresh task status. Retrying…',
+      {},
+      { timeout: 3000 }
+    )
+  ).toBeVisible()
+  expect(
+    await screen.findByText('VACUUM failed', {}, { timeout: 3000 })
+  ).toBeVisible()
+  expect(screen.queryByText('Logs deleted and database optimized.')).toBeNull()
+  expect(
+    screen.getByRole('button', { name: 'Delete all database logs' })
+  ).toBeEnabled()
+})
+
 test('a time range under one day shows a field error and is not saved', async () => {
   const user = userEvent.setup()
   const days = await renderSettings()

@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import { authRequestOptions, authResult } from '@/lib/secure-verification'
 
 import type {
   FetchUpstreamRatiosRequest,
@@ -120,6 +121,23 @@ export async function startLogCleanupTask(targetTimestamp: number) {
     }
   )
   return res.data
+}
+
+export const LOG_PURGE_CONFIRMATION = 'PURGE LOGS'
+
+export function startDatabaseLogPurge(proof: string) {
+  return authResult<LogCleanupTask>(
+    api.post(
+      '/api/system-task/log-cleanup',
+      { confirmation: LOG_PURGE_CONFIRMATION },
+      {
+        ...authRequestOptions,
+        params: { scope: 'all' },
+        headers: { 'X-Security-Proof': proof },
+      }
+    ),
+    'Failed to clean logs'
+  )
 }
 
 export async function getCurrentLogCleanupTask() {

@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -231,4 +232,75 @@ func TestEnqueueSystemTaskReportsCreatedAndExistingActive(t *testing.T) {
 	require.True(t, created)
 	require.NotNil(t, second)
 	assert.NotEqual(t, first.TaskID, second.TaskID)
+}
+
+func TestLogCleanupModes(t *testing.T) {
+	truncate(t)
+	db := model.DB
+	require.NoError(t, db.AutoMigrate(&model.QuotaData{}, &model.PerfMetric{}, &model.AuditLog{}))
+	require.NoError(t, db.Create(&model.User{Id: 41, Username: "operator", Role: common.RoleRootUser, Status: common.UserStatusEnabled}).Error)
+	require.NoError(t, db.Create(&[]model.Log{{Type: model.LogTypeConsume, CreatedAt: 1}, {Type: model.LogTypeError, CreatedAt: 5}}).Error)
+	require.NoError(t, db.Create(&model.AuditLog{EventId: "prior", Action: "prior"}).Error)
+	perfmetrics.Record(perfmetrics.Sample{Model: "pending", Success: true})
+	t.Cleanup(perfmetrics.DiscardPending)
+	t.Cleanup(func() { require.NoError(t, db.Exec("DELETE FROM audit_logs").Error) })
+	run := func(task *model.SystemTask, expected model.SystemTaskStatus) {
+		t.Helper()
+		claimed, ok, err := model.ClaimSystemTask(task.ID, task.Type, "runner", common.GetTimestamp()+60)
+		require.NoError(t, err)
+		require.True(t, ok)
+		runWithLeaseHeartbeat(claimed, "runner", func(ctx context.Context) {
+			runLogCleanupTask(ctx, claimed, "runner")
+		})
+		finished, err := model.GetSystemTaskByTaskID(task.TaskID)
+		require.NoError(t, err)
+		require.NotNil(t, finished)
+		assert.Equal(t, expected, finished.Status, finished.Error)
+	}
+	timed, err := StartLogCleanupTask(5)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"progress":0,"total":0,"processed":0,"remaining":0}`, timed.State)
+	_, err = StartDatabaseLogPurge(41)
+	require.ErrorIs(t, err, ErrLogCleanupConflict)
+	run(timed, model.SystemTaskStatusSucceeded)
+	var count int64
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, db.Where("event_id = ?", "prior").First(&model.AuditLog{}).Error)
+
+	purge, err := StartDatabaseLogPurge(41)
+	require.NoError(t, err)
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", 41).Update("role", common.RoleAdminUser).Error)
+	run(purge, model.SystemTaskStatusFailed)
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+	require.NoError(t, db.Model(&model.User{}).Where("id = ?", 41).Update("role", common.RoleRootUser).Error)
+	expired, err := StartDatabaseLogPurge(41)
+	require.NoError(t, err)
+	require.NoError(t, db.Model(expired).Update("created_at", common.GetTimestamp()-int64(SecurityProofTTL.Seconds())).Error)
+	run(expired, model.SystemTaskStatusFailed)
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	assert.EqualValues(t, 1, count)
+
+	purge, err = StartDatabaseLogPurge(41)
+	require.NoError(t, err)
+	// 没有领取任务的执行器不能清库。
+	runLogCleanupTask(t.Context(), purge, "other-runner")
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	require.EqualValues(t, 1, count)
+	metrics, err := perfmetrics.Query(perfmetrics.QueryParams{Model: "pending"})
+	require.NoError(t, err)
+	require.NotNil(t, metrics.Summary)
+	run(purge, model.SystemTaskStatusSucceeded)
+	metrics, err = perfmetrics.Query(perfmetrics.QueryParams{Model: "pending"})
+	require.NoError(t, err)
+	assert.Nil(t, metrics.Summary)
+	require.NoError(t, db.Model(&model.Log{}).Count(&count).Error)
+	assert.Zero(t, count)
+	var audit []model.AuditLog
+	require.NoError(t, db.Find(&audit).Error)
+	require.Len(t, audit, 1)
+	assert.Equal(t, "log.purge", audit[0].Action)
+	assert.Equal(t, 41, audit[0].UserId)
+	assert.True(t, audit[0].Success)
 }

@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { DateTimePicker } from '@/components/datetime-picker'
+import { RiskAcknowledgementDialog } from '@/components/risk-acknowledgement-dialog'
 import {
   AlertDialog,
   AlertDialogAction,
@@ -33,6 +34,10 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Button } from '@/components/ui/button'
 import { Progress } from '@/components/ui/progress'
+import {
+  SecureVerificationDialog,
+  useSecureVerification,
+} from '@/features/auth/secure-verification'
 import { formatTimestampToDate } from '@/lib/format'
 import { handleServerError } from '@/lib/handle-server-error'
 import { createServerError } from '@/lib/server-error-message'
@@ -40,6 +45,8 @@ import { createServerError } from '@/lib/server-error-message'
 import {
   getCurrentLogCleanupTask,
   getSystemTask,
+  LOG_PURGE_CONFIRMATION,
+  startDatabaseLogPurge,
   startLogCleanupTask,
 } from '../api'
 import type { LogCleanupTask } from '../types'
@@ -73,10 +80,7 @@ function isActiveLogCleanupTask(task: LogCleanupTask | null) {
   return task?.status === 'pending' || task?.status === 'running'
 }
 
-/**
- * The history log module of the log maintenance page. It deletes the logs
- * created before a chosen time as a background task and shows its progress.
- */
+/** Tracks the shared background task for date-based and full log cleanup. */
 export function HistoryLogCleanup() {
   const { t } = useTranslation()
   const titleId = useId()
@@ -88,6 +92,9 @@ export function HistoryLogCleanup() {
     null
   )
   const [showConfirmDialog, setShowConfirmDialog] = useState(false)
+  const [showPurgeDialog, setShowPurgeDialog] = useState(false)
+  const [statusUnavailable, setStatusUnavailable] = useState(false)
+  const verification = useSecureVerification()
 
   useEffect(() => {
     let cancelled = false
@@ -96,10 +103,10 @@ export function HistoryLogCleanup() {
       try {
         const res = await getCurrentLogCleanupTask()
         if (!cancelled && res.success && res.data) {
-          setLogCleanupTask(res.data)
+          setLogCleanupTask((current) => current ?? res.data ?? null)
         }
-      } catch {
-        /* ignore */
+      } catch (error) {
+        if (!cancelled) handleServerError(error)
       }
     }
 
@@ -121,6 +128,7 @@ export function HistoryLogCleanup() {
   }, [purgeDate])
 
   const logCleanupActive = isActiveLogCleanupTask(logCleanupTask)
+  const isFullPurge = logCleanupTask?.payload?.purge_all
   const logCleanupState = logCleanupTask?.state
   const logCleanupProgress = Math.min(
     100,
@@ -134,14 +142,17 @@ export function HistoryLogCleanup() {
     if (!logCleanupTaskId || !logCleanupActive) return
 
     let cancelled = false
-    const interval = window.setInterval(async () => {
+    // 压缩期间数据库可能被锁住，等上一次查询结束后再轮询。
+    const refresh = async () => {
       try {
         const res = await getSystemTask(logCleanupTaskId)
-        if (cancelled || !res.success || !res.data) return
+        if (cancelled) return
+        setStatusUnavailable(!res.success || !res.data)
+        if (!res.success || !res.data) return
 
         setLogCleanupTask(res.data)
         if (!isActiveLogCleanupTask(res.data)) {
-          if (res.data.status === 'succeeded') {
+          if (res.data.status === 'succeeded' && !res.data.payload?.purge_all) {
             const count =
               res.data.result?.deleted_count ?? res.data.state?.processed ?? 0
             toast.success(
@@ -154,13 +165,16 @@ export function HistoryLogCleanup() {
           }
         }
       } catch {
-        /* keep polling */
+        if (!cancelled) setStatusUnavailable(true)
+      } finally {
+        if (!cancelled) timer = window.setTimeout(refresh, 1000)
       }
-    }, 1000)
+    }
+    let timer = window.setTimeout(refresh, 1000)
 
     return () => {
       cancelled = true
-      window.clearInterval(interval)
+      window.clearTimeout(timer)
     }
   }, [logCleanupActive, logCleanupTaskId, t])
 
@@ -200,6 +214,27 @@ export function HistoryLogCleanup() {
     }
   }
 
+  const handlePurge = async () => {
+    setShowPurgeDialog(false)
+    setIsStartingLogCleanup(true)
+    try {
+      const proof = await verification.requestVerification({
+        scope: 'admin.logs.purge',
+        title: t('Delete all database logs'),
+        description: t(
+          'Verification starts the cleanup immediately. This action cannot be undone.'
+        ),
+      })
+      if (!proof) return
+      setLogCleanupTask(await startDatabaseLogPurge(proof.proof_token))
+      toast.success(t('Log cleanup task started.'))
+    } catch (error) {
+      handleServerError(error, t('Failed to clean logs'))
+    } finally {
+      setIsStartingLogCleanup(false)
+    }
+  }
+
   return (
     <div
       role='group'
@@ -232,12 +267,12 @@ export function HistoryLogCleanup() {
           onClick={handleRequestCleanLogs}
           disabled={isStartingLogCleanup || logCleanupActive}
         >
-          {isStartingLogCleanup || logCleanupActive
+          {logCleanupActive && !isFullPurge
             ? t('Cleaning...')
             : t('Clean logs')}
         </Button>
       </div>
-      {logCleanupTask && (
+      {logCleanupTask && !isFullPurge && (
         <div className='rounded-md border p-3'>
           <div className='mb-2 flex items-center justify-between gap-3 text-sm'>
             <span className='font-medium'>{t('Log cleanup progress')}</span>
@@ -259,6 +294,69 @@ export function HistoryLogCleanup() {
           )}
         </div>
       )}
+
+      <div className='border-destructive/30 flex flex-col items-start gap-3 rounded-lg border p-4'>
+        <p className='text-sm font-medium'>{t('Database log cleanup')}</p>
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'Delete logs for all users across all dates, then optimize the database to reclaim space.'
+          )}
+        </p>
+        <Button
+          type='button'
+          variant='destructive'
+          disabled={isStartingLogCleanup || logCleanupActive}
+          onClick={() => setShowPurgeDialog(true)}
+        >
+          {t('Delete all database logs')}
+        </Button>
+        {isFullPurge && logCleanupTask.status === 'failed' && (
+          <div role='alert' className='text-destructive text-sm'>
+            <p>
+              {t(
+                'Cleanup or optimization failed. Some data may already have been deleted.'
+              )}
+            </p>
+            {logCleanupTask.error && <p>{t(logCleanupTask.error)}</p>}
+          </div>
+        )}
+        {isFullPurge &&
+          (logCleanupActive || logCleanupTask.status === 'succeeded') && (
+            <p role='status' className='text-sm'>
+              {logCleanupActive
+                ? t('Cleaning logs and optimizing the database…')
+                : t('Logs deleted and database optimized.')}
+            </p>
+          )}
+      </div>
+      {logCleanupActive && statusUnavailable && (
+        <p role='status' className='text-muted-foreground text-sm'>
+          {t('Unable to refresh task status. Retrying…')}
+        </p>
+      )}
+
+      <RiskAcknowledgementDialog
+        open={showPurgeDialog}
+        onOpenChange={setShowPurgeDialog}
+        title={t('Delete all database logs')}
+        description={t('This action cannot be undone.')}
+        items={[
+          t(
+            'Deletes all usage, error and audit logs, dashboard and performance statistics, and old system task records.'
+          ),
+          t(
+            'Keeps users, balances, channels, settings, orders, subscriptions, business tasks and the latest system task of each type.'
+          ),
+          t(
+            'Back up the main and log databases, pause traffic and stop other nodes. Optimization may lock tables and require temporary disk space.'
+          ),
+        ]}
+        requiredText={LOG_PURGE_CONFIRMATION}
+        confirmText={t('Continue')}
+        isLoading={isStartingLogCleanup || logCleanupActive}
+        onConfirm={handlePurge}
+      />
+      <SecureVerificationDialog {...verification.dialogProps} />
 
       <AlertDialog open={showConfirmDialog} onOpenChange={setShowConfirmDialog}>
         <AlertDialogContent>
