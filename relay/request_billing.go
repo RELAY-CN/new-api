@@ -9,13 +9,72 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
+
+// PrepareChannelRequest 在预扣前确定实际请求。跨渠道重试切换协议时复用计费会话，只补扣差额。
+func PrepareChannelRequest(c *gin.Context, info *relaycommon.RelayInfo, original dto.Request) *types.NewAPIError {
+	chat, ok := original.(*dto.GeneralOpenAIRequest)
+	if ok && info.RelayFormat == types.RelayFormatOpenAI && (info.RelayMode == relayconstant.RelayModeChatCompletions || info.IsChatToImage()) {
+		useImage, err := shouldConvertChatToImage(c, info.OriginModelName)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+		}
+		if useImage != info.IsChatToImage() {
+			if useImage {
+				image, err := helper.ChatImageRequest(c, chat)
+				if err != nil {
+					return types.NewErrorWithStatusCode(err, types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+				}
+				info.Request = image
+				info.ShouldIncludeUsage = chat.StreamOptions == nil || chat.StreamOptions.IncludeUsage
+				info.RelayMode, info.RequestURLPath = relayconstant.RelayModeImagesGenerations, "/v1/images/generations"
+				if len(image.Images) != 0 {
+					info.RelayMode, info.RequestURLPath = relayconstant.RelayModeImagesEdits, "/v1/images/edits"
+				}
+			} else {
+				info.Request = chat
+				info.RelayMode, info.RequestURLPath = relayconstant.RelayModeChatCompletions, c.Request.URL.String()
+			}
+			info.IsStream = chat.IsStream(c.Request)
+			info.TieredBillingSnapshot, info.BillingRequestInput = nil, nil
+			info.BillingImageCount, info.ImageRequestCount, info.SVGAuthor = nil, 0, nil
+			return PrepareRequestBilling(c, info)
+		}
+	}
+	if info.LastError != nil {
+		return nil
+	}
+	return PrepareRequestBilling(c, info)
+}
+
+func shouldConvertChatToImage(c *gin.Context, model string) (bool, error) {
+	setting, _ := common.GetContextKeyType[dto.ChannelSettings](c, constant.ContextKeyChannelSetting)
+	if !setting.ChatToImageEnabled || setting.PassThroughBodyEnabled || model_setting.GetGlobalSettings().PassThroughRequestEnabled {
+		return false, nil
+	}
+	switch common.GetContextKeyInt(c, constant.ContextKeyChannelType) {
+	case constant.ChannelTypeOpenAI, constant.ChannelTypeNewAPI, constant.ChannelTypeSub2API, constant.ChannelTypeAzure:
+	default:
+		return false, nil
+	}
+	if common.IsImageGenerationModel(model) {
+		return true, nil
+	}
+	// 映射别名时不能提前初始化当前请求的 ChannelMeta，选路依靠它区分首次请求和重试。
+	mapped := &relaycommon.RelayInfo{OriginModelName: model}
+	if err := helper.ModelMappedHelper(c, mapped, nil); err != nil {
+		return false, err
+	}
+	return common.IsImageGenerationModel(mapped.UpstreamModelName), nil
+}
 
 // PrepareRequestBilling estimates and reserves one request's charge. Transports
 // provide the current request body through BodyStorage or BillingRequestInput;

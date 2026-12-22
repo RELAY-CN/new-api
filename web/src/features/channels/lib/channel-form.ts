@@ -26,6 +26,7 @@ import {
   CHANNEL_TYPE_VLLM,
   CHANNEL_TYPE_SGLANG,
   CHANNEL_STATUS,
+  CHAT_TO_IMAGE_CHANNEL_TYPES,
   ERROR_MESSAGES,
   FIELD_PASSTHROUGH_TYPES,
   MODEL_FETCHABLE_TYPES,
@@ -284,6 +285,7 @@ export const channelFormSchema = z
     tls_insecure_skip_verify: z.boolean().optional(),
     no_charge_empty_failure: z.boolean().optional(),
     pass_through_body_enabled: z.boolean().optional(),
+    chat_to_image_enabled: z.boolean().optional(),
     responses_websocket_enabled: z.boolean().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -492,6 +494,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   tls_insecure_skip_verify: false,
   no_charge_empty_failure: false,
   pass_through_body_enabled: false,
+  chat_to_image_enabled: false,
   responses_websocket_enabled: false,
   system_prompt: '',
   system_prompt_override: false,
@@ -546,6 +549,7 @@ export function transformChannelToFormDefaults(
     tls_insecure_skip_verify: false,
     no_charge_empty_failure: false,
     pass_through_body_enabled: false,
+    chat_to_image_enabled: false,
     responses_websocket_enabled: false,
     system_prompt: '',
     system_prompt_override: false,
@@ -575,6 +579,7 @@ export function transformChannelToFormDefaults(
         tls_insecure_skip_verify: parsed.tls_insecure_skip_verify === true,
         no_charge_empty_failure: parsed.no_charge_empty_failure === true,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
+        chat_to_image_enabled: parsed.chat_to_image_enabled === true,
         responses_websocket_enabled:
           parsed.responses_websocket_enabled === true,
         system_prompt: parsed.system_prompt || '',
@@ -761,6 +766,12 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
   }
   if (formData.no_charge_empty_failure === true) {
     settingObj.no_charge_empty_failure = true
+  }
+  if (
+    CHAT_TO_IMAGE_CHANNEL_TYPES.has(formData.type) &&
+    formData.chat_to_image_enabled === true
+  ) {
+    settingObj.chat_to_image_enabled = true
   }
 
   return JSON.stringify(settingObj)

@@ -123,6 +123,7 @@ export interface ChannelSettings {
   thinking_to_content?: boolean
   proxy?: string
   pass_through_body_enabled?: boolean
+  chat_to_image_enabled?: boolean
   responses_websocket_enabled?: boolean
   system_prompt?: string
   system_prompt_override?: boolean

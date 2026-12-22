@@ -42,6 +42,13 @@ export const CHANNEL_TYPE_OPENAI_TO_ANTHROPIC = 64
 
 export const CHANNEL_TYPE_ANTHROPIC_TO_OPENAI = 65
 
+export const CHAT_TO_IMAGE_CHANNEL_TYPES: ReadonlySet<number> = new Set([
+  1, // OpenAI
+  3, // Azure
+  CHANNEL_TYPE_NEW_API,
+  CHANNEL_TYPE_SUB2API,
+])
+
 export const CHANNEL_TYPES = {
   0: 'Unknown',
   1: 'OpenAI',

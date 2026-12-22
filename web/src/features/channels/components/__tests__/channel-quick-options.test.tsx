@@ -232,6 +232,7 @@ describe('client header preset quick options', () => {
     (layout) => {
       render(
         <QuickOptionsHarness
+          channelType={57}
           layout={layout}
           confirm={() => Promise.resolve(true)}
         />
@@ -252,26 +253,29 @@ describe('client header preset quick options', () => {
     }
   )
 
-  test('when WebSocket is unavailable, the preset shares its column without splitting the passthrough pair', () => {
-    render(
-      <QuickOptionsHarness
-        channelType={43}
-        confirm={() => Promise.resolve(true)}
-      />
-    )
-    const preset = screen.getByRole('combobox', HEADER_PRESET)
-    expect(preset.closest('[data-slot="field"]')).toHaveAttribute(
-      'data-orientation',
-      'horizontal'
-    )
-    expect(screen.getAllByRole('switch').slice(0, 3)).toEqual([
-      screen.getByRole('switch', {
-        name: "Don't charge failures without output",
-      }),
-      screen.getByRole('switch', HEADERS_SWITCH),
-      screen.getByRole('switch', BODY_SWITCH),
-    ])
-  })
+  test.each([1, 43])(
+    'type %s shares the preset column without splitting the passthrough pair',
+    (channelType) => {
+      render(
+        <QuickOptionsHarness
+          channelType={channelType}
+          confirm={() => Promise.resolve(true)}
+        />
+      )
+      const preset = screen.getByRole('combobox', HEADER_PRESET)
+      expect(preset.closest('[data-slot="field"]')).toHaveAttribute(
+        'data-orientation',
+        'horizontal'
+      )
+      expect(screen.getAllByRole('switch').slice(0, 3)).toEqual([
+        screen.getByRole('switch', {
+          name: "Don't charge failures without output",
+        }),
+        screen.getByRole('switch', HEADERS_SWITCH),
+        screen.getByRole('switch', BODY_SWITCH),
+      ])
+    }
+  )
 
   test('opens with the keyboard and shows all four choices with Codex selected', async () => {
     const user = userEvent.setup()
@@ -451,6 +455,61 @@ describe('body passthrough quick option', () => {
         'Preserve upstream-specific fields when API formats match; bypasses model redirect, parameter override and format conversion'
       )
     ).toBeVisible()
+  })
+})
+
+describe('chat to images quick option', () => {
+  const toggle = { name: 'Chat to Images' }
+
+  test('is opt-in and survives saving and reloading the channel', async () => {
+    const user = userEvent.setup()
+    const saved: ChannelFormValues[] = []
+    render(
+      <QuickOptionsHarness
+        confirm={() => Promise.resolve(true)}
+        onSave={(values) => saved.push(values)}
+      />
+    )
+    const control = screen.getByRole('switch', toggle)
+    expect(control).not.toBeChecked()
+    await user.click(control)
+    await user.click(screen.getByRole('button', { name: 'Save' }))
+    await waitFor(() => expect(saved).toHaveLength(1))
+    const channel = channelSchema.parse({
+      setting: transformFormDataToCreatePayload(saved[0]).channel.setting,
+      key: '',
+      name: 'Image channel',
+      type: 1,
+      id: 43,
+      status: 1,
+      created_time: 0,
+      test_time: 0,
+      response_time: 0,
+      balance_updated_time: 0,
+    })
+    const values = transformChannelToFormDefaults(channel)
+    expect(values.chat_to_image_enabled).toBe(true)
+    const update = transformFormDataToUpdatePayload(
+      { ...values, chat_to_image_enabled: false },
+      channel.id
+    )
+    expect(JSON.parse(update.setting ?? '{}')).not.toHaveProperty(
+      'chat_to_image_enabled'
+    )
+    await user.click(screen.getByRole('switch', BODY_SWITCH))
+    await waitFor(() =>
+      expect(control).toHaveAttribute('aria-disabled', 'true')
+    )
+  })
+
+  test('is hidden on incompatible channels', () => {
+    render(
+      <QuickOptionsHarness
+        channelType={14}
+        confirm={() => Promise.resolve(true)}
+      />
+    )
+    expect(screen.queryByRole('switch', toggle)).not.toBeInTheDocument()
   })
 })
 

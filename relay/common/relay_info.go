@@ -576,6 +576,12 @@ func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
 	return info
 }
 
+// IsChatToImage 表示下游仍按 Chat Completions 接收图片，上游使用 Images JSON。
+func (info *RelayInfo) IsChatToImage() bool {
+	return info != nil && info.RelayFormat == types.RelayFormatOpenAI &&
+		(info.RelayMode == relayconstant.RelayModeImagesGenerations || info.RelayMode == relayconstant.RelayModeImagesEdits)
+}
+
 func GenRelayInfoImage(c *gin.Context, request dto.Request) *RelayInfo {
 	info := genBaseRelayInfo(c, request)
 	info.RelayFormat = types.RelayFormatOpenAIImage

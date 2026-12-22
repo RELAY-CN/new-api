@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -273,33 +274,8 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 			return nil, err
 		}
 
-		if imageRequest.Model == "" {
-			return nil, errors.New("model is required")
-		}
-
-		if strings.Contains(imageRequest.Size, "×") {
-			return nil, errors.New("size an unexpected error occurred in the parameter, please use 'x' instead of the multiplication sign '×'")
-		}
-
-		if imageRequest.N != nil && *imageRequest.N > dto.MaxImageN {
-			return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
-		}
-
-		if err := imageRequest.NormalizeLegacyDalleImageRequest(); err != nil {
+		if err := normalizeImageJSON(imageRequest); err != nil {
 			return nil, err
-		}
-		if imageRequest.Model == "gpt-image-1" {
-			if imageRequest.Quality == "" {
-				imageRequest.Quality = "auto"
-			}
-		}
-
-		//if imageRequest.Prompt == "" {
-		//	return nil, errors.New("prompt is required")
-		//}
-
-		if imageRequest.N == nil || *imageRequest.N == 0 {
-			imageRequest.N = common.GetPointer(uint(1))
 		}
 	}
 
@@ -317,6 +293,98 @@ func GetAndValidOpenAIImageRequest(c *gin.Context, relayMode int) (*dto.ImageReq
 		return nil, err
 	}
 	return imageRequest, nil
+}
+
+// ChatImageRequest 只使用最后一条用户消息，避免把系统指令和历史图片送去生成。
+func ChatImageRequest(c *gin.Context, chat *dto.GeneralOpenAIRequest) (*dto.ImageRequest, error) {
+	var options struct {
+		Quality      string          `json:"quality"`
+		OutputFormat json.RawMessage `json:"output_format"`
+		Background   json.RawMessage `json:"background"`
+	}
+	if err := common.UnmarshalBodyReusableNoCopy(c, &options); err != nil {
+		return nil, err
+	}
+	request := &dto.ImageRequest{
+		Model: chat.Model, Size: chat.Size, Quality: options.Quality,
+		OutputFormat: options.OutputFormat, Background: options.Background,
+	}
+	if chat.N != nil {
+		if *chat.N < 1 {
+			return nil, fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
+		}
+		request.N = common.GetPointer(uint(*chat.N))
+	}
+	if err := normalizeImageJSON(request); err != nil {
+		return nil, err
+	}
+
+	var text []string
+	var images []map[string]string
+	for i := len(chat.Messages) - 1; i >= 0; i-- {
+		message := &chat.Messages[i]
+		if message.Role != "user" {
+			continue
+		}
+		for _, part := range message.ParseContent() {
+			switch part.Type {
+			case dto.ContentTypeText:
+				text = append(text, part.Text)
+			case dto.ContentTypeImageURL:
+				image := part.GetImageMedia()
+				if image == nil || !validChatImageURL(image.Url) {
+					return nil, errors.New(i18n.T(c, i18n.MsgRelayInvalidChatImage))
+				}
+				images = append(images, map[string]string{"image_url": image.Url})
+			default:
+				return nil, errors.New(i18n.T(c, i18n.MsgRelayInvalidChatImage))
+			}
+		}
+		break
+	}
+	request.Prompt = strings.TrimSpace(strings.Join(text, "\n"))
+	if request.Prompt == "" {
+		return nil, errors.New(i18n.T(c, i18n.MsgRelayInvalidChatImage))
+	}
+	if len(images) > 0 {
+		var err error
+		request.Images, err = common.Marshal(images)
+		if err != nil {
+			return nil, err
+		}
+	}
+	return request, nil
+}
+
+func validChatImageURL(raw string) bool {
+	if value, ok := strings.CutPrefix(raw, "data:image/"); ok {
+		kind, data, found := strings.Cut(value, ";base64,")
+		return found && kind != "" && strings.TrimSpace(data) != ""
+	}
+	u, err := url.ParseRequestURI(raw)
+	return err == nil && (u.Scheme == "https" || u.Scheme == "http") && u.Hostname() != ""
+}
+
+func normalizeImageJSON(request *dto.ImageRequest) error {
+	if request.Model == "" {
+		return errors.New("model is required")
+	}
+	if strings.Contains(request.Size, "×") {
+		return errors.New("size an unexpected error occurred in the parameter, please use 'x' instead of the multiplication sign '×'")
+	}
+	if request.N != nil && *request.N > dto.MaxImageN {
+		return fmt.Errorf("n must be an integer between 1 and %d", dto.MaxImageN)
+	}
+	if err := request.NormalizeLegacyDalleImageRequest(); err != nil {
+		return err
+	}
+	if request.Model == "gpt-image-1" && request.Quality == "" {
+		request.Quality = "auto"
+	}
+	if request.N == nil || *request.N == 0 {
+		request.N = common.GetPointer(uint(1))
+	}
+	return nil
 }
 
 func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest, err error) {

@@ -44,6 +44,8 @@ relay.request_rejected: "Request rejected by policy"
 relay.request_plugin_failed: "A request plugin failed"
 relay.response_rejected: "Response stopped by policy"
 relay.upstream_no_output: "The upstream ended the response without returning anything"
+relay.invalid_chat_image: "The last user message must include a text prompt and may include reference images with valid image URLs."
+relay.invalid_image_response: "The upstream did not return a usable image in its JSON response."
 
 # Emails and the name of the token created at registration
 user.default_token_name: "{{.Username}}'s initial token"

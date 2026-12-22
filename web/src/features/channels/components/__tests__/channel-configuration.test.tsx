@@ -1468,7 +1468,10 @@ test('quick options show only applicable shortcuts when the provider changes', a
   render(<ConfigurationHarness />)
   await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
   let quick = within(screen.getByRole('group', { name: 'Quick options' }))
-  expect(quick.getAllByRole('switch')).toHaveLength(6)
+  expect(quick.getAllByRole('switch')).toHaveLength(7)
+  expect(
+    quick.getByRole('switch', { name: 'Chat to Images' })
+  ).not.toBeChecked()
   expect(
     quick.getByRole('combobox', { name: 'Request header preset' })
   ).toHaveTextContent('None')
@@ -3270,7 +3273,10 @@ test('on wide screens the quick options move into the header as a compact toggle
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
   const quick = screen.getByRole('group', { name: 'Quick options' })
-  expect(within(quick).getAllByRole('switch')).toHaveLength(6)
+  expect(within(quick).getAllByRole('switch')).toHaveLength(7)
+  expect(
+    within(quick).getByRole('switch', { name: 'Chat to Images' })
+  ).toBeVisible()
   expect(
     within(quick).getByRole('combobox', { name: 'Request header preset' })
   ).toBeVisible()

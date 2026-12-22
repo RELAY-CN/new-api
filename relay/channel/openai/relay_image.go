@@ -2,6 +2,7 @@ package openai
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -27,17 +29,28 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 
 	responseBody, err := io.ReadAll(resp.Body)
 	if err != nil {
+		if info.IsChatToImage() {
+			return nil, invalidChatImageResponse(c)
+		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError)
 	}
 
 	var usageResp dto.SimpleResponse
 	err = common.Unmarshal(responseBody, &usageResp)
 	if err != nil {
+		if info.IsChatToImage() {
+			return nil, invalidChatImageResponse(c)
+		}
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
 
-	if oaiError := usageResp.GetOpenAIError(); oaiError != nil && oaiError.Type != "" {
-		return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+	if oaiError := usageResp.GetOpenAIError(); oaiError != nil {
+		if info.IsChatToImage() {
+			return nil, types.WithOpenAIError(*oaiError, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+		}
+		if oaiError.Type != "" {
+			return nil, types.WithOpenAIError(*oaiError, resp.StatusCode)
+		}
 	}
 
 	info.UpdateImageCount(openaiImageResponseCount(responseBody))
@@ -55,12 +68,130 @@ func OpenaiImageHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.
 		}
 	}
 
-	// 写入新的 response body
-	service.IOCopyBytesGracefully(c, resp, responseBody)
-
 	normalizeOpenAIUsage(&usageResp.Usage)
 	applyUsagePostProcessing(info, &usageResp.Usage, responseBody)
+	if info.IsChatToImage() {
+		if err := writeChatImages(c, info, responseBody, &usageResp.Usage); err != nil {
+			return nil, err
+		}
+	} else {
+		service.IOCopyBytesGracefully(c, resp, responseBody)
+	}
 	return &usageResp.Usage, nil
+}
+
+// 上游已返回成功状态，即使结果损坏也不能重试，以免重复生图。
+func invalidChatImageResponse(c *gin.Context) *types.NewAPIError {
+	return types.NewErrorWithStatusCode(errors.New(i18n.T(c, i18n.MsgRelayInvalidImageResponse)), types.ErrorCodeBadResponseBody, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+}
+
+// Chat 客户端从 message.images 或 delta.images 读取 data URI。先准备全部图片，避免写出半截成功响应。
+func writeChatImages(c *gin.Context, info *relaycommon.RelayInfo, body []byte, usage *dto.Usage) *types.NewAPIError {
+	images := chatImageParts(c, body)
+	if len(images) == 0 {
+		return invalidChatImageResponse(c)
+	}
+	id, model := helper.GetResponseID(c), info.OriginModelName
+	created := ojson.GetBytes(body, "created").Int()
+	if created == 0 {
+		created = time.Now().Unix()
+	}
+	info.SetFirstResponseTime()
+	if !info.IsStream {
+		message := gin.H{"role": "assistant", "content": "", "images": images}
+		encoded, err := common.Marshal(gin.H{
+			"id": id, "object": "chat.completion", "created": created, "model": model, "usage": usage,
+			"choices": []gin.H{{"index": 0, "message": message, "finish_reason": "stop"}},
+		})
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody, types.ErrOptionWithSkipRetry())
+		}
+		c.Data(http.StatusOK, "application/json", encoded)
+		return nil
+	}
+
+	helper.SetEventStreamHeaders(c)
+	info.StreamStatus = relaycommon.NewStreamStatus()
+	var err error
+	for i := range images {
+		// RikkaHub 会把连续的图片增量拼接为同一张图，换行将多张图片分隔开。
+		if i > 0 {
+			separator := helper.GenerateStartEmptyResponse(id, created, model, nil)
+			separator.Choices[0].Delta.Role = ""
+			separator.Choices[0].Delta.Content = common.GetPointer("\n")
+			if err = helper.ObjectData(c, separator); err != nil {
+				break
+			}
+		}
+		delta := gin.H{"images": images[i : i+1]}
+		if i == 0 {
+			delta["role"] = "assistant"
+		}
+		err = helper.ObjectData(c, gin.H{
+			"id": id, "object": "chat.completion.chunk", "created": created, "model": model,
+			"choices": []gin.H{{"index": 0, "delta": delta, "finish_reason": nil}},
+		})
+		if err != nil {
+			break
+		}
+		info.ReceivedResponseCount++
+	}
+	if err == nil {
+		err = helper.ObjectData(c, helper.GenerateStopResponse(id, created, model, "stop"))
+	}
+	if err == nil && info.ShouldIncludeUsage && service.ValidUsage(usage) {
+		err = helper.ObjectData(c, helper.GenerateFinalUsageResponse(id, created, model, *usage))
+	}
+	if err == nil {
+		err = helper.StringData(c, "[DONE]")
+	}
+	if err != nil {
+		// 上游已完成生成，客户端断开也要结算，不能触发重复生成。
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonClientGone, err)
+	} else {
+		info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonDone, nil)
+	}
+	return nil
+}
+
+func chatImageParts(c *gin.Context, body []byte) []dto.MediaContent {
+	// 某些上游将同一张图的 URL 和 Base64 分到两项。按原生图片计数规则优先取完整的一组。
+	var encoded, urls []string
+	for _, item := range ojson.GetBytesNoCopy(body, "data").Array() {
+		if openaiImageDataHasField(item, "b64_json") {
+			encoded = append(encoded, item.Get("b64_json").String())
+		}
+		if openaiImageDataHasField(item, "url") {
+			urls = append(urls, item.Get("url").String())
+		}
+	}
+	if max(len(urls), len(encoded)) > dto.MaxImageN {
+		return nil
+	}
+	payloads := encoded
+	useURL := len(urls) > len(encoded)
+	if useURL {
+		payloads = urls
+	}
+	images := make([]dto.MediaContent, 0, len(payloads))
+	for _, value := range payloads {
+		// 只有 url 字段能触发受保护的下载，图片格式以实际内容为准。
+		var source types.FileSource = types.NewBase64FileSource(value, "")
+		if useURL && !strings.HasPrefix(value, "data:image/") {
+			source = types.NewURLFileSource(value)
+		}
+		_, kind, err := service.GetImageConfig(c, source)
+		if err != nil {
+			return nil
+		}
+		data, _, err := service.GetBase64Data(c, source)
+		if err != nil {
+			return nil
+		}
+		url := "data:image/" + kind + ";base64," + data
+		images = append(images, dto.MediaContent{Type: dto.ContentTypeImageURL, ImageUrl: &dto.MessageImageUrl{Url: url}})
+	}
+	return images
 }
 
 // openaiImageResponseCount counts billable images in an OpenAI-format image
