@@ -19,6 +19,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/bytedance/gopkg/util/gopool"
 
 	"github.com/gin-gonic/gin"
@@ -137,6 +138,25 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
 	}
 }
 
+// StreamPingInterval 统一等待响应头和读取流时的保活间隔，零表示关闭。
+func StreamPingInterval(c *gin.Context, info *relaycommon.RelayInfo) time.Duration {
+	if info.DisablePing || info.ClientWs != nil {
+		return 0
+	}
+	settings := operation_setting.GetGeneralSetting()
+	if settings.PingIntervalEnabled {
+		if settings.PingIntervalSeconds > 0 {
+			return time.Duration(settings.PingIntervalSeconds) * time.Second
+		}
+		return DefaultPingInterval
+	}
+	// 即使未开启通用注释心跳，长时间推理也需要维持客户端的事件流。
+	if info.IsStream && info.RelayFormat == types.RelayFormatOpenAIResponses && responsesAgent(c) {
+		return DefaultPingInterval
+	}
+	return 0
+}
+
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
 
 	if resp == nil || dataHandler == nil {
@@ -186,14 +206,8 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 		})
 	}
 
-	generalSettings := operation_setting.GetGeneralSetting()
-	pingEnabled := generalSettings.PingIntervalEnabled && !info.DisablePing
-	pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
-	if pingInterval <= 0 {
-		pingInterval = DefaultPingInterval
-	}
-
-	if pingEnabled {
+	pingInterval := StreamPingInterval(c, info)
+	if pingInterval > 0 {
 		pingTicker = time.NewTicker(pingInterval)
 	}
 
@@ -229,7 +243,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
 
 	// Handle ping data sending with improved error handling
-	if pingEnabled && pingTicker != nil {
+	if pingTicker != nil {
 		wg.Add(1)
 		gopool.Go(func() {
 			defer func() {
@@ -254,14 +268,19 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 					func() {
 						writeMutex.Lock()
 						defer writeMutex.Unlock()
+						if ctx.Err() != nil || (info.RelayFormat == types.RelayFormatOpenAIResponses && info.StreamStatus.ResponseOutcome() != "") {
+							return
+						}
 						err = PingData(c)
+						if err == nil {
+							logger.LogDebug(c, "ping data sent")
+						}
 					}()
 					if err != nil {
 						logger.LogError(c, common.LogText("ping data error: %s", err.Error()))
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
 						return
 					}
-					logger.LogDebug(c, "ping data sent")
 				case <-ctx.Done():
 					return
 				case <-stopChan:
@@ -332,6 +351,11 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
+			// 多层网关之间的保活不计入首包、用量或上游有效活动。
+			if info.RelayFormat == types.RelayFormatOpenAIResponses && hasDataPrefix &&
+				strings.Contains(data, `"ping"`) && ojson.Get(data, "type").Str == "ping" {
+				continue
+			}
 			// Responses 排队时上游可能只发送 SSE 注释或空行，不能无限续占并发名额。
 			if info.RelayFormat != types.RelayFormatOpenAIResponses || (hasDataPrefix && data != "") {
 				ticker.Reset(streamingTimeout)

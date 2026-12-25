@@ -127,6 +127,7 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 		wantError         bool
 	}{
 		{name: "completed without upstream EOF", event: "response.completed", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
+		{name: "failed without upstream EOF", event: "response.failed", responseStatus: "failed", wantEnd: relaycommon.StreamEndReasonDone, wantError: true},
 		{name: "done alias without upstream EOF", event: "response.done", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonDone},

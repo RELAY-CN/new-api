@@ -400,6 +400,56 @@ func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T
 	}
 }
 
+func TestResponsesWSNegotiatesUpstreamProtocol(t *testing.T) {
+	const v2 = "responses_websockets=2026-02-06"
+	for _, tc := range []struct {
+		name, override, want string
+		channelType, apiType int
+	}{
+		{name: "openai", channelType: constant.ChannelTypeOpenAI, apiType: constant.APITypeOpenAI, want: v2},
+		{name: "codex", channelType: constant.ChannelTypeCodex, apiType: constant.APITypeCodex, want: v2},
+		{name: "sub2api", channelType: constant.ChannelTypeSub2API, apiType: constant.APITypeSub2API, want: v2},
+		{name: "channel override", channelType: constant.ChannelTypeNewAPI, apiType: constant.APITypeNewAPI, override: "responses_websockets=2026-02-04", want: "responses_websockets=2026-02-04"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := make(chan http.Header, 1)
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				headers <- r.Header.Clone()
+				upgrader := websocket.Upgrader{}
+				if conn, err := upgrader.Upgrade(w, r, nil); err == nil {
+					_ = conn.Close()
+				}
+			}))
+			defer server.Close()
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			c.Request.Header.Set("Content-Type", "application/json")
+			c.Request.Header.Set("OpenAI-Beta", "unrelated=client")
+			info := &relaycommon.RelayInfo{
+				RelayMode: relayconstant.RelayModeResponses, RelayFormat: types.RelayFormatOpenAIResponses,
+				RequestURLPath: "/v1/responses", IsStream: true, ClientWs: &websocket.Conn{},
+				ChannelMeta: &relaycommon.ChannelMeta{ChannelType: tc.channelType, ChannelBaseUrl: server.URL, ApiType: tc.apiType},
+			}
+			if tc.channelType == constant.ChannelTypeCodex {
+				info.ApiKey = `{"access_token":"test","account_id":"test"}`
+			}
+			info.HeadersOverride = map[string]any{"*": true}
+			if tc.override != "" {
+				info.HeadersOverride["OpenAI-Beta"] = tc.override
+			}
+			adaptor := GetAdaptor(tc.apiType)
+			adaptor.Init(info)
+			conn, err := relaychannel.DoWssRequest(adaptor, c, info, nil)
+			require.NoError(t, err)
+			_ = conn.Close()
+			got := <-headers
+			assert.Equal(t, tc.want, got.Get("OpenAI-Beta"))
+			assert.Empty(t, got.Get("Accept"))
+			assert.Empty(t, got.Get("Content-Type"))
+		})
+	}
+}
+
 func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 	for _, tc := range []struct {
 		name           string
@@ -458,6 +508,7 @@ func TestResponsesWSAzureDialUsesAzureResponsesURLAndAPIKey(t *testing.T) {
 			assert.Equal(t, tc.wantAPIVersion, r.URL.Query().Get("api-version"))
 			assert.Equal(t, "azure-key", r.Header.Get("api-key"))
 			assert.Empty(t, r.Header.Get("Authorization"))
+			assert.Empty(t, r.Header.Get("OpenAI-Beta"))
 		})
 	}
 }

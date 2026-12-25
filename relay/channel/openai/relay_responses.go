@@ -112,9 +112,14 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			sr.Stop(err)
 			return
 		}
-		if (streamResponse.Type == "response.completed" || streamResponse.Type == "response.done") &&
-			streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+		switch streamResponse.Type {
+		case "response.failed":
+			// 失败终帧已送达，保留失败状态并立即释放仍在等待 EOF 的上游。
 			sr.Done()
+		case "response.completed", "response.done":
+			if streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {
+				sr.Done()
+			}
 		}
 	})
 

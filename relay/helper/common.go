@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -270,6 +271,23 @@ func StringData(c *gin.Context, str string) error {
 	return FlushWriter(c)
 }
 
+func responsesAgent(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.URL.Path != "/v1/responses" {
+		return false
+	}
+	ua := strings.ToLower(c.Request.UserAgent())
+	return strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
+		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex")
+}
+
+func streamPing(c *gin.Context) string {
+	if responsesAgent(c) {
+		// Codex 只按带 data 的事件刷新空闲计时。ping 不占用上游的响应 ID 和序号。
+		return "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	}
+	return ": PING\n\n"
+}
+
 func PingData(c *gin.Context) error {
 	if c == nil || c.Writer == nil {
 		return errors.New("context or writer is nil")
@@ -279,7 +297,7 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(": PING\n\n")); err != nil {
+	if _, err := c.Writer.Write([]byte(streamPing(c))); err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
 	return FlushWriter(c)
@@ -305,9 +323,8 @@ func Done(c *gin.Context) {
 // response stream status.
 func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
-	// An adaptor can return an error for a refund after it has already sent
-	// response.failed. Appending a Chat error and [DONE] corrupts that stream.
-	if format == types.RelayFormatOpenAIResponses && status.ResponseFailed() {
+	// 适配器在终帧送达后仍可能为退款返回错误，下游只能收到一个终帧。
+	if format == types.RelayFormatOpenAIResponses && status.ResponseOutcome() != "" {
 		return
 	}
 	if status == nil {
@@ -318,6 +335,34 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 	upstreamURLs := common.UpstreamAddresses(c)
 	if format == types.RelayFormatClaude {
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ClientClaudeError(upstreamURLs...)})
+		return
+	}
+	if format == types.RelayFormatOpenAIResponses {
+		// 保活已提交 HTTP 200 时，首个业务事件必须能单独表达失败原因。
+		clientErr := apiError.ClientOpenAIError(upstreamURLs...)
+		code := clientErr.Type
+		if clientErr.Code != nil && clientErr.Code != "" {
+			code = fmt.Sprint(clientErr.Code)
+		}
+		data, err := common.Marshal(gin.H{
+			"type":            "response.failed",
+			"sequence_number": 0,
+			"response": gin.H{
+				"id":         "resp_" + c.GetString(common.RequestIdKey),
+				"object":     "response",
+				"created_at": time.Now().Unix(),
+				"model":      common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
+				"status":     "failed",
+				"output":     []any{},
+				"error":      gin.H{"code": code, "message": clientErr.Message},
+			},
+		})
+		if err == nil {
+			err = writeStreamEvent(c, "response.failed", string(data))
+		}
+		if err != nil {
+			status.RecordError(err.Error())
+		}
 		return
 	}
 	_ = ObjectData(c, gin.H{"error": apiError.ClientOpenAIError(upstreamURLs...)})

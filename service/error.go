@@ -106,6 +106,14 @@ func RelayErrorHandler(ctx context.Context, resp *http.Response, showBodyWhenFai
 
 	err = common.Unmarshal(responseBody, &errResponse)
 	if err != nil {
+		// 部分 Responses 网关在 HTTP 错误 JSON 后追加失败事件，保留原始拒绝原因。
+		if body, tail, ok := bytes.Cut(responseBody, []byte("event: response.failed")); ok &&
+			(bytes.HasPrefix(tail, []byte("\n")) || bytes.HasPrefix(tail, []byte("\r\n"))) {
+			errResponse = dto.GeneralErrorResponse{}
+			err = common.Unmarshal(body, &errResponse)
+		}
+	}
+	if err != nil {
 		if showBodyWhenFail {
 			newApiErr.Err = buildErrWithBody("")
 		} else {

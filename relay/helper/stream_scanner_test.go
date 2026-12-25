@@ -11,6 +11,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/constant"
@@ -549,6 +550,42 @@ func TestStreamScannerHandler_StreamStatus_HandlerDone(t *testing.T) {
 	assert.False(t, info.StreamStatus.HasErrors())
 }
 
+func TestResponsesKeepAliveBeforeUpstreamHeaders(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	t.Cleanup(func() { settings.PingIntervalEnabled = previousEnabled })
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses}
+		assert.Zero(t, StreamPingInterval(c, info))
+		c.Request.Header.Set("User-Agent", "magpie/1")
+		info.DisablePing = true
+		assert.Zero(t, StreamPingInterval(c, info))
+		info.DisablePing = false
+		interval := StreamPingInterval(c, info)
+		require.Positive(t, interval)
+		stop := StartStreamKeepAlive(c, interval)
+		defer stop()
+		synctest.Wait()
+		time.Sleep(interval)
+		synctest.Wait()
+		require.Equal(t, "event: ping\ndata: {\"type\":\"ping\"}\n\n", recorder.Body.String())
+		require.True(t, recorder.Flushed)
+		stop()
+		apiErr := types.WithOpenAIError(types.OpenAIError{Type: "permission_error", Message: "Image generation is not enabled for this group"}, http.StatusForbidden)
+		StreamErrorData(c, types.RelayFormatOpenAIResponses, apiErr)
+		StreamErrorData(c, types.RelayFormatOpenAIResponses, apiErr)
+		body := recorder.Body.String()
+		assert.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
+		assert.Contains(t, body, `"code":"permission_error"`)
+		assert.Contains(t, body, "Image generation is not enabled for this group")
+		assert.NotContains(t, body, "[DONE]")
+	})
+}
+
 func TestResponsesHeartbeatDoesNotExtendStreamTimeout(t *testing.T) {
 	old := constant.StreamingTimeout
 	constant.StreamingTimeout = 1
@@ -568,7 +605,7 @@ func TestResponsesHeartbeatDoesNotExtendStreamTimeout(t *testing.T) {
 			case <-deadline.C:
 				return
 			case <-heartbeat.C:
-				if _, err := io.WriteString(writer, ": keep-alive\n\ndata: \n\n"); err != nil {
+				if _, err := io.WriteString(writer, ": keep-alive\n\ndata: \n\nevent: ping\ndata: {\"type\": \"ping\"}\n\n"); err != nil {
 					return
 				}
 			}

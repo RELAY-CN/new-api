@@ -121,6 +121,19 @@ func TestRelayErrorHandlerKeepsOpenAIErrorMessage(t *testing.T) {
 	require.Equal(t, message, newAPIError.Error())
 }
 
+func TestRelayErrorHandlerPreservesPermissionErrorBeforeFailedEvent(t *testing.T) {
+	const body = `{"error":{"message":"Image generation is not enabled for this group","type":"permission_error"}}event: response.failed
+data: {"type":"response.failed","response":{"status":"failed","error":{"code":"server_is_overloaded","message":""}}}
+
+`
+	resp := &http.Response{StatusCode: http.StatusForbidden, Body: io.NopCloser(strings.NewReader(body))}
+	apiErr := RelayErrorHandler(t.Context(), resp, false)
+	require.NotNil(t, apiErr)
+	require.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+	require.Equal(t, "permission_error", apiErr.ClientOpenAIError().Type)
+	require.Equal(t, "Image generation is not enabled for this group", apiErr.Error())
+}
+
 func TestRelayErrorHandlerKeepsInvalidJSONBodyInDebugLog(t *testing.T) {
 	withDebugEnabled(t, true)
 

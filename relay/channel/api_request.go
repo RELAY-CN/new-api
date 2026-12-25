@@ -10,7 +10,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/MoeForge/moego/regexp"
 	common2 "github.com/QuantumNous/new-api/common"
@@ -21,7 +20,6 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/gin-gonic/gin"
 	"github.com/gorilla/websocket"
@@ -248,6 +246,13 @@ func processHeaderOverride(info *common.RelayInfo, c *gin.Context) (map[string]s
 		for name := range c.Request.Header {
 			if shouldSkipPassthroughHeader(name) {
 				continue
+			}
+			if info.ClientWs != nil && info.RelayMode == constant.RelayModeResponses {
+				// 自动透传不能把下游的协议协商或内部 POST 的头带到上游握手。
+				switch strings.ToLower(name) {
+				case "openai-beta", "accept", "content-type":
+					continue
+				}
 			}
 			// 仅过滤自动透传的 SDK 元数据，渠道显式指定的覆盖仍由下方规则处理。
 			if info.ChannelMeta != nil && info.OpenAICompatibility {
@@ -482,6 +487,15 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	if err != nil {
 		return nil, fmt.Errorf("setup request header failed: %w", err)
 	}
+	if info.RelayMode == constant.RelayModeResponses {
+		// 原生 response.create 使用 WS v2，握手与 HTTP Responses 的内容协商独立。
+		targetHeader.Del("Accept")
+		targetHeader.Del("Content-Type")
+		switch info.ChannelType {
+		case appconstant.ChannelTypeOpenAI, appconstant.ChannelTypeCodex, appconstant.ChannelTypeNewAPI, appconstant.ChannelTypeSub2API:
+			targetHeader.Set("OpenAI-Beta", "responses_websockets=2026-02-06")
+		}
+	}
 	// 在 SetupRequestHeader 之后应用 Header Override，确保用户设置优先级最高
 	// 这样可以覆盖默认的 Authorization header 设置
 	headerOverride, err := processHeaderOverride(info, c)
@@ -491,7 +505,9 @@ func DoWssRequest(a Adaptor, c *gin.Context, info *common.RelayInfo, requestBody
 	for key, value := range headerOverride {
 		targetHeader.Set(key, value)
 	}
-	targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	if info.RelayMode != constant.RelayModeResponses {
+		targetHeader.Set("Content-Type", c.Request.Header.Get("Content-Type"))
+	}
 	if _, signs := a.(RequestSigner); signs {
 		targetURL, parseErr := url.Parse(fullRequestURL)
 		if parseErr != nil {
@@ -585,10 +601,7 @@ func doRequest(c *gin.Context, req *http.Request, info *common.RelayInfo) (*http
 
 	if info.IsStream {
 		helper.SetEventStreamHeaders(c)
-		// 处理流式请求的 ping 保活
-		generalSettings := operation_setting.GetGeneralSetting()
-		if generalSettings.PingIntervalEnabled && !info.DisablePing {
-			pingInterval := time.Duration(generalSettings.PingIntervalSeconds) * time.Second
+		if pingInterval := helper.StreamPingInterval(c, info); pingInterval > 0 {
 			stopPinger := helper.StartStreamKeepAlive(c, pingInterval)
 			defer stopPinger()
 		}
