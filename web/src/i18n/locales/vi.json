@@ -1271,6 +1271,7 @@
     "Claude CLI Header Passthrough": "Chuyển tiếp header Claude CLI",
     "Claude Code Client Headers": "Header ứng dụng khách Claude Code",
     "Claude only": "Chỉ Claude",
+    "Claude prompt cache key": "Khóa bộ nhớ đệm lời nhắc Claude",
     "Clean": "Không xung đột",
     "Clean history logs": "Xóa nhật ký lịch sử",
     "Clean logs": "Dọn dẹp nhật ký",
