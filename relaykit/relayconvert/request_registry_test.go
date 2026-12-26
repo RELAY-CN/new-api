@@ -88,6 +88,41 @@ func TestConvertRequestClaudeStructuredOutput(t *testing.T) {
 	}
 }
 
+func TestClaudeResponsesStructuredOutput(t *testing.T) {
+	const schema = `{"type":"object","properties":{"z":{"type":"integer"},"a":{"type":"string"}},"required":["z","a"],"additionalProperties":false}`
+	const format = `{"type":"json_schema","schema":` + schema + `}`
+	for _, tc := range []struct {
+		name, config, legacy string
+	}{
+		{"current", `{"format":` + format + `,"effort":"high"}`, ""},
+		{"legacy", `{"effort":"high"}`, format},
+		{"null format keeps legacy", `{"format":null,"effort":"high"}`, format},
+		{"current takes precedence", `{"format":` + format + `,"effort":"high"}`, `{"type":"json_schema","schema":{}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &dto.ClaudeRequest{
+				Model:        "gpt-test",
+				Messages:     []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+				OutputConfig: json.RawMessage(tc.config),
+				OutputFormat: json.RawMessage(tc.legacy),
+			}
+			result, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAIResponses, req)
+			require.NoError(t, err)
+			converted := result.Value.(*dto.OpenAIResponsesRequest)
+			assert.JSONEq(t, `{"format":{"type":"json_schema","name":"response","strict":true,"schema":`+schema+`}}`, string(converted.Text))
+			assert.Contains(t, string(converted.Text), schema)
+			require.NotNil(t, converted.Reasoning)
+			assert.Equal(t, "high", converted.Reasoning.Effort)
+		})
+	}
+	for _, invalid := range []string{`{"type":"json_schema"}`, `{"type":"json_schema","schema":null}`, `{"type":"json_schema","schema":[]}`} {
+		req := &dto.ClaudeRequest{Model: "gpt-test", OutputFormat: json.RawMessage(invalid)}
+		_, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAIResponses, req)
+		require.Error(t, err)
+		assert.True(t, reasoning.IsClientError(err))
+	}
+}
+
 func TestResponsesChatJSONSchemaRoundTrip(t *testing.T) {
 	const schema = `{"type":"object","properties":{"z":{"type":"string"},"a":{"type":"integer"}}}`
 	const fields = `"name":"answer","description":"example","strict":false,"schema":` + schema

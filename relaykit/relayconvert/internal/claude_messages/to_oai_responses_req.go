@@ -37,11 +37,17 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 		return nil, err
 	}
 
+	text, err := claudeResponsesTextFormat(claudeRequest)
+	if err != nil {
+		return nil, reasoning.AsClientError(err)
+	}
+
 	// Claude context_management is an object containing protocol-specific edit
 	// strategies. Responses expects an array of compaction entries, so copying
 	// the raw Claude value would produce an invalid upstream request.
 	responsesRequest := &dto.OpenAIResponsesRequest{
 		Model:             claudeRequest.Model,
+		Text:              text,
 		Input:             input,
 		Instructions:      instructions,
 		Metadata:          append(json.RawMessage(nil), claudeRequest.Metadata...),
@@ -344,4 +350,34 @@ func claudeSourceURL(source *dto.ClaudeMessageSource) string {
 		return data
 	}
 	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
+}
+
+// Claude 的 schema 没有名称，Responses 要求命名并显式开启严格约束。
+func claudeResponsesTextFormat(req dto.ClaudeRequest) (json.RawMessage, error) {
+	raw := req.OutputFormat
+	if len(req.OutputConfig) > 0 {
+		// FromClaude 负责校验配置。format 缺失或为 null 时沿用旧字段。
+		if current := kitutil.ObjectMember(req.OutputConfig, "format"); current != nil {
+			raw = current
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var format struct {
+		Type   string          `json:"type"`
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := kitutil.Unmarshal(raw, &format); err != nil {
+		return nil, fmt.Errorf("Claude output format: %w", err)
+	}
+	if format.Type != "json_schema" {
+		return nil, nil
+	}
+	if kitutil.GetJsonType(format.Schema) != "object" {
+		return nil, errors.New("Claude json_schema output requires a schema object")
+	}
+	return kitutil.Marshal(map[string]any{"format": map[string]any{
+		"type": format.Type, "name": "response", "strict": true, "schema": format.Schema,
+	}})
 }
