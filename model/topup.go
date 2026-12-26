@@ -3,6 +3,8 @@ package model
 import (
 	"errors"
 	"maps"
+	"math"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 
@@ -10,16 +12,25 @@ import (
 )
 
 type TopUp struct {
-	Id              int     `json:"id"`
-	UserId          int     `json:"user_id" gorm:"index"`
-	Amount          int64   `json:"amount"`
-	Money           float64 `json:"money"`
-	TradeNo         string  `json:"trade_no" gorm:"unique;type:varchar(255);index"`
-	PaymentMethod   string  `json:"payment_method" gorm:"type:varchar(50)"`
-	PaymentProvider string  `json:"payment_provider" gorm:"type:varchar(50);default:''"`
-	CreateTime      int64   `json:"create_time"`
-	CompleteTime    int64   `json:"complete_time"`
-	Status          string  `json:"status"`
+	Id     int   `json:"id"`
+	UserId int   `json:"user_id" gorm:"index"`
+	Amount int64 `json:"amount"`
+	// Exact wallet credit agreed at checkout. NULL keeps pre-upgrade orders
+	// on their original provider-specific conversion.
+	CreditQuota *int `json:"-" gorm:"type:bigint"`
+	// Only needed for purchases that the legacy integer Amount cannot represent.
+	// This is for display. Settlement always uses CreditQuota for these rows.
+	FractionalUnits *float64 `json:"-"`
+	Money           float64  `json:"money"`
+	// Stripe's Money holds credited units for older fulfillment nodes. Keep
+	// the local-currency checkout price separate so they cannot credit it.
+	CheckoutMoney   *float64 `json:"-"`
+	TradeNo         string   `json:"trade_no" gorm:"unique;type:varchar(255);index"`
+	PaymentMethod   string   `json:"payment_method" gorm:"type:varchar(50)"`
+	PaymentProvider string   `json:"payment_provider" gorm:"type:varchar(50);default:''"`
+	CreateTime      int64    `json:"create_time"`
+	CompleteTime    int64    `json:"complete_time"`
+	Status          string   `json:"status"`
 }
 
 const (
@@ -48,6 +59,68 @@ var (
 	ErrTopUpQuotaLimitExceeded  error = common.NewMessage("Top-up quota limit exceeded")
 	ErrWalletQuotaLimitExceeded error = common.NewMessage("Wallet quota limit exceeded")
 )
+
+// creditedQuota returns the wallet quota a completed order adds. Without a snapshot, Creem orders
+// store the product quota in Amount, Stripe orders store the charged amount
+// after the group ratio in Money, and the other providers store purchased
+// units in Amount.
+//
+// Orders created before PaymentProvider existed need care. Stripe and Creem
+// both used "ref_" trade numbers, and early Creem orders left PaymentMethod
+// empty, so a "ref_" order without a native PaymentMethod is ambiguous and
+// fails closed. Legacy epay orders ("USR" trade numbers) could carry any
+// PaymentMethod, including "stripe" or "creem", so PaymentMethod only selects
+// a native provider for "ref_" orders.
+func (topUp *TopUp) creditedQuota() (int, error) {
+	if topUp.CreditQuota != nil {
+		if *topUp.CreditQuota <= 0 || *topUp.CreditQuota > common.MaxWalletQuota {
+			return 0, ErrInvalidTopUpQuota
+		}
+		return *topUp.CreditQuota, nil
+	}
+	provider := topUp.PaymentProvider
+	if provider == "" && strings.HasPrefix(topUp.TradeNo, "ref_") {
+		if topUp.PaymentMethod != PaymentMethodCreem && topUp.PaymentMethod != PaymentMethodStripe {
+			return 0, ErrInvalidTopUpQuota
+		}
+		provider = topUp.PaymentMethod
+	}
+
+	quotaPerUnit := common.QuotaPerUnit
+	quotaPerUnitValid := quotaPerUnit > 0 && !math.IsInf(quotaPerUnit, 0)
+	var amount decimal.Decimal
+	switch provider {
+	case PaymentProviderCreem:
+		if topUp.Amount <= 0 {
+			return 0, ErrInvalidTopUpQuota
+		}
+		amount = decimal.NewFromInt(topUp.Amount)
+	case PaymentProviderStripe:
+		if !quotaPerUnitValid || !(topUp.Money > 0) || math.IsInf(topUp.Money, 0) {
+			return 0, ErrInvalidTopUpQuota
+		}
+		amount = decimal.NewFromFloat(topUp.Money).Mul(decimal.NewFromFloat(quotaPerUnit))
+	default:
+		if !quotaPerUnitValid || topUp.Amount <= 0 {
+			return 0, ErrInvalidTopUpQuota
+		}
+		amount = decimal.NewFromInt(topUp.Amount).Mul(decimal.NewFromFloat(quotaPerUnit))
+	}
+
+	quota, err := common.WalletQuotaFromDecimalStrict(amount)
+	if err != nil || quota <= 0 {
+		return 0, ErrInvalidTopUpQuota
+	}
+	return quota, nil
+}
+
+// PaymentAmount returns the price at checkout, before any Stripe promotion codes.
+func (topUp *TopUp) PaymentAmount() float64 {
+	if topUp.CheckoutMoney != nil {
+		return *topUp.CheckoutMoney
+	}
+	return topUp.Money
+}
 
 func (topUp *TopUp) Insert() error {
 	var err error

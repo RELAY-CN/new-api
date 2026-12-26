@@ -117,8 +117,8 @@ func ResponsesHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *
 	return nil
 }
 
-// ConsumeResponsesQuota applies the same settlement dispatch to HTTP and
-// WebSocket Responses usage. Compact requests keep their separate repricing.
+// ConsumeResponsesQuota 为 HTTP 和 WebSocket 的 Responses 请求选择相同的计价方式。
+// Compact 单独重新定价。无输出失败仍要传递原始用量，由 service.settleUsageQuota 结算。
 func ConsumeResponsesQuota(c *gin.Context, info *relaycommon.RelayInfo, usage *dto.Usage) {
 	if strings.HasPrefix(info.OriginModelName, "gpt-4o-audio") {
 		service.PostAudioConsumeQuota(c, info, usage, nil)

@@ -30,7 +30,7 @@ const (
 // SystemTaskHandler executes a claimed task of a specific type. Run owns the
 // task lifecycle from claim to terminal state: it MUST call
 // model.FinishSystemTask (succeeded/failed) before returning and MUST honor
-// ctx cancellation, which the runner triggers if the per-type lock is lost.
+// ctx cancellation on shutdown or loss of the per-type lock.
 type SystemTaskHandler interface {
 	Type() string
 	Run(ctx context.Context, task *model.SystemTask, runnerID string)
@@ -106,7 +106,12 @@ type LogCleanupResult struct {
 }
 
 var (
-	systemTaskRunnerOnce sync.Once
+	systemTaskRunner struct {
+		mu      sync.Mutex
+		cancel  context.CancelFunc
+		done    chan struct{}
+		stopped bool
+	}
 	// systemTaskWakeup signals the runner to check for runnable tasks
 	// immediately instead of waiting for the idle poll. Buffered so a signal
 	// raised while the runner is busy is not lost and is handled on the next loop.
@@ -123,48 +128,53 @@ func notifySystemTaskRunner() {
 }
 
 func StartSystemTaskRunner() {
-	systemTaskRunnerOnce.Do(func() {
-		if !common.IsMasterNode {
-			return
+	systemTaskRunner.mu.Lock()
+	defer systemTaskRunner.mu.Unlock()
+	if !common.IsMasterNode || systemTaskRunner.stopped || systemTaskRunner.done != nil {
+		return
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	systemTaskRunner.cancel, systemTaskRunner.done = cancel, done
+	runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
+	gopool.Go(func() {
+		defer close(done)
+		// Only this goroutine dispatches handlers. Join them after the final
+		// claim pass, even if the shutdown caller has already timed out.
+		var handlers sync.WaitGroup
+		defer handlers.Wait()
+		logger.LogInfo(ctx, common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
+
+		ticker := time.NewTicker(systemTaskRunnerIdleInterval)
+		defer ticker.Stop()
+		var lastScheduler, lastStaleLockCleanup time.Time
+		for ctx.Err() == nil {
+			// Wakeups claim immediately without re-running the slower scheduler
+			// and stale-lock cleanup on every pass.
+			now := time.Now()
+			if now.Sub(lastStaleLockCleanup) >= systemTaskStaleLockInterval {
+				lastStaleLockCleanup = now
+				if err := model.ExpireStaleSystemTaskLocks(common.GetTimestamp()); err != nil {
+					logger.LogWarn(ctx, common.LogText("system task stale lock cleanup failed: %v", err))
+				}
+			}
+			if ctx.Err() == nil && now.Sub(lastScheduler) >= systemTaskSchedulerInterval {
+				lastScheduler = now
+				runSystemTaskScheduler()
+			}
+			runSystemTaskClaimPass(ctx, runnerID, &handlers)
+			if ctx.Err() != nil {
+				return
+			}
+			finishAppliedSyncTasks()
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			case <-systemTaskWakeup:
+			}
 		}
-
-		runnerID := fmt.Sprintf("%s-%s", common.NodeName, common.GetRandomString(8))
-		gopool.Go(func() {
-			logger.LogInfo(context.Background(), common.LogText("system task runner started: runner=%s idle_interval=%s", runnerID, systemTaskRunnerIdleInterval))
-
-			ticker := time.NewTicker(systemTaskRunnerIdleInterval)
-			defer ticker.Stop()
-
-			var lastScheduler time.Time
-			var lastStaleLockCleanup time.Time
-			runPass := func() {
-				// The scheduler/stale-lock pass is throttled independently of the
-				// claim pass: wakeups (e.g. a manual log cleanup) should claim
-				// immediately without re-running the scheduler every time.
-				now := time.Now()
-				if now.Sub(lastStaleLockCleanup) >= systemTaskStaleLockInterval {
-					lastStaleLockCleanup = now
-					if err := model.ExpireStaleSystemTaskLocks(common.GetTimestamp()); err != nil {
-						logger.LogWarn(context.Background(), common.LogText("system task stale lock cleanup failed: %v", err))
-					}
-				}
-				if now.Sub(lastScheduler) >= systemTaskSchedulerInterval {
-					lastScheduler = now
-					runSystemTaskScheduler()
-				}
-				runSystemTaskClaimPass(runnerID)
-				finishAppliedSyncTasks()
-			}
-
-			runPass()
-			for {
-				select {
-				case <-ticker.C:
-				case <-systemTaskWakeup:
-				}
-				runPass()
-			}
-		})
 	})
 }
 
@@ -232,7 +242,10 @@ func enqueueSystemTask(taskType string, payload, state any) (*model.SystemTask, 
 // runSystemTaskClaimPass tries to claim one pending task per registered type
 // and dispatches each claimed task in its own goroutine so a long-running
 // handler (e.g. channel test) never blocks another type (e.g. log cleanup).
-func runSystemTaskClaimPass(runnerID string) {
+func runSystemTaskClaimPass(ctx context.Context, runnerID string, running *sync.WaitGroup) {
+	if ctx.Err() != nil {
+		return
+	}
 	handlers := registeredSystemTaskHandlers()
 	taskTypes := make([]string, 0, len(handlers))
 	for _, handler := range handlers {
@@ -244,6 +257,9 @@ func runSystemTaskClaimPass(runnerID string) {
 		return
 	}
 	for _, handler := range handlers {
+		if ctx.Err() != nil {
+			return
+		}
 		task := pendingTasks[handler.Type()]
 		if task == nil {
 			continue
@@ -256,11 +272,12 @@ func runSystemTaskClaimPass(runnerID string) {
 		if !claimed {
 			continue
 		}
-		dispatchHandler := handler
-		dispatchTask := claimedTask
+		// A claim already in SQL at cancellation still belongs to this runner.
+		running.Add(1)
 		gopool.Go(func() {
-			runWithLeaseHeartbeat(dispatchTask, runnerID, func(ctx context.Context) {
-				dispatchHandler.Run(ctx, dispatchTask, runnerID)
+			defer running.Done()
+			runWithLeaseHeartbeat(ctx, claimedTask, runnerID, func(ctx context.Context) {
+				handler.Run(ctx, claimedTask, runnerID)
 			})
 		})
 	}
@@ -342,13 +359,20 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	done := make(chan struct{})
-
+	defer func() {
+		cancel()
+		<-done
+	}()
 	go func() {
+		defer close(done)
 		for {
 			select {
-			case <-done:
+			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if ctx.Err() != nil {
+					return
+				}
 				if err := model.RenewSystemTaskLock(task.TaskID, runnerID, systemTaskLockUntil()); err != nil {
 					cancel()
 					return
@@ -358,7 +382,6 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 	}()
 
 	fn(ctx)
-	close(done)
 }
 
 func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID string) {

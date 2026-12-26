@@ -5,7 +5,6 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/setting/config"
@@ -116,57 +115,46 @@ type thinkingBlacklistCompiled struct {
 }
 
 var (
-	thinkingBlacklistMu    sync.RWMutex
-	thinkingBlacklistCache thinkingBlacklistCompiled
+	thinkingBlacklistMu     sync.RWMutex
+	thinkingBlacklistSource []string
+	thinkingBlacklistRules  []string
 )
 
-func thinkingBlacklistSourceKey(entries []string) string {
-	return strings.Join(entries, "\x00")
-}
-
-func compiledThinkingBlacklist() ([]string, []*regexp.Regexp) {
+// Check and log malformed rules once per configuration change.
+func thinkingBlacklist() []string {
 	entries := globalSettings.ThinkingModelBlacklist
-	key := thinkingBlacklistSourceKey(entries)
-
 	thinkingBlacklistMu.RLock()
-	if thinkingBlacklistCache.source == key {
-		exact, regexes := thinkingBlacklistCache.exact, thinkingBlacklistCache.regexes
+	if slices.Equal(entries, thinkingBlacklistSource) {
+		rules := thinkingBlacklistRules
 		thinkingBlacklistMu.RUnlock()
-		return exact, regexes
+		return rules
 	}
 	thinkingBlacklistMu.RUnlock()
 
 	thinkingBlacklistMu.Lock()
 	defer thinkingBlacklistMu.Unlock()
-	if thinkingBlacklistCache.source == key {
-		return thinkingBlacklistCache.exact, thinkingBlacklistCache.regexes
+	if slices.Equal(entries, thinkingBlacklistSource) {
+		return thinkingBlacklistRules
 	}
-
-	exact := make([]string, 0, len(entries))
-	var regexes []*regexp.Regexp
+	rules := make([]string, 0, len(entries))
 	for _, entry := range entries {
 		entry = strings.TrimSpace(entry)
 		if entry == "" {
 			continue
 		}
-		if after, ok := strings.CutPrefix(entry, thinkingBlacklistRegexPrefix); ok {
-			pattern := after
-			if pattern == "" {
+		if err := match.ValidateModelRule(entry); err != nil {
+			if err == match.ErrEmptyRegex {
 				common.SysError(common.LogText("invalid thinking_model_blacklist regex %q: pattern is empty", entry))
-				continue
-			}
-			re, err := regexp.Compile(pattern)
-			if err != nil {
+			} else {
 				common.SysError(common.LogText("invalid thinking_model_blacklist regex %q: %v", entry, err))
-				continue
 			}
-			regexes = append(regexes, re)
 			continue
 		}
-		exact = append(exact, entry)
+		rules = append(rules, entry)
 	}
-	thinkingBlacklistCache = thinkingBlacklistCompiled{source: key, exact: exact, regexes: regexes}
-	return exact, regexes
+	thinkingBlacklistSource = slices.Clone(entries)
+	thinkingBlacklistRules = rules
+	return rules
 }
 
 // ShouldPreserveThinkingSuffix reports whether the full model name is exempt
@@ -175,20 +163,7 @@ func compiledThinkingBlacklist() ([]string, []*regexp.Regexp) {
 // matched with MatchString against the same full name.
 func ShouldPreserveThinkingSuffix(modelName string) bool {
 	target := strings.TrimSpace(modelName)
-	if target == "" {
-		return false
-	}
-
-	exact, regexes := compiledThinkingBlacklist()
-	if slices.Contains(exact, target) {
-		return true
-	}
-	for _, re := range regexes {
-		if re.MatchString(target) {
-			return true
-		}
-	}
-	return false
+	return target != "" && match.ModelRule.Any(target, thinkingBlacklist())
 }
 
 // ShouldPreserveEffortTail reports whether modelName is a real model ID whose
