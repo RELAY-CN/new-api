@@ -540,6 +540,44 @@ func TestFetchAnthropicModelsPagination(t *testing.T) {
 	}
 }
 
+func TestFetchGeminiModelsPagination(t *testing.T) {
+	const first = `{"models":[{"name":"models/gemini-a"}],"nextPageToken":"x+/=&b"}`
+	for _, tc := range []struct{ name, initial, next, wantError string }{
+		{"success", first, `{"models":[{"name":"models/gemini-b"}]}`, ""},
+		{"repeated cursor", first, first, "repeated nextPageToken"},
+		{"invalid first page", `{}`, "", "missing models"},
+		{"invalid continuation", first, `{}`, "missing models"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1beta/models", r.URL.Path)
+				assert.Equal(t, "gemini-key", r.Header.Get("x-goog-api-key"))
+				switch count.Add(1) {
+				case 1:
+					assert.Empty(t, r.URL.RawQuery)
+					_, _ = w.Write([]byte(tc.initial))
+				case 2:
+					assert.Equal(t, "x+/=&b", r.URL.Query().Get("pageToken"))
+					_, _ = w.Write([]byte(tc.next))
+				default:
+					w.WriteHeader(http.StatusBadRequest)
+				}
+			}))
+			t.Cleanup(server.Close)
+			channel := &model.Channel{Type: constant.ChannelTypeGemini, Key: "gemini-key", BaseURL: &server.URL}
+			models, err := fetchChannelUpstreamModelIDs(channel)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Empty(t, models)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"gemini-a", "gemini-b"}, models)
+		})
+	}
+}
+
 func TestFetchNewAPIModelsUsesOpenAIContract(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		assert.Equal(t, "/v1/models", r.URL.Path)

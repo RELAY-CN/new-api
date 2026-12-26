@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -813,18 +814,19 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 		return nil, fmt.Errorf("failed to create HTTP client: %v", err)
 	}
 
+	const maxPages = 100
 	allModels := make([]string, 0)
+	seenTokens := make(map[string]struct{})
 	nextPageToken := ""
-	maxPages := 100 // Safety limit to prevent infinite loops
 
 	for range maxPages {
-		url := fmt.Sprintf("%s/v1beta/models", baseURL)
+		endpoint := baseURL + "/v1beta/models"
 		if nextPageToken != "" {
-			url = fmt.Sprintf("%s?pageToken=%s", url, nextPageToken)
+			endpoint += "?pageToken=" + url.QueryEscape(nextPageToken)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		request, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("failed to create request: %v", err)
@@ -856,6 +858,9 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 		if err = common.Unmarshal(body, &modelsResponse); err != nil {
 			return nil, fmt.Errorf("failed to parse response: %v", err)
 		}
+		if modelsResponse.Models == nil {
+			return nil, errors.New("Gemini model page is missing models")
+		}
 
 		for _, model := range modelsResponse.Models {
 			modelNameValue, ok := model.Name.(string)
@@ -866,11 +871,16 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 			allModels = append(allModels, modelName)
 		}
 
+		// 更新检测依赖完整目录，游标循环或达到页数上限时不能返回局部结果。
 		nextPageToken = modelsResponse.NextPageToken
 		if nextPageToken == "" {
-			break
+			return allModels, nil
 		}
+		if _, seen := seenTokens[nextPageToken]; seen {
+			return nil, errors.New("Gemini model pagination repeated nextPageToken")
+		}
+		seenTokens[nextPageToken] = struct{}{}
 	}
 
-	return allModels, nil
+	return nil, fmt.Errorf("Gemini model pagination exceeded %d pages", maxPages)
 }
