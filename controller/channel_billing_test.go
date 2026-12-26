@@ -1,17 +1,60 @@
 package controller
 
 import (
+	"io"
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+type balanceResponseBody struct {
+	io.Reader
+	closes int
+}
+
+func (body *balanceResponseBody) Close() error {
+	body.closes++
+	return io.ErrClosedPipe
+}
+
+func TestGetResponseBodyClosesOnError(t *testing.T) {
+	channel := &model.Channel{}
+	client, err := service.GetHttpClientWithProxySettings("", channel.GetSetting())
+	require.NoError(t, err)
+	transport := client.Transport
+	t.Cleanup(func() { client.Transport = transport })
+	for _, tc := range []struct {
+		name   string
+		status int
+		reader io.Reader
+		want   string
+	}{
+		{"status", http.StatusTooManyRequests, strings.NewReader("busy"), "status code: 429"},
+		{"read", http.StatusOK, iotest.ErrReader(io.ErrUnexpectedEOF), io.ErrUnexpectedEOF.Error()},
+		{"close", http.StatusOK, strings.NewReader("ok"), io.ErrClosedPipe.Error()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &balanceResponseBody{Reader: tc.reader}
+			client.Transport = emailHTTPTransport(func(*http.Request) (*http.Response, error) {
+				return &http.Response{StatusCode: tc.status, Body: body}, nil
+			})
+			data, err := GetResponseBody(http.MethodGet, "https://example.org/balance", channel, nil)
+			require.EqualError(t, err, tc.want)
+			assert.Nil(t, data)
+			assert.Equal(t, 1, body.closes)
+		})
+	}
+}
 
 func TestGetDeepSeekBalanceUSD(t *testing.T) {
 	tests := []struct {
