@@ -157,36 +157,48 @@ export function ModelMappingEditor(props: ModelMappingEditorProps) {
         return false
       }
       setRows((previousRows) => {
-        const remainingRows = [...previousRows]
-        const mapped = entries.map(([from, to], index) => {
-          const toString = String(to)
-          const existingIndex = remainingRows.findIndex(
-            (row) =>
-              row.from === from ||
-              (row.from === from && row.to === toString) ||
-              previousRows[index]?.id === row.id
+        const usedIds = new Set<string>()
+        // 先按规范化后的请求名匹配，避免位置回退抢占后续映射的行 ID。
+        const bySource = entries.map(([from]) => {
+          const source = from.trim()
+          const existing = previousRows.find(
+            (row) => row.from.trim() === source && !usedIds.has(row.id)
           )
-          if (existingIndex >= 0) {
-            const [existing] = remainingRows.splice(existingIndex, 1)
-            return {
-              id: existing.id,
-              from,
-              to: toString,
-            }
+          if (existing) usedIds.add(existing.id)
+          return existing
+        })
+        const mapped = entries.map(([from, to], index) => {
+          let existing = bySource[index]
+          const previous = previousRows[index]
+          if (!existing && previous?.from.trim() && !usedIds.has(previous.id)) {
+            existing = previous
+            usedIds.add(previous.id)
           }
           return {
-            id: createRowId(),
+            id: existing?.id ?? createRowId(),
             from,
-            to: toString,
+            to: String(to),
           }
         })
-        // Rows without a request name are not serialized yet; keep them so a
-        // draft survives edits to other rows.
-        const mappedIds = new Set(mapped.map((row) => row.id))
-        const drafts = previousRows.filter(
-          (row) => !row.from.trim() && !mappedIds.has(row.id)
-        )
-        return [...mapped, ...drafts]
+        // 草稿未写入 JSON，留在原来紧随其后的映射之前以保留编辑位置。
+        const draftsBefore = new Map<string, MappingRow[]>()
+        let drafts: MappingRow[] = []
+        for (const row of previousRows) {
+          if (usedIds.has(row.id)) {
+            if (drafts.length === 0) continue
+            draftsBefore.set(row.id, drafts)
+            drafts = []
+          } else if (!row.from.trim()) {
+            drafts.push(row)
+          }
+        }
+        return [
+          ...mapped.flatMap((row) => [
+            ...(draftsBefore.get(row.id) ?? []),
+            row,
+          ]),
+          ...drafts,
+        ]
       })
       setJsonError(null)
       return true
