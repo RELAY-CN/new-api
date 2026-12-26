@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -492,6 +493,51 @@ func TestFetchModelsUsesSharedChannelFetchBehavior(t *testing.T) {
 
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.JSONEq(t, `{"success":true,"message":"","data":["claude-sonnet"]}`, recorder.Body.String())
+}
+
+func TestFetchAnthropicModelsPagination(t *testing.T) {
+	const first = `{"data":[{"id":"claude-sonnet"}],"has_more":true,"last_id":"cursor +/="}`
+	for _, tc := range []struct {
+		name, initial, next string
+		wantError           string
+	}{
+		{"success", first, `{"data":[{"id":"claude-sonnet"},{"id":"claude-opus"}],"has_more":false}`, ""},
+		{"missing cursor", `{"data":[{"id":"claude-a"}],"has_more":true}`, "", "missing last_id"},
+		{"repeated cursor", first, first, "repeated last_id"},
+		{"invalid page", first, `{}`, "missing data"},
+		{"failed continuation", first, "", "404"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var count atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				assert.Equal(t, "/v1/models", r.URL.Path)
+				assert.Equal(t, "first-key", r.Header.Get("x-api-key"))
+				assert.Empty(t, r.Header.Get("Authorization"))
+				if count.Add(1) == 1 {
+					assert.Empty(t, r.URL.Query().Get("after_id"))
+					_, _ = w.Write([]byte(tc.initial))
+					return
+				}
+				assert.Equal(t, "cursor +/=", r.URL.Query().Get("after_id"))
+				if tc.next == "" {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				_, _ = w.Write([]byte(tc.next))
+			}))
+			t.Cleanup(server.Close)
+			channel := &model.Channel{Type: constant.ChannelTypeAnthropic, Key: "first-key", BaseURL: &server.URL}
+			models, err := fetchChannelUpstreamModelIDs(channel)
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				assert.Empty(t, models)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{"claude-sonnet", "claude-opus"}, models)
+			assert.EqualValues(t, 2, count.Load())
+		})
+	}
 }
 
 func TestFetchNewAPIModelsUsesOpenAIContract(t *testing.T) {
