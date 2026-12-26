@@ -70,7 +70,7 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 			responsesRequest.Model += thinkingSuffix
 		}
 	}
-	if promptCacheKey := claudeSessionPromptCacheKey(claudeRequest.Metadata); promptCacheKey != "" {
+	if promptCacheKey := claudeRequest.ResponsesPromptCacheKey(); promptCacheKey != "" {
 		promptCacheKeyRaw, err := kitutil.Marshal(promptCacheKey)
 		if err != nil {
 			return nil, fmt.Errorf("marshal prompt_cache_key: %w", err)

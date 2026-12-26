@@ -1,6 +1,8 @@
 package dto
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -263,6 +265,23 @@ type ClaudeRequest struct {
 	// ServiceTier specifies upstream service level and may affect billing.
 	// This field is filtered by default and can be enabled via channel setting allow_service_tier.
 	ServiceTier string `json:"service_tier,omitempty"`
+}
+
+// ResponsesPromptCacheKey 优先使用客户端指定的键，否则以会话元数据派生默认键。
+func (c *ClaudeRequest) ResponsesPromptCacheKey() string {
+	if c.PromptCacheKey != nil && strings.TrimSpace(*c.PromptCacheKey) != "" {
+		return *c.PromptCacheKey
+	}
+	var metadata ClaudeMetadata
+	if len(c.Metadata) == 0 || kitutil.Unmarshal(c.Metadata, &metadata) != nil {
+		return ""
+	}
+	userID := strings.TrimSpace(metadata.UserId)
+	if userID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(userID))
+	return hex.EncodeToString(sum[:])
 }
 
 // UnmarshalJSON keeps client tools as raw JSON: Claude keeps schema property

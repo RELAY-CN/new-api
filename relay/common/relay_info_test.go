@@ -427,7 +427,13 @@ func TestClaudePromptCacheKeyOverride(t *testing.T) {
 		require.NoError(t, err)
 		AppendRequestConversionFromRequest(info, converted.Value)
 		if existing != "" {
-			converted.Value.(*dto.GeneralOpenAIRequest).PromptCacheKey = existing
+			switch out := converted.Value.(type) {
+			case *dto.GeneralOpenAIRequest:
+				out.PromptCacheKey = existing
+			case *dto.OpenAIResponsesRequest:
+				out.PromptCacheKey, err = common.Marshal(existing)
+				require.NoError(t, err)
+			}
 		}
 		body, err := common.Marshal(converted.Value)
 		require.NoError(t, err)
@@ -457,6 +463,8 @@ func TestClaudePromptCacheKeyOverride(t *testing.T) {
 	assert.NotEqual(t, nested, run(37, "s-2", session, "", chat, true, ""))
 	assert.Equal(t, "explicit", run(37, "s-2", session, "explicit", responses, true, ""))
 	assert.Equal(t, "outbound", run(37, "s-2", session, "explicit", chat, true, "outbound"))
+	assert.Equal(t, "outbound", run(37, "s-2", session, "explicit", responses, true, "outbound"))
+	assert.Equal(t, "outbound", run(37, "s-2", session, "", responses, true, "outbound"))
 	assert.Empty(t, run(37, "s-2", session, "", chat, false, ""))
 	assert.Empty(t, run(37, "s-2", session, "explicit", types.RelayFormatClaude, true, ""))
 	for _, missing := range []string{"", "  ", `{"session_id":`, `{"session_id":""}`, `{"account_uuid":"a"}`} {

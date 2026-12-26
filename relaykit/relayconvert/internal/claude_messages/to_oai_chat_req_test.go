@@ -267,6 +267,11 @@ func TestClaudeToOpenAIDropsBillingHeaderAndKeysSession(t *testing.T) {
 	assert.JSONEq(t, `"You are Claude Code."`, string(responses.Instructions))
 	sum := sha256.Sum256([]byte(userID))
 	assert.JSONEq(t, `"`+hex.EncodeToString(sum[:])+`"`, string(responses.PromptCacheKey))
+	explicit := request
+	explicit.PromptCacheKey = lo.ToPtr("client-key")
+	responses, err = ClaudeMessagesRequestToOpenAIResponses(t.Context(), explicit, &convmeta.Values{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `"client-key"`, string(responses.PromptCacheKey))
 
 	headerOnly := request
 	headerOnly.System = system[:1]

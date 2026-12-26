@@ -24,6 +24,7 @@ var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
 
 const (
 	paramOverrideClaudeCacheKey        = "claude_prompt_cache_key"
+	paramOverrideClaudeDefaultKey      = "__claude_responses_default_key"
 	paramOverrideContextRequestHeaders = "request_headers"
 	paramOverrideContextHeaderOverride = "header_override"
 	paramOverrideContextAuditRecorder  = "__param_override_audit_recorder"
@@ -1619,6 +1620,10 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 	if err != nil {
 		return err
 	}
+	// 仅替换转换器自动派生的会话键，保留渠道已设置的出站值。
+	if fromTarget.kind == "context" && toExists && toValue == context[paramOverrideClaudeDefaultKey] {
+		toExists = false
+	}
 
 	// If one side exists and the other side is missing, sync the missing side.
 	if fromExists && !toExists {
@@ -2232,11 +2237,14 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 	headers := buildRequestHeadersContext(info.RequestHeaders)
 	ctx[paramOverrideContextRequestHeaders] = headers
 	if req, ok := info.Request.(*dto.ClaudeRequest); ok && req != nil {
-		switch info.GetFinalRequestRelayFormat() {
+		switch format := info.GetFinalRequestRelayFormat(); format {
 		case types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses:
 			session, _ := headers["x-claude-code-session-id"].(string)
 			if key := claudePromptCacheKey(req, info.UserId, session); key != "" {
 				ctx[paramOverrideClaudeCacheKey] = key
+				if format == types.RelayFormatOpenAIResponses {
+					ctx[paramOverrideClaudeDefaultKey] = req.ResponsesPromptCacheKey()
+				}
 			}
 		}
 	}
