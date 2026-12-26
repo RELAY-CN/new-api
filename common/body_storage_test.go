@@ -7,8 +7,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
+	"weak"
 
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -28,6 +30,42 @@ func TestBodyStorageReadLimits(t *testing.T) {
 		_, err = CreateBodyStorageFromReader(strings.NewReader("hello!"), n, 5)
 		assert.ErrorIs(t, err, ErrRequestBodyTooLarge)
 	}
+}
+
+func TestMemoryStorageCloseReleasesBuffer(t *testing.T) {
+	payload := make([]byte, 1<<20)
+	buffer := weak.Make(&payload[0])
+	storage := newMemoryStorage(payload)
+	require.NoError(t, storage.Close())
+	require.NoError(t, storage.Close())
+	runtime.GC()
+	runtime.GC()
+	assert.Nil(t, buffer.Value(), "closed storage still retains the request body")
+	runtime.KeepAlive(storage)
+}
+
+func TestMemoryStorageClosePreservesInFlightReader(t *testing.T) {
+	const payload = "request in flight"
+	storage := newMemoryStorage([]byte(payload))
+	borrowed, err := storage.Bytes()
+	require.NoError(t, err)
+	reader, err := storage.NewReader()
+	require.NoError(t, err)
+	defer reader.Close()
+	require.NoError(t, storage.Close())
+	data, err := io.ReadAll(reader)
+	require.NoError(t, err)
+	assert.Equal(t, payload, string(data))
+	assert.Equal(t, payload, string(borrowed))
+	assert.Equal(t, int64(len(payload)), storage.Size())
+	_, err = storage.Read(make([]byte, 1))
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.Seek(0, io.SeekStart)
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.Bytes()
+	assert.ErrorIs(t, err, ErrStorageClosed)
+	_, err = storage.NewReader()
+	assert.ErrorIs(t, err, ErrStorageClosed)
 }
 
 func BenchmarkLargeBodyStorage(b *testing.B) {

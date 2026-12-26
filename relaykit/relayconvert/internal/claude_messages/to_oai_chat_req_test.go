@@ -59,6 +59,35 @@ func TestClaudeChatCacheControlByUpstream(t *testing.T) {
 	}
 }
 
+func TestClaudeChatSkipsEmptyTextBlocks(t *testing.T) {
+	req := dto.ClaudeRequest{
+		Model: "claude-test",
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []dto.ClaudeMediaMessage{{Type: "text"}}},
+			{Role: "user", Content: []dto.ClaudeMediaMessage{
+				{Type: "input_text", Text: lo.ToPtr("")},
+				{Type: "text", Text: lo.ToPtr(" ")},
+				{Type: "document", Source: &dto.ClaudeMessageSource{Type: "text", Data: ""}},
+				{Type: "document", Source: &dto.ClaudeMessageSource{Type: "text", Data: "read me"}},
+			}},
+			{Role: "assistant", Content: []dto.ClaudeMediaMessage{
+				{Type: "text", Text: lo.ToPtr("")},
+				{Type: "tool_use", Id: "tool_1", Name: "lookup", Input: map[string]any{}},
+			}},
+		},
+	}
+	got, err := ClaudeMessagesRequestToOpenAIChat(t.Context(), req, &convmeta.Values{})
+	require.NoError(t, err)
+	require.Len(t, got.Messages, 2)
+	content, err := kitutil.Marshal(got.Messages[0].Content)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{"type":"text","text":" "},{"type":"text","text":"read me"}]`, string(content))
+	assert.Empty(t, got.Messages[1].ParseContent())
+	calls := got.Messages[1].ParseToolCalls()
+	require.Len(t, calls, 1)
+	assert.Equal(t, "tool_1", calls[0].ID)
+}
+
 func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
 	const imageData = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
 	const dataURL = "data:image/png;base64," + imageData

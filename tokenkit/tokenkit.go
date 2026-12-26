@@ -232,14 +232,21 @@ func isEmoji(r rune) bool {
 }
 
 func isMathSymbol(r rune) bool {
-	if strings.ContainsRune("∑∫∂√∞≤≥≠≈±×÷∈∉∋∌⊂⊃⊆⊇∪∩∧∨¬∀∃∄∅∆∇∝∟∠∡∢°′″‴⁺⁻⁼⁽⁾ⁿ₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎²³¹⁴⁵⁶⁷⁸⁹⁰", r) {
+	switch r {
+	case '±', '×', '÷', '¬', '°', '′', '″', '‴', '¹', '²', '³', '⁰':
 		return true
 	}
-	return (r >= 0x2200 && r <= 0x22FF) || // mathematical operators
+	// 上下标从 ⁴ 到 ₎ 连续，⁰ 和 ¹²³ 分散在其他码位。
+	return (r >= 0x2074 && r <= 0x208E) ||
+		(r >= 0x2200 && r <= 0x22FF) || // mathematical operators
 		(r >= 0x2A00 && r <= 0x2AFF) || // supplemental mathematical operators
 		(r >= 0x1D400 && r <= 0x1D7FF) // mathematical alphanumeric symbols
 }
 
 func isURLDelim(r rune) bool {
-	return strings.ContainsRune("/:?&=;#%", r)
+	switch r {
+	case '/', ':', '?', '&', '=', ';', '#', '%':
+		return true
+	}
+	return false
 }

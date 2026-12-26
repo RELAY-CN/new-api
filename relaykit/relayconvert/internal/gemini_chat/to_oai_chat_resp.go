@@ -85,7 +85,6 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 		Created: created,
 		Choices: make([]dto.OpenAITextResponseChoice, 0, len(response.Candidates)),
 	}
-	isToolCall := false
 	for _, candidate := range response.Candidates {
 		choice := dto.OpenAITextResponseChoice{
 			Index: int(candidate.Index),
@@ -164,7 +163,6 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			}
 			if len(toolCalls) > 0 {
 				choice.Message.SetToolCalls(toolCalls)
-				isToolCall = true
 			}
 			choice.Message.SetStringContent(content.String())
 		}
@@ -180,7 +178,8 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 				choice.FinishReason = types.FinishReasonContentFilter
 			}
 		}
-		if isToolCall {
+		// 工具结束原因属于单个 candidate，且不能覆盖截断或安全拦截状态。
+		if len(choice.Message.ToolCalls) > 0 && (candidate.FinishReason == nil || *candidate.FinishReason == "" || *candidate.FinishReason == "STOP") {
 			choice.FinishReason = types.FinishReasonToolCalls
 		}
 		choice.Message.Annotations = groundingAnnotationsToChat(candidate.GroundingMetadata, textParts, choice.Message.StringContent())

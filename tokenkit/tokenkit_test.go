@@ -49,6 +49,39 @@ func TestEstimateUsesFamilyWeights(t *testing.T) {
 	assert.Zero(t, Estimate("claude-sonnet-5", ""))
 }
 
+func TestEstimateSymbolWeights(t *testing.T) {
+	for _, tc := range []struct {
+		text string
+		want int
+	}{
+		{"∀⋿⨀⫿", 11},
+		{"±×÷¬°′″‴", 22},
+		{"⁺⁻⁼⁽⁾₊₋₌₍₎", 27},
+		{"/:?&=;#%", 8},
+		{"!.,_¡§¶¿", 4},
+		// 字母和数字按连续片段计数，即使它们也属于数学符号范围。
+		{"ⁿ𝐀²³₀𝟎", 3},
+	} {
+		assert.Equal(t, tc.want, EstimateFamily(FamilyUnknown, tc.text), tc.text)
+	}
+}
+
+func BenchmarkEstimateFamily(b *testing.B) {
+	for _, tc := range []struct{ name, text string }{
+		{"code", "func main() {\n\tfmt.Println(\"统计 token\", 42)\n}\n"},
+		{"URL", "https://example.com/a?b=1&c=2#section;value=50%"},
+		{"math", "∑∫∂√∞≤≥≠≈±×÷∈∉⊂⊃∪∩∀∃°′″⁺⁻₊₋"},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			text := strings.Repeat(tc.text, 64)
+			b.SetBytes(int64(len(text)))
+			for b.Loop() {
+				EstimateFamily(FamilyClaude47, text)
+			}
+		})
+	}
+}
+
 func TestCountUsesTiktokenForOpenAIModels(t *testing.T) {
 	const text = "大语言模型按 token 计费；Large language models bill by token. 🙂"
 	o200k, _ := codec.NewO200kBase().Count(text)

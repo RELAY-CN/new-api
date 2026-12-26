@@ -268,6 +268,26 @@ func TestGeminiToChatGroundingMatchesVerbatimText(t *testing.T) {
 	}
 }
 
+func TestGeminiToChatToolFinishReasonPerCandidate(t *testing.T) {
+	call := dto.GeminiChatContent{Parts: []dto.GeminiPart{{FunctionCall: &dto.FunctionCall{FunctionName: "lookup"}}}}
+	response := ResponseGeminiChat2OpenAI("chatcmpl-test", 1, &dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{
+		{Content: call, FinishReason: kitutil.GetPointer("MAX_TOKENS")},
+		{Index: 1, Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "hello"}}}, FinishReason: kitutil.GetPointer("STOP")},
+		{Index: 2, Content: call, FinishReason: kitutil.GetPointer("SAFETY")},
+		{Index: 3, Content: call, FinishReason: kitutil.GetPointer("STOP")},
+		{Index: 4, Content: call},
+		{Index: 5, Content: call, FinishReason: kitutil.GetPointer("")},
+	}})
+	require.Len(t, response.Choices, 6)
+	assert.Len(t, response.Choices[0].Message.ParseToolCalls(), 1)
+	assert.Equal(t, "length", response.Choices[0].FinishReason)
+	assert.Equal(t, "stop", response.Choices[1].FinishReason)
+	assert.Equal(t, "content_filter", response.Choices[2].FinishReason)
+	for _, choice := range response.Choices[3:] {
+		assert.Equal(t, "tool_calls", choice.FinishReason, "candidate %d", choice.Index)
+	}
+}
+
 func TestGeminiToChatKeepsCandidateTextIndependent(t *testing.T) {
 	candidates := []dto.GeminiChatCandidate{
 		{Index: 0, Content: dto.GeminiChatContent{Role: "model", Parts: []dto.GeminiPart{{Text: `{"a`}, {Text: `":1}`}}}},

@@ -106,6 +106,9 @@ func (m *memoryStorage) Close() error {
 	defer m.mu.Unlock()
 	if atomic.CompareAndSwapInt32(&m.closed, 0, 1) {
 		DecrementMemoryBuffers(m.size)
+		// 只释放存储自身的引用，已借出的切片和独立读者仍可使用原始数据。
+		m.data = nil
+		m.reader = nil
 	}
 	return nil
 }

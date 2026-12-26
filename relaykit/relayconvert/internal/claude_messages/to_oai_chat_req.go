@@ -174,7 +174,12 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 				}
 				switch mediaMsg.Type {
 				case "text", "input_text":
-					message := dto.MediaContent{Type: "text", Text: mediaMsg.GetText()}
+					// 空字符串会被 omitempty 省略，导致 Chat 文本块缺少必填的 text 字段。
+					text := mediaMsg.GetText()
+					if text == "" {
+						continue
+					}
+					message := dto.MediaContent{Type: "text", Text: text}
 					if keepCacheControl {
 						message.CacheControl = mediaMsg.CacheControl
 					}
@@ -200,8 +205,9 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 					})
 				case "document":
 					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
-						// A plain-text document keeps its content as a Chat text part.
-						mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: kitutil.Interface2String(mediaMsg.Source.Data)})
+						if text := kitutil.Interface2String(mediaMsg.Source.Data); text != "" {
+							mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: text})
+						}
 						continue
 					}
 					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
