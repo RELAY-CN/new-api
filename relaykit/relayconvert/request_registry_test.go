@@ -942,6 +942,59 @@ func TestConvertRequestResponsesToGeminiKeepsCustomToolHistory(t *testing.T) {
 	})
 }
 
+func TestConvertRequestGeminiFunctionSchemas(t *testing.T) {
+	const nullable = `{"type":"object","properties":{
+		"surface":{"description":"target","anyOf":[{"type":"string","enum":["word","excel"]},{"type":"null"}]},
+		"value":{"anyOf":[{"type":"null"},{"type":"integer"},{"type":"boolean"}]}
+	}}`
+	for _, tc := range []struct {
+		name       string
+		jsonSchema bool
+		input      string
+		want       string
+	}{
+		{"native nullable union", true, nullable, `"parametersJsonSchema":` + nullable},
+		{"typed nullable union", false, nullable, `"parameters":{"type":"OBJECT","properties":{
+			"surface":{"description":"target","type":"STRING","enum":["word","excel"],"nullable":true},
+			"value":{"anyOf":[{"type":"INTEGER"},{"type":"BOOLEAN"}],"nullable":true}
+		}}`},
+		{"typed string literals", false, `{"type":"object","properties":{
+			"state":{"anyOf":[{"type":"string","const":"open"},{"type":"string","const":"closed"},{"type":["null"]}]},
+			"filter":{"anyOf":[{"type":"string","const":"all"},{"type":"string","pattern":"^id-"}]}
+		}}`, `"parameters":{"type":"OBJECT","properties":{
+			"state":{"type":"STRING","enum":["open","closed"],"nullable":true},
+			"filter":{"anyOf":[{"type":"STRING","enum":["all"]},{"type":"STRING","pattern":"^id-"}]}
+		}}`},
+		{"typed arrays", false, `{"properties":{
+			"matrix":{"items":{"type":"List[str]","items":{"type":"string"}}},
+			"ids":{"type":"string","items":{"type":"integer"}},
+			"empty":{"type":"array","items":[]},
+			"choice":{"type":["unknown","number","null"]}
+		}}`, `"parameters":{"type":"OBJECT","properties":{
+			"matrix":{"type":"ARRAY","items":{"type":"ARRAY","items":{"type":"STRING"}}},
+			"ids":{"type":"ARRAY","items":{"type":"INTEGER"}},
+			"empty":{"type":"ARRAY","items":{"type":"STRING"}},
+			"choice":{"type":"NUMBER","nullable":true}
+		}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &dto.OpenAIResponsesRequest{
+				Model: "gemini-test",
+				Input: mustRawMessage(t, "hello"),
+				Tools: json.RawMessage(`[{"type":"function","name":"lookup","parameters":` + tc.input + `}]`),
+			}
+			info := &convmeta.Values{Options: &convmeta.Options{Gemini: convmeta.GeminiOptions{
+				SupportsJSONSchema: func(string) bool { return tc.jsonSchema },
+			}}}
+			result, err := ConvertRequest(t.Context(), info, types.RelayFormatGemini, req)
+			require.NoError(t, err)
+			out, ok := result.Value.(*dto.GeminiChatRequest)
+			require.True(t, ok)
+			assert.JSONEq(t, `[{"functionDeclarations":[{"name":"lookup",`+tc.want+`}]}]`, string(out.Tools))
+		})
+	}
+}
+
 func TestConvertRequestResponsesToGeminiUsesDirectConverter(t *testing.T) {
 	info := &convmeta.Values{
 		Options:             &convmeta.Options{Gemini: convmeta.GeminiOptions{FunctionCallThoughtSignatureEnabled: true}},
