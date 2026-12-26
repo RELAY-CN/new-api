@@ -251,7 +251,7 @@ func TestLogCleanupModes(t *testing.T) {
 		claimed, ok, err := model.ClaimSystemTask(task.ID, task.Type, "runner", common.GetTimestamp()+60)
 		require.NoError(t, err)
 		require.True(t, ok)
-		runWithLeaseHeartbeat(claimed, "runner", func(ctx context.Context) {
+		runWithLeaseHeartbeat(context.Background(), claimed, "runner", func(ctx context.Context) {
 			runLogCleanupTask(ctx, claimed, "runner")
 		})
 		finished, err := model.GetSystemTaskByTaskID(task.TaskID)

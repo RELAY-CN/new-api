@@ -7,6 +7,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/relaykit/match"
 	"github.com/QuantumNous/new-api/setting/config"
 )
 
@@ -107,12 +108,6 @@ func CanAliasOpenAIModel(name string) bool {
 }
 
 const thinkingBlacklistRegexPrefix = "re:"
-
-type thinkingBlacklistCompiled struct {
-	source  string
-	exact   []string
-	regexes []*regexp.Regexp
-}
 
 var (
 	thinkingBlacklistMu     sync.RWMutex

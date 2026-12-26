@@ -451,28 +451,10 @@ func PostConsumeQuota(relayInfo *relaycommon.RelayInfo, quota int, preConsumedQu
 		if err := model.PostConsumeSubscriptionQuota(relayInfo.SubscriptionId, int64(quota), token); err != nil {
 			return err
 		}
-	} else {
-		// Wallet
-		if quota > 0 {
-			err = model.DecreaseUserQuota(relayInfo.UserId, quota, false)
-		} else {
-			err = model.IncreaseUserQuota(relayInfo.UserId, -quota, false)
-		}
-		if err != nil {
-			return result, err
-		}
+		relayInfo.SubscriptionPostDelta += int64(quota)
+	} else if err := model.SettleWalletQuota(relayInfo.UserId, quota, token); err != nil {
+		return err
 	}
-	result.FundingApplied = true
-
-	if quota > 0 {
-		err = model.DecreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, quota)
-	} else {
-		err = model.IncreaseTokenQuota(relayInfo.TokenId, relayInfo.TokenKey, -quota)
-	}
-	if err != nil {
-		return result, err
-	}
-	result.TokenApplied = true
 
 	if sendEmail && quota+preConsumedQuota != 0 {
 		checkAndSendQuotaNotify(relayInfo)

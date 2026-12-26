@@ -132,6 +132,7 @@ type RelayInfo struct {
 	//SendLastReasoningResponse bool
 	IsStream               bool
 	IsGeminiBatchEmbedding bool
+	IsPlayground           bool
 	UsePrice               bool
 	RelayMode              int
 	OriginModelName        string
@@ -617,6 +618,16 @@ func GenRelayInfoGemini(c *gin.Context, request dto.Request) *RelayInfo {
 	info.ShouldIncludeUsage = false
 
 	return info
+}
+
+// IsNativeGeminiEmbedding 按已解析的请求类型识别向量操作，避免模型名中的 embed 误命中。
+func (info *RelayInfo) IsNativeGeminiEmbedding() bool {
+	switch info.Request.(type) {
+	case *dto.GeminiEmbeddingRequest, *dto.GeminiBatchEmbeddingRequest:
+		return true
+	default:
+		return false
+	}
 }
 
 // IsChatToImage 表示下游仍按 Chat Completions 接收图片，上游使用 Images JSON。

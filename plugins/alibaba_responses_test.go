@@ -1424,13 +1424,13 @@ func TestAlibabaNativeRequestsGoAsSent(t *testing.T) {
 			wantFacts: map[string]any{"seconds": float64(5), "resolution": "1080P"}, wantVideoBody: true,
 		},
 		{
-			name: "a mapped Qwen image ID keeps the native service", path: "/ali/api/v1/services/aigc/multimodal-generation/generation", decoder: "createImageTask",
+			name: "a mapped Qwen image ID keeps the native service", path: "/ali/api/v1/services/aigc/multimodal-generation/generation", decoder: "createGenerationTask",
 			body: map[string]any{"model": "qwen-image-3.0", "input": messages, "parameters": map[string]any{"n": 2, "size": "1024*1024"}}, upstream: "qwen/qwen-image-3.0",
 			wantURL: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", wantHeaders: map[string]any{}, wantType: "json",
 			wantFacts: map[string]any{"image_count": float64(2), "output_image_type": "qima_output_1k", "input_image_count": float64(0)},
 		},
 		{
-			name: "interleaved output without X-DashScope-Sse", path: "/api/v1/services/aigc/multimodal-generation/generation", decoder: "createImageTask",
+			name: "interleaved output without X-DashScope-Sse", path: "/api/v1/services/aigc/multimodal-generation/generation", decoder: "createGenerationTask",
 			body:    map[string]any{"model": "wan2.6-image", "input": messages, "parameters": map[string]any{"enable_interleave": true, "max_images": 3}},
 			wantURL: "https://dashscope.aliyuncs.com/api/v1/services/aigc/multimodal-generation/generation", wantHeaders: map[string]any{},
 			wantType: "json", wantFacts: map[string]any{"image_count": float64(3)},

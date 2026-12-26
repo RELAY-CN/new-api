@@ -84,6 +84,12 @@ func main() {
 	}()
 
 	host := os.Getenv("HOST")
+	shutdown := accountingShutdown{
+		stopTasks:   service.StopSystemTaskRunner,
+		waitEmails:  controller.WaitForAccountEmails,
+		waitRefunds: service.WaitBillingRefunds,
+	}
+	var stopDashboard func(context.Context) error
 	if !model.ChannelIDMaintenanceMode() {
 		if common.RedisEnabled {
 			// for compatibility with old versions
@@ -160,7 +166,7 @@ func main() {
 		go authz.StartPolicySync(common.SyncFrequency)
 
 		// 数据看板
-		go model.UpdateQuotaData()
+		stopDashboard = model.StartQuotaDataUpdater()
 
 		// CHANNEL_UPDATE_FREQUENCY schedules the update of all balances, a system
 		// task registered below.
@@ -203,10 +209,9 @@ func main() {
 		controller.RegisterScheduledSystemTasks()
 		service.StartSystemTaskRunner()
 
-		if os.Getenv("BATCH_UPDATE_ENABLED") == "true" {
-			common.BatchUpdateEnabled = true
+		if common.BatchUpdateEnabled {
 			common.SysLog(common.LogText("batch update enabled with interval %ss", strconv.Itoa(common.BatchUpdateInterval)))
-			model.InitBatchUpdater()
+			shutdown.flush = model.InitBatchUpdater()
 		}
 
 		if os.Getenv("ENABLE_PPROF") == "true" {
@@ -324,11 +329,13 @@ func main() {
 	// 30s for batch accounting and 5s for dashboard statistics.
 	err = shutdownAccounting(shutdown, 15*time.Second, 5*time.Second, 30*time.Second)
 	// Leave room for database cleanup within the 3m compose grace period.
-	dashboard, cancelDashboard := context.WithTimeout(context.Background(), 5*time.Second)
-	if saveErr := stopDashboard(dashboard); saveErr != nil {
-		common.SysError(common.LogText("dashboard shutdown incomplete, recent statistics may be missing: %v", saveErr))
+	if stopDashboard != nil {
+		dashboard, cancelDashboard := context.WithTimeout(context.Background(), 5*time.Second)
+		if saveErr := stopDashboard(dashboard); saveErr != nil {
+			common.SysError(common.LogText("dashboard shutdown incomplete, recent statistics may be missing: %v", saveErr))
+		}
+		cancelDashboard()
 	}
-	cancelDashboard()
 	if err != nil {
 		common.SysError(common.LogText("server exited with incomplete accounting drain: %v", err))
 	} else {

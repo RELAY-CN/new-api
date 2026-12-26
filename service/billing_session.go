@@ -67,14 +67,6 @@ type BillingSession struct {
 	mu               sync.Mutex
 }
 
-// fundingSettlementError 区分资金拒绝与资金已提交后令牌调整失败。
-type fundingSettlementError struct {
-	error
-	reserved int
-}
-
-func (e *fundingSettlementError) Unwrap() error { return e.error }
-
 // Settle 根据实际消耗额度进行结算。
 // 事务回滚后可重试相同的差额。已交付的请求不能再按失败请求退款。
 func (s *BillingSession) Settle(actualQuota int) error {
@@ -100,26 +92,13 @@ func (s *BillingSession) Settle(actualQuota int) error {
 		s.settled = true
 		return nil
 	}
-	// 1) 调整资金来源（仅在尚未提交时执行，防止重复调用）
-	if !s.fundingSettled {
-		if err := s.funding.Settle(delta); err != nil {
-			return &fundingSettlementError{error: err, reserved: s.preConsumedQuota}
+	s.settlementDelta = delta
+	if err := s.funding.Settle(delta, settlementToken(s.relayInfo)); err != nil {
+		if errors.Is(err, model.ErrSettlementCommitUnknown) {
+			s.commitErr = err
 		}
 		return err
 	}
-	// 2) 调整令牌额度
-	var tokenErr error
-	if delta > 0 {
-		tokenErr = model.DecreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, delta)
-	} else {
-		tokenErr = model.IncreaseTokenQuota(s.relayInfo.TokenId, s.relayInfo.TokenKey, -delta)
-	}
-	if tokenErr != nil {
-		// 资金来源已提交，令牌调整失败只能记录日志；标记 settled 防止 Refund 误退资金
-		common.SysLog(common.LogText("error adjusting token quota after funding settled (userId=%d, tokenId=%d, delta=%d): %s",
-			s.relayInfo.UserId, s.relayInfo.TokenId, delta, tokenErr.Error()))
-	}
-	// 3) 更新 relayInfo 上的订阅 PostDelta（用于日志），按实际生效的差额计
 	if sub, ok := s.funding.(*SubscriptionFunding); ok {
 		s.relayInfo.SubscriptionPostDelta += sub.settledDelta
 	}

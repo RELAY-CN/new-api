@@ -338,7 +338,9 @@ func PrepareTaskPluginRoute() gin.HandlerFunc {
 			// let an arbitrary candidate choose the client's status.
 			if collectQuery {
 				c.Abort()
-				writeTaskPluginError(c, sanitizedTaskPluginError(http.StatusNotFound, ""))
+				taskErr := sanitizedTaskPluginError(http.StatusNotFound, "")
+				taskErr.Message = types.ErrorMessage(taskErr.Message, false)
+				writeTaskPluginError(c, taskErr)
 				return
 			}
 			if len(accepted) == 0 {
@@ -1754,7 +1756,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 		sanitized.Code, sanitized.Message, sanitized.Retryable = taskErr.Code, common.PublicErrorText(taskErr.Message), false
 	}
 	sanitized.Message = types.ErrorMessage(sanitized.Message, taskErr.UpstreamError)
-	requestID := c.GetString(common.RequestIdKey)
+	sanitized.RequestID = c.GetString(common.RequestIdKey)
 	hasRenderer, err := pinned.Plugin.Engine.HasCallablePath(c.Request.Context(), "native", "error")
 	requestValue, hasRequest := c.Get(pluginruntime.ContextKeyRouteRequest)
 	requestContext, requestOK := requestValue.(pluginruntime.RouteRequestContext)
@@ -1790,15 +1792,7 @@ func RespondTaskPluginError(c *gin.Context, taskErr *dto.TaskError) bool {
 			sanitized.HTTPStatus,
 			sanitized.Code),
 	)
-	message := sanitized.Message
-	if requestID != "" {
-		message = common.MessageWithRequestId(message, requestID)
-	}
-	c.JSON(sanitized.HTTPStatus, &dto.TaskError{
-		Code:       sanitized.Code,
-		Message:    message,
-		StatusCode: sanitized.HTTPStatus,
-	})
+	writeTaskPluginError(c, sanitized)
 	return true
 }
 
@@ -1812,13 +1806,14 @@ func abortTaskPluginRouteErrorDetail(c *gin.Context, status int, detail string) 
 	if RespondTaskPluginError(c, &dto.TaskError{Code: taskErr.Code, Message: detail, StatusCode: taskErr.HTTPStatus}) {
 		return
 	}
-	message := types.ErrorMessage(taskErr.Message, false)
-	if requestID := c.GetString(common.RequestIdKey); requestID != "" {
-		message = common.MessageWithRequestId(message, requestID)
-	}
+	taskErr.Message = types.ErrorMessage(taskErr.Message, false)
+	writeTaskPluginError(c, taskErr)
+}
+
+func writeTaskPluginError(c *gin.Context, taskErr dto.TaskPluginError) {
 	c.JSON(taskErr.HTTPStatus, &dto.TaskError{
 		Code:       taskErr.Code,
-		Message:    message,
+		Message:    common.MessageWithRequestId(taskErr.Message, c.GetString(common.RequestIdKey)),
 		StatusCode: taskErr.HTTPStatus,
 	})
 }

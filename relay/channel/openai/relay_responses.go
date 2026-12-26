@@ -82,10 +82,9 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if streamResponse.Response != nil {
 			data = string(rewriteSGLangResponsesCreatedAt(info, []byte(data), "response.created_at", streamResponse.Response.CreatedAt))
 		}
-		accumulator.Observe(&streamResponse, common.StringToByteSlice(data))
 		if thinking != nil {
 			var err error
-			data, err = thinking.responses(data, &streamResponse)
+			data, err = thinking.responses(data, streamResponse)
 			if err != nil {
 				sr.Stop(err)
 				return
@@ -94,13 +93,13 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		if raw := common.StringToByteSlice(data); service.IsErrorEvent(streamResponse.Type, raw) {
 			data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
 		}
-		if err := helper.ResponseChunkData(c, streamResponse, data); err != nil {
+		if err := helper.ResponseChunkData(c, *streamResponse, data); err != nil {
 			sr.Stop(err)
 			return
 		}
 		switch streamResponse.Type {
-		case "response.failed":
-			// 失败终帧已送达，保留失败状态并立即释放仍在等待 EOF 的上游。
+		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+			// 业务结果已由累计器记录，终帧送达后无需等待上游关闭连接。
 			sr.Done()
 		case "response.completed", "response.done":
 			if streamResponse.Response != nil && info.StreamStatus.ResponseOutcome() == string(relaycommon.ResponseOutcomeCompleted) {

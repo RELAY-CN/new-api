@@ -124,21 +124,15 @@ func modelUpdateSettings(raw string) string {
 }
 
 func channelsForReader(c *gin.Context, channels []*model.Channel) []channelResponse {
+	if err := service.PopulateChannelConcurrency(c.Request.Context(), channels); err != nil {
+		common.SysError(common.LogText("failed to read channel concurrency: %v", err))
+	}
 	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 	views := make([]channelResponse, 0, len(channels))
 	for _, ch := range channels {
 		views = append(views, channelForReader(ch, sensitive))
 	}
 	return views
-}
-
-func prepareChannelList(c *gin.Context, channels []*model.Channel) {
-	if err := service.PopulateChannelConcurrency(c.Request.Context(), channels); err != nil {
-		common.SysError(common.LogText("failed to read channel concurrency: %v", err))
-	}
-	for _, channel := range channels {
-		clearChannelInfo(channel)
-	}
 }
 
 func channelIDsFromChannels(channels []*model.Channel) []int {
@@ -351,8 +345,6 @@ func GetAllChannels(c *gin.Context) {
 		}
 	}
 
-	prepareChannelList(c, channelData)
-
 	countQuery := buildChannelListQuery(groupFilter, statusFilter, -1)
 	var results []struct {
 		Type  int64
@@ -533,8 +525,6 @@ func SearchChannels(c *gin.Context) {
 	endIdx := min(startIdx+pageSize, total)
 
 	pagedData := channelData[startIdx:endIdx]
-
-	prepareChannelList(c, pagedData)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -1352,8 +1342,8 @@ func UpdateChannel(c *gin.Context) {
 	channel.ChannelInfo = originChannel.ChannelInfo
 
 	// 批量编辑沿用单条密钥管理的操作权限和敏感写权限。
-	if (channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)) ||
+	sensitive := authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
+	if (channelHasSensitiveChanges(&channel, originChannel, requestData) && !sensitive) ||
 		(len(channel.MultiKeyMetadata) > 0 && !authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelOperate)) {
 		common.ApiErrorT(c, "Unauthorized, insufficient privileges")
 		return

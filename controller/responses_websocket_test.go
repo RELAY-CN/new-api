@@ -1250,7 +1250,8 @@ func TestGeminiEmptyFailureBilling(t *testing.T) {
 			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota})
 			assert.Equal(t, http.StatusOK, recorder.Code)
 			if tc.format == types.RelayFormatGemini {
-				assert.Equal(t, "data: "+strings.Join(events, "\n\ndata: ")+"\n\n", body)
+				want := "data: " + strings.Join(events, "\n\ndata: ") + "\n\n"
+				assert.Equal(t, strings.Replace(want, `"message":"Overloaded"`, `"message":"[上游] Overloaded"`, 1), body)
 			} else {
 				assert.NotContains(t, body, "empty_response")
 				assert.NotContains(t, body, "response.failed")
@@ -1390,7 +1391,8 @@ func TestNonStreamEmptyFailureBilling(t *testing.T) {
 			}
 			if tc.upstream == responses && tc.client == types.RelayFormatOpenAIResponses ||
 				tc.upstream == chat || tc.upstream == claude || tc.client == types.RelayFormatGemini {
-				assert.JSONEq(t, tc.body, recorder.Body.String())
+				want := strings.Replace(tc.body, `"message":"failed"`, `"message":"[上游] failed"`, 1)
+				assert.JSONEq(t, want, recorder.Body.String())
 			}
 			var log model.Log
 			require.NoError(t, model.LOG_DB.Where("token_id = ?", fixture.token.Id).Take(&log).Error)

@@ -305,7 +305,7 @@ func CountClaudeTokens(c *gin.Context) {
 		c.JSON(statusCode, gin.H{
 			"type": "error",
 			"error": gin.H{
-				"type":    "api_error",
+				"type":    errType,
 				"message": types.ErrorMessage(common.MessageWithRequestId(common.PublicError(err).Error(), c.GetString(common.RequestIdKey)), false),
 			},
 		})

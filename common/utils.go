@@ -283,6 +283,9 @@ func Max(a int, b int) int {
 }
 
 func MessageWithRequestId(message string, id string) string {
+	if id == "" {
+		return PublicErrorText(message)
+	}
 	return fmt.Sprintf("%s (request id: %s)", PublicErrorText(message), id)
 }
 

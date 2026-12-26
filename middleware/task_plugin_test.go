@@ -1413,9 +1413,9 @@ func TestRespondTaskPluginErrorUsesOnlyCurrentRouteAndAttempt(t *testing.T) {
 		upstream *dto.TaskUpstreamError
 		want     string
 	}{
-		{jsplugin.RouteUpstreamErrorStructured, &dto.TaskUpstreamError{Status: 400, Code: int32(0)}, `{"message":"Invalid request","upstream":{"status":400,"code":0}}`},
-		{"", &dto.TaskUpstreamError{Status: 400}, `{"message":"Invalid request","upstream":null}`},
-		{jsplugin.RouteUpstreamErrorStructured, nil, `{"message":"Invalid request","upstream":null}`},
+		{jsplugin.RouteUpstreamErrorStructured, &dto.TaskUpstreamError{Status: 400, Code: int32(0)}, `{"message":"[NEW-API] Invalid request","upstream":{"status":400,"code":0}}`},
+		{"", &dto.TaskUpstreamError{Status: 400}, `{"message":"[NEW-API] Invalid request","upstream":null}`},
+		{jsplugin.RouteUpstreamErrorStructured, nil, `{"message":"[NEW-API] Invalid request","upstream":null}`},
 	} {
 		route.UpstreamError = tc.mode
 		recorder.Body.Reset()
@@ -1756,7 +1756,7 @@ export function spin() { while (true) {} }
 				}
 				assert.True(t, c.IsAborted())
 				assert.Equal(t, tc.status, recorder.Code)
-				assert.JSONEq(t, `{"error":{"message":"Host error (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
+				assert.JSONEq(t, `{"error":{"message":"[NEW-API] Host error (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
 			})
 		}
 	})
@@ -1791,7 +1791,7 @@ export function spin() { while (true) {} }
 				assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 				assert.Empty(t, recorder.Header().Get("Location"))
 				assert.Empty(t, recorder.Header().Get("Retry-After"))
-				assert.JSONEq(t, `{"error":{"message":"Invalid token (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
+				assert.JSONEq(t, `{"error":{"message":"[NEW-API] Invalid token (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
 				assert.NotContains(t, recorder.Body.String(), "secret hook exception")
 			})
 		}
@@ -1824,7 +1824,7 @@ export function spin() { while (true) {} }
 		assert.True(t, c.IsAborted())
 		assert.Equal(t, http.StatusUnauthorized, recorder.Code)
 		assert.Less(t, time.Since(started), 2*time.Second)
-		assert.JSONEq(t, `{"error":{"message":"Invalid token (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
+		assert.JSONEq(t, `{"error":{"message":"[NEW-API] Invalid token (request id: early-req)","type":"new_api_error","code":""}}`, recorder.Body.String())
 	})
 }
 
@@ -2361,11 +2361,16 @@ func setupTaskPluginRouteDB(t *testing.T) {
 	}
 	database, err := gorm.Open(driver, &gorm.Config{NamingStrategy: schema.NamingStrategy{TablePrefix: fmt.Sprintf("troute_%d_", time.Now().UnixNano())}})
 	require.NoError(t, err)
+	sqlDB, err := database.DB()
+	require.NoError(t, err)
+	if dialect == common.DatabaseTypeSQLite {
+		sqlDB.SetMaxOpenConns(1)
+	}
 	require.NoError(t, database.AutoMigrate(&model.Task{}, &model.User{}, &model.Option{}))
 	model.DB = database
 	common.SetMainDatabaseType(dialect)
 	t.Cleanup(func() {
-		_ = database.Migrator().DropTable(&model.Task{})
+		_ = database.Migrator().DropTable(&model.Task{}, &model.User{}, &model.Option{})
 		_ = sqlDB.Close()
 		model.DB = previousDB
 		common.SetMainDatabaseType(previousType)
@@ -2940,7 +2945,7 @@ func TestPrepareTaskPluginSharedDynamicQueryCollectsUnknownIDs(t *testing.T) {
 	different := sharedTaskPluginRouteRouter(t, alpha, other)
 	alphaOnly := sharedTaskPluginRouteRouter(t, plugin("share-alpha", true), plugin("share-beta", false))
 	neither := sharedTaskPluginRouteRouter(t, plugin("share-alpha", false), plugin("share-beta", false))
-	notFound := `{"code":"task_not_found","message":"Task not found","data":null}`
+	notFound := `{"code":"task_not_found","message":"[NEW-API] Task not found","data":null}`
 
 	for _, testCase := range []struct {
 		name, body, want string

@@ -94,7 +94,7 @@ func TestPurgeDatabaseLogsMatrix(t *testing.T) {
 			require.ErrorIs(t, PurgeDatabaseLogs(cancelled), context.Canceled)
 			require.NotEmpty(t, CacheQuotaData)
 			require.NoError(t, PurgeDatabaseLogs(t.Context()))
-			SaveQuotaDataCache()
+			saveQuotaDataCache(t.Context())
 			for _, table := range []string{"logs", "audit_logs"} {
 				var count int64
 				require.NoError(t, db.Table(table).Count(&count).Error)

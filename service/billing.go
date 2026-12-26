@@ -117,11 +117,15 @@ func settleUsageQuota(ctx *gin.Context, info *relaycommon.RelayInfo, usage *dto.
 			reserved = info.Billing.GetPreConsumedQuota()
 		}
 		unknown := errors.Is(err, model.ErrSettlementCommitUnknown)
-		admin = map[string]any{
-			"settlement_failure": map[string]any{
-				"expected_quota": quota, "pre_consumed_quota": reserved, "commit_unknown": unknown,
-			},
+		failure := map[string]any{
+			"expected_quota": quota, "pre_consumed_quota": reserved, "commit_unknown": unknown,
 		}
+		if info.SVGAuthor != nil {
+			// 保留 SVG 管理日志的原始诊断字段，公共日志只展示实际计费。
+			failure["attempted_quota"] = quota
+			failure["error"] = err.Error()
+		}
+		admin = map[string]any{"settlement_failure": failure}
 		if !unknown {
 			quota = reserved
 		}

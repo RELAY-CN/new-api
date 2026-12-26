@@ -549,8 +549,19 @@ func openTaskDialectDatabase(t *testing.T, models ...any) (*gorm.DB, common.Data
 	return db, dialect
 }
 
-func TestImmediateTaskSettlementDatabase(t *testing.T) {
-	db, dialect := openTaskDialectDatabase(t, &model.User{}, &model.Token{}, &model.Channel{}, &model.Task{}, &model.Log{})
+func setupTaskBillingDatabase(t *testing.T) *gorm.DB {
+	t.Helper()
+	db, dialect := openTaskDialectDatabase(
+		t,
+		&model.User{},
+		&model.Channel{},
+		&model.Task{},
+		&model.Log{},
+		&model.Token{},
+		&model.SubscriptionPlan{},
+		&model.UserSubscription{},
+		&model.SubscriptionPreConsumeRecord{},
+	)
 	oldDB, oldLogDB := model.DB, model.LOG_DB
 	oldMain, oldLog := common.MainDatabaseType(), common.LogDatabaseType()
 	oldRedis, oldMemory, oldBatch, oldConsume, oldExport := common.RedisEnabled, common.MemoryCacheEnabled, common.BatchUpdateEnabled, common.LogConsumeEnabled, common.DataExportEnabled
@@ -717,11 +728,11 @@ export function parseTaskResult(){return {status:"SUCCESS"};}
 		billingPref string
 		want        string
 	}{
-		{"final HTTP failure", 1, 400, "wallet_only", `{"by":"retry-beta","upstream":{"status":400,"code":2101,"retryAfter":"2"},"message":"Invalid request"}`},
-		{"retry switches to non-structured plugin", 2, 400, "wallet_only", `{"by":"retry-plain","upstream":null,"message":"{\"error\":{\"code\":2101,\"message\":\"last-private\"}}"}`},
-		{"local failure", 1, 0, "wallet_only", `{"by":"retry-beta","upstream":null,"message":"Task request failed"}`},
+		{"final HTTP failure", 1, 400, "wallet_only", `{"by":"retry-beta","upstream":{"status":400,"code":2101,"retryAfter":"2"},"message":"[上游] Invalid request"}`},
+		{"retry switches to non-structured plugin", 2, 400, "wallet_only", `{"by":"retry-plain","upstream":null,"message":"[上游] {\"error\":{\"code\":2101,\"message\":\"last-private\"}}"}`},
+		{"local failure", 1, 0, "wallet_only", `{"by":"retry-beta","upstream":null,"message":"[NEW-API] Task request failed"}`},
 		{"retry succeeds", 1, 200, "wallet_only", ""},
-		{"subscription final failure refunds", 1, 503, "subscription_only", `{"by":"retry-beta","upstream":{"status":503,"retryAfter":"2"},"message":"Task request failed"}`},
+		{"subscription final failure refunds", 1, 503, "subscription_only", `{"by":"retry-beta","upstream":{"status":503,"retryAfter":"2"},"message":"[上游] Task request failed"}`},
 		{"subscription retry succeeds and settles idempotently", 1, 200, "subscription_only", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

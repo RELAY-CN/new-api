@@ -369,6 +369,7 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 			err = writeStreamEvent(c, "response.failed", string(data))
 		}
 		if err != nil {
+			status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			status.RecordError(err.Error())
 		}
 		return

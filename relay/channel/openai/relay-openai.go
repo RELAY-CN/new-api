@@ -124,12 +124,10 @@ func OaiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Re
 	var usage = &dto.Usage{}
 	var lastStreamData string
 	var secondLastStreamData string // 保留倒数第二个stream data；部分兼容网关把完整usage放在倒数第二个事件
-	seenStreamToolCalls := make(map[string]struct{})
-	var streamFunctionCallNames []string
 	thinking := newGatewayThinking(info)
 	var rewriteErr error
 
-	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
+	scanChatStream(c, resp, info, func(data string, sr *helper.StreamResult) {
 		if lastStreamData != "" {
 			chunk := lastStreamData
 			if thinking != nil {
