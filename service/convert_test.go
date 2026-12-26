@@ -152,6 +152,38 @@ func TestRequestConverterFacadeInlinesGeminiImageWithDebugEnabled(t *testing.T) 
 	assert.Len(t, sources, 1)
 }
 
+func TestRequestConverterGeminiMarkdownImages(t *testing.T) {
+	const png = "![first](data:image/png;base64,iVBO)"
+	const prefix = "![web](https://example.org/logo.png) ![broken](data:image/png;base64, "
+	const examples = "arr![i]\n[link](data:text/plain,ok) ![sample](data:...) " +
+		"![svg](data:image/svg+xml;base64,PHN2Zz4=) ![bad](data:image/png;base64,YQ=A) " +
+		"\\" + png + " `" + png + "`\n```md\n" + png + "\n```\n"
+	request := &dto.GeneralOpenAIRequest{
+		Model: "gemini-test",
+		Messages: []dto.Message{
+			{Role: "user", Content: examples},
+			{Role: "assistant", Content: prefix + png + " between ![a `b`](data:IMAGE/JPG;BASE64,YQ==)\nDone."},
+			{Role: "user", Content: png + png},
+		},
+	}
+	result, err := ConvertRequest(nil, &relaycommon.RelayInfo{}, types.RelayFormatGemini, request)
+	require.NoError(t, err)
+	contents := result.Value.(*dto.GeminiChatRequest).Contents
+	require.Len(t, contents, 3)
+	assert.Equal(t, []dto.GeminiPart{{Text: examples}}, contents[0].Parts)
+	parts := contents[1].Parts
+	require.Len(t, parts, 5)
+	assert.Equal(t, prefix, parts[0].Text)
+	assert.Equal(t, &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBO"}, parts[1].InlineData)
+	assert.Equal(t, " between ", parts[2].Text)
+	assert.Equal(t, &dto.GeminiInlineData{MimeType: "image/jpeg", Data: "YQ=="}, parts[3].InlineData)
+	assert.Equal(t, "\nDone.", parts[4].Text)
+	require.Len(t, contents[2].Parts, 2)
+	for _, image := range contents[2].Parts {
+		assert.Equal(t, parts[1].InlineData, image.InlineData)
+	}
+}
+
 func ptrValue[T any](value T) *T {
 	return &value
 }
