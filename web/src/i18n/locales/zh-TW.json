@@ -1271,6 +1271,7 @@
     "Claude CLI Header Passthrough": "Claude CLI 請求頭透傳",
     "Claude Code Client Headers": "Claude Code 用戶端請求標頭",
     "Claude only": "僅 Claude",
+    "Claude prompt cache key": "Claude 提示詞快取鍵",
     "Clean": "無衝突",
     "Clean history logs": "清理歷史日誌",
     "Clean logs": "清理日誌",

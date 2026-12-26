@@ -1271,6 +1271,7 @@
     "Claude CLI Header Passthrough": "Claude CLI ヘッダーパススルー",
     "Claude Code Client Headers": "Claude Code クライアントヘッダー",
     "Claude only": "Claude のみ",
+    "Claude prompt cache key": "Claude プロンプトキャッシュキー",
     "Clean": "問題なし",
     "Clean history logs": "履歴ログをクリーンアップ",
     "Clean logs": "ログをクリア",

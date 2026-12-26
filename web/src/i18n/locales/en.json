@@ -1271,6 +1271,7 @@
     "Claude CLI Header Passthrough": "Claude CLI Header Passthrough",
     "Claude Code Client Headers": "Claude Code Client Headers",
     "Claude only": "Claude only",
+    "Claude prompt cache key": "Claude prompt cache key",
     "Clean": "Clean",
     "Clean history logs": "Clean history logs",
     "Clean logs": "Clean logs",
