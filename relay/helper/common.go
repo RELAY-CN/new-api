@@ -323,23 +323,31 @@ func Done(c *gin.Context) {
 // response stream status.
 func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
-	// 适配器在终帧送达后仍可能为退款返回错误，下游只能收到一个终帧。
-	if format == types.RelayFormatOpenAIResponses && status.ResponseOutcome() != "" {
-		return
-	}
 	if status == nil {
 		status = relaycommon.NewStreamStatus()
 		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, status)
 	}
+	// 适配器在终帧送达后仍可能为退款返回错误，下游只能收到一个终帧。
+	if format == types.RelayFormatOpenAIResponses && status.ResponseOutcome() != "" {
+		return
+	}
 	status.MarkFailed(string(apiError.GetErrorCode()), string(apiError.GetErrorType()), apiError.StatusCode)
+	StreamErrorEvent(c, format, apiError)
+	if format != types.RelayFormatClaude && format != types.RelayFormatGemini && format != types.RelayFormatOpenAIResponses {
+		Done(c)
+	}
+}
+
+// StreamErrorEvent writes only the error frame. The caller owns stream termination.
+func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	upstreamURLs := common.UpstreamAddresses(c)
+	clientErr := apiError.ClientOpenAIError(upstreamURLs...)
 	if format == types.RelayFormatClaude {
 		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ClientClaudeError(upstreamURLs...)})
 		return
 	}
 	if format == types.RelayFormatOpenAIResponses {
 		// 保活已提交 HTTP 200 时，首个业务事件必须能单独表达失败原因。
-		clientErr := apiError.ClientOpenAIError(upstreamURLs...)
 		code := clientErr.Type
 		if clientErr.Code != nil && clientErr.Code != "" {
 			code = fmt.Sprint(clientErr.Code)
@@ -365,8 +373,14 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 		}
 		return
 	}
-	_ = ObjectData(c, gin.H{"error": apiError.ClientOpenAIError(upstreamURLs...)})
-	Done(c)
+	if format == types.RelayFormatGemini {
+		_ = ObjectData(c, gin.H{"error": gin.H{
+			"code":    apiError.StatusCode,
+			"message": clientErr.Message,
+		}})
+		return
+	}
+	_ = ObjectData(c, gin.H{"error": clientErr})
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

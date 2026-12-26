@@ -99,12 +99,13 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	defer func() {
 		if newAPIError != nil {
 			service.RecordRequestPolicyTermination(c, newAPIError)
+			clientErr := newAPIError.ForClient()
 			upstreamURLs := common.UpstreamAddresses(c)
 			logger.LogError(c, common.LogText("relay error: %s", common.LocalLogPreview(newAPIError.ClientMessage(newAPIError.MaskSensitiveError(upstreamURLs...)))))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			clientErr.SetMessage(common.MessageWithRequestId(clientErr.Error(), requestId))
 			if relayFormat != types.RelayFormatOpenAIRealtime && c.Writer.Written() &&
 				strings.HasPrefix(c.Writer.Header().Get("Content-Type"), "text/event-stream") {
-				helper.StreamErrorData(c, relayFormat, newAPIError)
+				helper.StreamErrorData(c, relayFormat, clientErr)
 				return
 			}
 			if relayFormat != types.RelayFormatOpenAIRealtime {
@@ -112,15 +113,15 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ClientOpenAIError(upstreamURLs...))
+				helper.WssError(c, ws, clientErr.ClientOpenAIError(upstreamURLs...))
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
+				c.JSON(clientErr.StatusCode, gin.H{
 					"type":  "error",
-					"error": newAPIError.ClientClaudeError(upstreamURLs...),
+					"error": clientErr.ClientClaudeError(upstreamURLs...),
 				})
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ClientOpenAIError(upstreamURLs...),
+				c.JSON(clientErr.StatusCode, gin.H{
+					"error": clientErr.ClientOpenAIError(upstreamURLs...),
 				})
 			}
 		}
