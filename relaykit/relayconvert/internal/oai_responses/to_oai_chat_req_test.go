@@ -8,6 +8,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/samber/lo"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -86,6 +87,21 @@ func TestResponsesRequestToChatCompletionsRequestPreservesQwenThinkingBudget(t *
 			assert.True(t, value.Exists())
 			assert.Equal(t, tt.want, value.Int())
 		})
+	}
+}
+
+func TestInputAudioFileSourceMIMEType(t *testing.T) {
+	for _, tc := range []struct{ format, want string }{
+		{"wav", "audio/wav"},
+		{"audio/mpeg", "audio/mpeg"},
+		{" Audio/WAV ", "audio/wav"},
+		{"", ""},
+	} {
+		audio := map[string]any{"data": "YWJj", "format": tc.format}
+		chat := dto.MediaContent{Type: dto.ContentTypeInputAudio, InputAudio: audio}
+		part := map[string]any{"type": "input_audio", "input_audio": audio}
+		assert.Equal(t, tc.want, chat.ToFileSource().(*types.Base64Source).MimeType)
+		assert.Equal(t, tc.want, ContentPartToFileSource(part).(*types.Base64Source).MimeType)
 	}
 }
 
