@@ -22,6 +22,7 @@ import {
   CHANNEL_TYPE_SGLANG,
   CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
   CHANNEL_TYPE_ANTHROPIC_TO_OPENAI,
+  CHANNEL_TYPE_OPENCODE,
 } from '../constants'
 
 // ============================================================================
@@ -51,6 +52,12 @@ export interface ChannelTypeConfig {
  * Configuration for each channel type
  */
 export const CHANNEL_TYPE_CONFIGS: Record<number, ChannelTypeConfig> = {
+  [CHANNEL_TYPE_OPENCODE]: {
+    id: CHANNEL_TYPE_OPENCODE,
+    name: CHANNEL_TYPES[CHANNEL_TYPE_OPENCODE],
+    icon: 'OpenCode',
+    hints: { key: 'OpenCode API Key' },
+  },
   [CHANNEL_TYPE_OPENAI_TO_ANTHROPIC]: {
     id: CHANNEL_TYPE_OPENAI_TO_ANTHROPIC,
     name: CHANNEL_TYPES[CHANNEL_TYPE_OPENAI_TO_ANTHROPIC],
