@@ -669,6 +669,7 @@ func TestGeminiStreamErrorUsesGoogleRPCStatus(t *testing.T) {
 		{http.StatusBadGateway, "UNAVAILABLE"},
 		{http.StatusServiceUnavailable, "UNAVAILABLE"},
 		{http.StatusGatewayTimeout, "DEADLINE_EXCEEDED"},
+		{524, "DEADLINE_EXCEEDED"},
 		{529, "UNAVAILABLE"},
 		{418, "UNKNOWN"},
 	} {

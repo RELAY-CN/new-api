@@ -419,7 +419,7 @@ func geminiRPCStatus(code int) string {
 		return "PERMISSION_DENIED"
 	case http.StatusNotFound:
 		return "NOT_FOUND"
-	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout, 524: // Cloudflare 等待源站响应超时。
 		return "DEADLINE_EXCEEDED"
 	case http.StatusConflict:
 		return "ABORTED"
