@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -123,7 +124,16 @@ func (b *StreamWriteBudget) Deadline(now time.Time, n int) time.Time {
 // recorders) are silently ignored.
 type streamResponseWriter struct {
 	gin.ResponseWriter
-	budget StreamWriteBudget
+	budget    StreamWriteBudget
+	pingMu    sync.Mutex
+	pingBytes int
+}
+
+// OnlyKeepAliveWritten 只有成功刷出的心跳才能跨重试保留。
+func (w *streamResponseWriter) OnlyKeepAliveWritten() bool {
+	w.pingMu.Lock()
+	defer w.pingMu.Unlock()
+	return w.pingBytes > 0 && w.ResponseWriter.Size() == w.pingBytes
 }
 
 func (w *streamResponseWriter) Write(p []byte) (int, error) {
@@ -157,23 +167,46 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
 	}
 }
 
+func isAgentStream(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if !info.IsStream || !isAgentStreamClient(c) {
+		return false
+	}
+	return (info.RelayFormat == types.RelayFormatOpenAIResponses && c.Request.URL.Path == "/v1/responses") ||
+		(info.RelayFormat == types.RelayFormatClaude && c.Request.URL.Path == "/v1/messages") ||
+		(info.RelayFormat == types.RelayFormatGemini && ((info.ChannelMeta != nil && info.OpenAICompatibility) || isGoogleGeminiSDKClient(c)))
+}
+
+// StreamIdleTimeout 只计算上游静默时间，下游心跳不能延长等待。
+func StreamIdleTimeout(c *gin.Context, info *relaycommon.RelayInfo) time.Duration {
+	seconds := constant.StreamingTimeout
+	if seconds <= 0 {
+		seconds = constant.DefaultStreamingTimeout
+	}
+	// 对齐 Magpie 长思考等待窗口。显式配置的超时即使与普通默认值相同也优先。
+	if seconds == constant.DefaultStreamingTimeout && os.Getenv("STREAMING_TIMEOUT") == "" && isAgentStream(c, info) {
+		return 30 * time.Minute
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 // StreamPingInterval 统一等待响应头和读取流时的保活间隔，零表示关闭。
 func StreamPingInterval(c *gin.Context, info *relaycommon.RelayInfo) time.Duration {
-	if info.DisablePing || info.ClientWs != nil {
+	if info.DisablePing || info.ClientWs != nil || (info.RelayFormat == types.RelayFormatGemini && isGoogleGeminiSDKClient(c)) {
 		return 0
 	}
 	settings := operation_setting.GetGeneralSetting()
+	var interval time.Duration
 	if settings.PingIntervalEnabled {
-		if settings.PingIntervalSeconds > 0 {
-			return time.Duration(settings.PingIntervalSeconds) * time.Second
+		interval = time.Duration(settings.PingIntervalSeconds) * time.Second
+		if interval <= 0 {
+			interval = DefaultPingInterval
 		}
+	}
+	// 代理链路需要在下游空闲超时前收到事件，保留管理员设置的更短间隔。
+	if (interval == 0 || interval > DefaultPingInterval) && isAgentStream(c, info) {
 		return DefaultPingInterval
 	}
-	// 即使未开启通用注释心跳，长时间推理也需要维持客户端的事件流。
-	if info.IsStream && info.RelayFormat == types.RelayFormatOpenAIResponses && responsesAgent(c) {
-		return DefaultPingInterval
-	}
-	return 0
+	return interval
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {
@@ -191,8 +224,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	// Finish the request keepalive before changing headers. The scanner owns
 	// subsequent ping and data writes through its shared write mutex.
+	var lastPing time.Time
 	if writer := keepAliveWriter(c); writer != nil {
 		writer.stop()
+		lastPing = writer.lastPing
 	}
 
 	// 无条件新建 StreamStatus
@@ -206,13 +241,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	ctx, cancel := context.WithCancel(context.Background())
 
-	streamingTimeout := time.Duration(constant.StreamingTimeout) * time.Second
+	streamingTimeout := StreamIdleTimeout(c, info)
 
 	var (
 		stopChan    = make(chan bool, 3) // 增加缓冲区避免阻塞
 		scanner     = NewStreamScanner(resp.Body)
 		ticker      = time.NewTicker(streamingTimeout)
-		pingTicker  *time.Ticker
+		pingTimer   *time.Timer
 		writeMutex  sync.Mutex     // Mutex to protect concurrent writes
 		wg          sync.WaitGroup // 用于等待所有 goroutine 退出
 		cleanupOnce sync.Once
@@ -227,7 +262,12 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 	pingInterval := StreamPingInterval(c, info)
 	if pingInterval > 0 {
-		pingTicker = time.NewTicker(pingInterval)
+		// 响应头到达时沿用原来的心跳期限，重新计时会让静默期接近两个间隔。
+		delay := pingInterval
+		if !lastPing.IsZero() {
+			delay -= time.Since(lastPing)
+		}
+		pingTimer = time.NewTimer(delay)
 	}
 
 	logger.LogDebug(c, "relay timeout seconds: %d", common.RelayTimeout)
@@ -245,11 +285,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 			}
 
 			ticker.Stop()
-			if pingTicker != nil {
-				pingTicker.Stop()
-			}
-
 			wg.Wait()
+			if pingTimer != nil {
+				pingTimer.Stop()
+			}
 		})
 	}
 	// Ensure gin.Context is not returned to Gin's pool while any stream goroutine can still use it.
@@ -262,7 +301,7 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 	ctx = context.WithValue(ctx, "stop_chan", stopChan)
 
 	// Handle ping data sending with improved error handling
-	if pingTicker != nil {
+	if pingTimer != nil {
 		wg.Add(1)
 		gopool.Go(func() {
 			defer func() {
@@ -275,14 +314,10 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 				wg.Done()
 			}()
 
-			// 添加超时保护，防止 goroutine 无限运行
-			maxPingDuration := 30 * time.Minute // 最大 ping 持续时间
-			pingTimeout := time.NewTimer(maxPingDuration)
-			defer pingTimeout.Stop()
-
+			// 心跳和流共用生命周期，长会话中途停止心跳会导致下游先超时。
 			for {
 				select {
-				case <-pingTicker.C:
+				case <-pingTimer.C:
 					var err error
 					func() {
 						writeMutex.Lock()
@@ -300,15 +335,13 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 						info.StreamStatus.SetEndReason(relaycommon.StreamEndReasonPingFail, err)
 						return
 					}
+					pingTimer.Reset(pingInterval)
 				case <-ctx.Done():
 					return
 				case <-stopChan:
 					return
 				case <-c.Request.Context().Done():
 					// 监听客户端断开连接
-					return
-				case <-pingTimeout.C:
-					logger.LogError(c, common.LogText("ping goroutine max duration reached"))
 					return
 				}
 			}
@@ -370,14 +403,14 @@ func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon
 
 			data, hasDataPrefix := strings.CutPrefix(data, "data:")
 			data = strings.TrimSpace(data)
-			// 多层网关之间的保活不计入首包、用量或上游有效活动。
-			if info.RelayFormat == types.RelayFormatOpenAIResponses && hasDataPrefix &&
-				strings.Contains(data, `"ping"`) && ojson.Get(data, "type").Str == "ping" {
-				continue
-			}
 			// Responses 排队时上游可能只发送 SSE 注释或空行，不能无限续占并发名额。
 			if info.RelayFormat != types.RelayFormatOpenAIResponses || (hasDataPrefix && data != "") {
 				ticker.Reset(streamingTimeout)
+			}
+			// 上游 ping 证明连接仍然活跃，可续期空闲计时，但不占用首包时间或事件计数。
+			if info.RelayFormat == types.RelayFormatOpenAIResponses && hasDataPrefix &&
+				strings.Contains(data, `"ping"`) && ojson.Get(data, "type").Str == "ping" {
+				continue
 			}
 			if !hasDataPrefix && data != "[DONE]" {
 				field, _, _ := strings.Cut(data, ":")

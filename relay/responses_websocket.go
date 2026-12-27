@@ -465,10 +465,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	common.SetContextKey(c, appconstant.ContextKeyResponseStreamStatus, info.StreamStatus)
-	timeout := time.Duration(appconstant.StreamingTimeout) * time.Second
-	if timeout <= 0 {
-		timeout = 300 * time.Second
-	}
+	timeout := helper.StreamIdleTimeout(c, info)
 	idle := time.NewTimer(timeout)
 	defer idle.Stop()
 	accepted := false

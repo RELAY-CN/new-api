@@ -581,12 +581,196 @@ func TestResponsesKeepAliveBeforeUpstreamHeaders(t *testing.T) {
 		body := recorder.Body.String()
 		assert.Equal(t, 1, strings.Count(body, "event: response.failed\n"))
 		assert.Contains(t, body, `"code":"permission_error"`)
+		assert.Contains(t, body, `"status":403`)
 		assert.Contains(t, body, "Image generation is not enabled for this group")
 		assert.NotContains(t, body, "[DONE]")
 	})
 }
 
-func TestResponsesHeartbeatDoesNotExtendStreamTimeout(t *testing.T) {
+func TestAgentHeartbeatKeepsShorterInterval(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	enabled, seconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = enabled, seconds })
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 60
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+	info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses}
+	assert.Equal(t, time.Minute, StreamPingInterval(c, info))
+	c.Request.Header.Set("User-Agent", "codex_exec/0.180.0")
+	assert.Less(t, StreamPingInterval(c, info), streamWriteTimeout)
+	settings.PingIntervalSeconds = 2
+	assert.Equal(t, 2*time.Second, StreamPingInterval(c, info))
+}
+
+func TestGeminiCompatibilityKeepAliveForCodex(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	t.Cleanup(func() { settings.PingIntervalEnabled = previousEnabled })
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-5-gg:streamGenerateContent?alt=sse", nil)
+	info := &relaycommon.RelayInfo{
+		IsStream:    true,
+		RelayFormat: types.RelayFormatGemini,
+		ChannelMeta: &relaycommon.ChannelMeta{OpenAICompatibility: true},
+	}
+	assert.Zero(t, StreamPingInterval(c, info))
+	c.Request.Header.Set("User-Agent", "codex_exec/0.180.0")
+	require.Positive(t, StreamPingInterval(c, info))
+	SetEventStreamHeaders(c)
+	require.NoError(t, PingData(c))
+	assert.Equal(t, ": PING\n\n", recorder.Body.String())
+	apiErr := types.WithOpenAIError(types.OpenAIError{Type: "permission_error", Message: "denied"}, http.StatusForbidden)
+	StreamErrorData(c, info.RelayFormat, apiErr)
+	_, data, found := strings.Cut(recorder.Body.String(), "data: ")
+	require.True(t, found)
+	assert.JSONEq(t, `{"error":{"code":403,"message":"[上游] denied","status":"PERMISSION_DENIED"}}`, data)
+	info.OpenAICompatibility = false
+	assert.Zero(t, StreamPingInterval(c, info))
+}
+
+func TestGoogleGeminiSDKStreamSkipsCommentHeartbeat(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 60
+	t.Cleanup(func() { settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousSeconds })
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = constant.DefaultStreamingTimeout
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	t.Setenv("STREAMING_TIMEOUT", "")
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse", nil)
+	c.Request.Header.Set("User-Agent", "google-genai-sdk/1.71.0 gl-go/go1.28 cl/951519500")
+	info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatGemini}
+
+	assert.Equal(t, 30*time.Minute, StreamIdleTimeout(c, info))
+	assert.Zero(t, StreamPingInterval(c, info))
+}
+
+func TestGeminiStreamErrorUsesGoogleRPCStatus(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		want string
+	}{
+		{http.StatusRequestTimeout, "DEADLINE_EXCEEDED"},
+		{http.StatusBadRequest, "INVALID_ARGUMENT"},
+		{http.StatusUnauthorized, "UNAUTHENTICATED"},
+		{http.StatusForbidden, "PERMISSION_DENIED"},
+		{http.StatusNotFound, "NOT_FOUND"},
+		{http.StatusConflict, "ABORTED"},
+		{http.StatusRequestEntityTooLarge, "INVALID_ARGUMENT"},
+		{http.StatusUnprocessableEntity, "INVALID_ARGUMENT"},
+		{http.StatusTooManyRequests, "RESOURCE_EXHAUSTED"},
+		{499, "CANCELLED"},
+		{http.StatusInternalServerError, "INTERNAL"},
+		{http.StatusNotImplemented, "UNIMPLEMENTED"},
+		{http.StatusBadGateway, "UNAVAILABLE"},
+		{http.StatusServiceUnavailable, "UNAVAILABLE"},
+		{http.StatusGatewayTimeout, "DEADLINE_EXCEEDED"},
+		{529, "UNAVAILABLE"},
+		{418, "UNKNOWN"},
+	} {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1beta/models/gpt-5:streamGenerateContent?alt=sse", nil)
+		c.Request.Header.Set("User-Agent", "codex_exec/0.180.0")
+		apiErr := types.WithOpenAIError(types.OpenAIError{Type: "rate_limit_error", Message: "upstream failure"}, tc.code)
+		StreamErrorData(c, types.RelayFormatGemini, apiErr)
+		_, data, found := strings.Cut(recorder.Body.String(), "data: ")
+		require.True(t, found)
+		assert.JSONEq(t, fmt.Sprintf(`{"error":{"code":%d,"message":"[上游] upstream failure","status":"%s"}}`, tc.code, tc.want), strings.TrimSpace(data))
+	}
+}
+
+func TestStreamKeepAliveDeadlineSurvivesHeaderHandoff(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled := settings.PingIntervalEnabled
+	settings.PingIntervalEnabled = false
+	t.Cleanup(func() { settings.PingIntervalEnabled = previousEnabled })
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+		c.Request.Header.Set("User-Agent", "codex_exec/0.180.0")
+		info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses}
+		interval := StreamPingInterval(c, info)
+		stop := StartStreamKeepAlive(c, interval)
+		synctest.Wait()
+		// 首次心跳后，上游在下一次心跳前才返回响应头，正文仍然静默。
+		time.Sleep(2*interval - time.Second)
+		stop()
+		reader, writer := io.Pipe()
+		go StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, 2, strings.Count(recorder.Body.String(), "event: ping\n"))
+		assert.NoError(t, writer.Close())
+		synctest.Wait()
+	})
+}
+
+func TestClaudePermissionErrorAfterKeepAlive(t *testing.T) {
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	SetEventStreamHeaders(c)
+	require.NoError(t, PingData(c))
+	apiErr := types.WithOpenAIError(types.OpenAIError{Type: "permission_error", Message: "Image generation is not enabled for this group"}, http.StatusForbidden)
+	StreamErrorData(c, types.RelayFormatClaude, apiErr)
+	_, data, found := strings.Cut(recorder.Body.String(), "event: error\ndata: ")
+	require.True(t, found)
+	assert.JSONEq(t, `{"type":"error","error":{"type":"permission_error","status":403,"message":"[上游] Image generation is not enabled for this group"}}`, data)
+}
+
+func TestAgentStreamLongSilence(t *testing.T) {
+	previous := constant.StreamingTimeout
+	constant.StreamingTimeout = 300
+	t.Cleanup(func() { constant.StreamingTimeout = previous })
+	for _, tc := range []struct {
+		name, agent, timeout string
+		wantTimeout          bool
+	}{
+		{"codex", "codex_exec/0.180.0", "", false},
+		{"magpie", "magpie/1", "", false},
+		{"explicit timeout", "codex_exec/0.180.0", "300", true},
+		{"ordinary stream", "other", "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("STREAMING_TIMEOUT", tc.timeout)
+			synctest.Test(t, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+				c.Request.Header.Set("User-Agent", tc.agent)
+				info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAIResponses}
+				reader, writer := io.Pipe()
+				go StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
+				_, err := io.WriteString(writer, "data: {\"type\":\"response.created\"}\n\n")
+				require.NoError(t, err)
+				synctest.Wait()
+				time.Sleep(310 * time.Second)
+				synctest.Wait()
+				_, err = io.WriteString(writer, "data: [DONE]\n\n")
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				if tc.wantTimeout {
+					assert.ErrorIs(t, err, io.ErrClosedPipe)
+					assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+					return
+				}
+				require.NoError(t, err)
+				assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
+				assert.Greater(t, strings.Count(recorder.Body.String(), "event: ping\n"), 1)
+				assert.Equal(t, 1, info.ReceivedResponseCount)
+			})
+		})
+	}
+}
+
+func TestResponsesHeartbeatKeepsStreamAlive(t *testing.T) {
 	old := constant.StreamingTimeout
 	constant.StreamingTimeout = 1
 	defer func() { constant.StreamingTimeout = old }()
@@ -612,7 +796,7 @@ func TestResponsesHeartbeatDoesNotExtendStreamTimeout(t *testing.T) {
 		}
 	}()
 	StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
-	assert.Equal(t, relaycommon.StreamEndReasonTimeout, info.StreamStatus.EndReason)
+	assert.Equal(t, relaycommon.StreamEndReasonEOF, info.StreamStatus.EndReason)
 	assert.Zero(t, info.ReceivedResponseCount)
 }
 

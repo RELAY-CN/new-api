@@ -27,6 +27,7 @@ type streamKeepAliveWriter struct {
 	mutex       sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
+	lastPing    time.Time
 	pingContext *gin.Context
 }
 
@@ -108,7 +109,7 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 		interval = DefaultPingInterval
 	}
 	SetEventStreamHeaders(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
+	ctx, cancel := context.WithCancel(c.Request.Context())
 	pingContext := c.Copy()
 	// 心跳使用原 writer，业务写入才会触发交接。
 	pingContext.Writer = c.Writer
@@ -142,16 +143,18 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
 		}
 	}()
+	writer.lastPing = time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case tick := <-ticker.C:
 			if ctx.Err() != nil || writer.ping() != nil {
 				return
 			}
+			writer.lastPing = tick
 		}
 	}
 }
@@ -198,14 +201,12 @@ func requestContextDone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
 }
 
+const streamWriterKey = "event_stream_headers_set"
+
 func SetEventStreamHeaders(c *gin.Context) {
-	// 检查是否已经设置过头部
-	if _, exists := c.Get("event_stream_headers_set"); exists {
+	if _, exists := c.Get(streamWriterKey); exists {
 		return
 	}
-
-	// 设置标志，表示头部已经设置过
-	c.Set("event_stream_headers_set", true)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache")
@@ -213,6 +214,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	c.Set(streamWriterKey, c.Writer)
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
@@ -271,17 +273,21 @@ func StringData(c *gin.Context, str string) error {
 	return FlushWriter(c)
 }
 
-func responsesAgent(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.URL.Path != "/v1/responses" {
+func isAgentStreamClient(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
 	ua := strings.ToLower(c.Request.UserAgent())
-	return strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
-		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex")
+	return strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") || strings.HasPrefix(ua, "claude-cli/") ||
+		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex") || isGoogleGeminiSDKClient(c)
+}
+
+func isGoogleGeminiSDKClient(c *gin.Context) bool {
+	return c != nil && c.Request != nil && strings.HasPrefix(strings.ToLower(c.Request.UserAgent()), "google-genai-sdk/")
 }
 
 func streamPing(c *gin.Context) string {
-	if responsesAgent(c) {
+	if isAgentStreamClient(c) && (c.Request.URL.Path == "/v1/responses" || c.Request.URL.Path == "/v1/messages") {
 		// Codex 只按带 data 的事件刷新空闲计时。ping 不占用上游的响应 ID 和序号。
 		return "event: ping\ndata: {\"type\":\"ping\"}\n\n"
 	}
@@ -297,10 +303,24 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(streamPing(c))); err != nil {
+	// 请求准备、流扫描和各次重试共用同一份心跳计数，业务帧永远不计入。
+	value, _ := c.Get(streamWriterKey)
+	stream, _ := value.(*streamResponseWriter)
+	if stream != nil {
+		stream.pingMu.Lock()
+		defer stream.pingMu.Unlock()
+	}
+	n, err := c.Writer.Write([]byte(streamPing(c)))
+	if err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
-	return FlushWriter(c)
+	if err := FlushWriter(c); err != nil {
+		return err
+	}
+	if stream != nil {
+		stream.pingBytes += n
+	}
+	return nil
 }
 
 func ObjectData(c *gin.Context, object any) error {
@@ -341,17 +361,20 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 // StreamErrorEvent writes only the error frame. The caller owns stream termination.
 func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	upstreamURLs := common.UpstreamAddresses(c)
-	clientErr := apiError.ClientOpenAIError(upstreamURLs...)
+	// 心跳已提交 HTTP 200，流内错误仍要保留上游状态，供下游区分权限拒绝和临时故障。
 	if format == types.RelayFormatClaude {
-		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ClientClaudeError(upstreamURLs...)})
+		clientErr := apiError.ClientClaudeError(upstreamURLs...)
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: gin.H{
+			"type": clientErr.Type, "message": clientErr.Message, "status": apiError.StatusCode,
+		}})
 		return
 	}
+	clientErr := apiError.ClientOpenAIError(upstreamURLs...)
+	code := clientErr.Type
+	if clientErr.Code != nil && clientErr.Code != "" {
+		code = fmt.Sprint(clientErr.Code)
+	}
 	if format == types.RelayFormatOpenAIResponses {
-		// 保活已提交 HTTP 200 时，首个业务事件必须能单独表达失败原因。
-		code := clientErr.Type
-		if clientErr.Code != nil && clientErr.Code != "" {
-			code = fmt.Sprint(clientErr.Code)
-		}
 		data, err := common.Marshal(gin.H{
 			"type":            "response.failed",
 			"sequence_number": 0,
@@ -362,7 +385,7 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 				"model":      common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
 				"status":     "failed",
 				"output":     []any{},
-				"error":      gin.H{"code": code, "message": clientErr.Message},
+				"error":      gin.H{"code": code, "message": clientErr.Message, "status": apiError.StatusCode},
 			},
 		})
 		if err == nil {
@@ -378,10 +401,41 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 		_ = ObjectData(c, gin.H{"error": gin.H{
 			"code":    apiError.StatusCode,
 			"message": clientErr.Message,
+			"status":  geminiRPCStatus(apiError.StatusCode),
 		}})
 		return
 	}
 	_ = ObjectData(c, gin.H{"error": clientErr})
+}
+
+// Gemini 的流内错误仍使用 Google RPC 状态名，HTTP 状态码保留在 code 字段。
+func geminiRPCStatus(code int) string {
+	switch code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout:
+		return "DEADLINE_EXCEEDED"
+	case http.StatusConflict:
+		return "ABORTED"
+	case 499:
+		return "CANCELLED"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case http.StatusInternalServerError:
+		return "INTERNAL"
+	case http.StatusNotImplemented:
+		return "UNIMPLEMENTED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable, 529:
+		return "UNAVAILABLE"
+	default:
+		return "UNKNOWN"
+	}
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

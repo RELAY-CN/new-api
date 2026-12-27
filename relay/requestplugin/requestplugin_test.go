@@ -1725,6 +1725,25 @@ func TestReplyRewritesResponsesFullTexts(t *testing.T) {
 	assert.Equal(t, 1, info.RequestPluginRecord[0].Masked)
 }
 
+func TestReplyResponsesPingBypassesHeldText(t *testing.T) {
+	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":32}}]`)
+	c, recorder := replyContext(t, "/v1/responses", types.RelayFormatOpenAIResponses)
+	info := replyInfo(types.RelayFormatOpenAIResponses, relayconstant.RelayModeResponses)
+	finish := Reply(c, types.RelayFormatOpenAIResponses, info)
+	c.Writer.Header().Set("Content-Type", "text/event-stream")
+	_, err := c.Writer.Write([]byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"secret\"}\n\n"))
+	require.NoError(t, err)
+	assert.NotContains(t, recorder.Body.String(), "secret")
+
+	_, err = c.Writer.Write([]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n"))
+	require.NoError(t, err)
+	assert.Contains(t, recorder.Body.String(), "event: ping\ndata: {\"type\":\"ping\"}\n\n")
+	assert.NotContains(t, recorder.Body.String(), "secret")
+
+	finish()
+	assert.NotContains(t, recorder.Body.String(), "secret")
+}
+
 func TestReplyClaudeStreamReleasesHeldTextBeforeTheBlockEnds(t *testing.T) {
 	setupReplyPlugins(t, `[{"id":"mask","name":"Mask","plugin":"rp-reply","enabled":true,"global":true,"config":{"words":["secret"],"hold":16}}]`)
 	c, recorder := replyContext(t, "/v1/messages", types.RelayFormatClaude)

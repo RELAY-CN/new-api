@@ -87,6 +87,11 @@ func TestSetMessageUpdatesClientProtocolErrors(t *testing.T) {
 	assert.Equal(t, ErrorMessage(message, true), claude.ClientClaudeError().Message)
 }
 
+func TestToClaudeErrorPreservesUpstreamOpenAITypeWithoutCode(t *testing.T) {
+	apiErr := WithOpenAIError(OpenAIError{Type: "permission_error", Message: "group is not enabled"}, http.StatusForbidden)
+	assert.Equal(t, "permission_error", apiErr.ToClaudeError().Type)
+}
+
 func TestForClientPreservesErrorSource(t *testing.T) {
 	apiErr := NewOpenAIError(
 		errors.New("internal policy detail"),

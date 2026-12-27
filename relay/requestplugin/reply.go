@@ -1098,7 +1098,8 @@ func (w *replyWriter) event(block []byte) {
 	var ends []*replyOutput
 	if !endAll && gjson.Valid(payload) {
 		parsed := gjson.Parse(payload)
-		if w.format == types.RelayFormatClaude && parsed.Get("type").Str == "ping" {
+		if (w.format == types.RelayFormatClaude || w.format == types.RelayFormatOpenAIResponses) && parsed.Get("type").Str == "ping" {
+			// 心跳不属于回答文本，不能排在尚未释放的输出后面。
 			w.out(block)
 			return
 		}
