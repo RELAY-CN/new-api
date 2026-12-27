@@ -293,4 +293,17 @@ func TestHostJSONCodecConformance(t *testing.T) {
 		assert.Equal(t, ojson.Null, assistantContent.Type)
 		assert.JSONEq(t, ojson.GetBytes(raw, "messages.1.tool_calls").Raw, messages[1].Get("tool_calls").Raw)
 	})
+
+	t.Run("DeepCopy preserves Gemini part data", func(t *testing.T) {
+		const input = `{"parts":[{"text":""},{"text":"","thoughtSignature":"c2ln"},{"fileData":{"fileUri":"gs://b/v.mp4","mimeType":"video/mp4"}}]}`
+		var content dto.GeminiChatContent
+		require.NoError(t, UnmarshalJsonStr(input, &content))
+
+		copied, err := DeepCopy(&content)
+		require.NoError(t, err)
+
+		encoded, err := Marshal(copied)
+		require.NoError(t, err)
+		assert.JSONEq(t, input, string(encoded))
+	})
 }

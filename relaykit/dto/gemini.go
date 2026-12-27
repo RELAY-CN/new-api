@@ -375,6 +375,8 @@ type GeminiPart struct {
 	FileData            *GeminiFileData                `json:"fileData,omitempty"`
 	ExecutableCode      *GeminiPartExecutableCode      `json:"executableCode,omitempty"`
 	CodeExecutionResult *GeminiPartCodeExecutionResult `json:"codeExecutionResult,omitempty"`
+	// 带思考签名的显式空文本也需要原样回放，缺失和 null 仍省略。
+	explicitEmptyText bool
 }
 
 // UnmarshalJSON 接受媒体与服务器工具字段的 camelCase 和 snake_case 写法。
@@ -383,6 +385,7 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	type Alias GeminiPart
 	var aux struct {
 		Alias
+		Text                  *string           `json:"text"`
 		InlineDataSnake       *GeminiInlineData `json:"inline_data,omitempty"`
 		FileDataSnake         *GeminiFileData   `json:"file_data,omitempty"`
 		MediaProcessingSnake  json.RawMessage   `json:"media_processing,omitempty"`
@@ -399,6 +402,10 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 
 	// Assign fields from alias
 	*p = GeminiPart(aux.Alias)
+	if aux.Text != nil {
+		p.Text = *aux.Text
+		p.explicitEmptyText = p.Text == ""
+	}
 
 	// 非空 snake_case 优先；缺失或 null 不覆盖已有 camelCase 内容。
 	if aux.InlineDataSnake != nil {
@@ -423,6 +430,17 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	p.ToolResponse = mergeRawJSON(p.ToolResponse, aux.ToolResponseSnake)
 
 	return nil
+}
+
+func (p GeminiPart) MarshalJSON() ([]byte, error) {
+	type fields GeminiPart
+	if !p.explicitEmptyText {
+		return kitutil.Marshal(fields(p))
+	}
+	return kitutil.Marshal(struct {
+		fields
+		Text string `json:"text"`
+	}{fields(p), p.Text})
 }
 
 func mergeRawJSON(base, override json.RawMessage) json.RawMessage {

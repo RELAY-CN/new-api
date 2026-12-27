@@ -239,3 +239,40 @@ func TestGeminiPartNullAndMixedFieldEdgeCases(t *testing.T) {
 		assert.Error(t, kitutil.Unmarshal([]byte(`{"file_uri": 123}`), &invalidFileData))
 	})
 }
+
+func TestGeminiPartPreservesExplicitEmptyTextOnRoundTrip(t *testing.T) {
+	tests := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{name: "empty text", in: `{"text":""}`, want: `{"text":""}`},
+		{name: "empty text with thought signature", in: `{"text":"","thoughtSignature":"c2ln"}`, want: `{"text":"","thoughtSignature":"c2ln"}`},
+		{name: "signature without text", in: `{"thoughtSignature":"c2ln"}`, want: `{"thoughtSignature":"c2ln"}`},
+		{name: "null text", in: `{"text":null}`, want: `{}`},
+		{name: "unknown field", in: `{"unknown":"value"}`, want: `{}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var part GeminiPart
+			require.NoError(t, kitutil.Unmarshal([]byte(tt.in), &part))
+
+			byValue, err := kitutil.Marshal(part)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(byValue))
+
+			byPointer, err := kitutil.Marshal(&part)
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.want, string(byPointer))
+		})
+	}
+
+	constructed, err := kitutil.Marshal([]GeminiPart{
+		{},
+		{ToolCall: []byte(`{"id":"call_1"}`)},
+		{ToolResponse: []byte(`{"id":"call_1"}`)},
+	})
+	require.NoError(t, err)
+	assert.JSONEq(t, `[{},{"toolCall":{"id":"call_1"}},{"toolResponse":{"id":"call_1"}}]`, string(constructed))
+}
