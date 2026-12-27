@@ -23,7 +23,7 @@ type ResponsesToChatStreamState struct {
 
 	sentStart                 bool
 	finalized                 bool
-	hasSentText               bool
+	messages                  *ResponsesBufferedAccumulator
 	sentAnnotationCount       int
 	sawToolCall               bool
 	hasSentReasoning          bool
@@ -61,6 +61,7 @@ func NewResponsesToChatStreamState(model string, includeUsage bool) *ResponsesTo
 		Created:                  time.Now().Unix(),
 		IncludeUsage:             includeUsage,
 		Usage:                    &dto.Usage{},
+		messages:                 NewResponsesBufferedAccumulator(),
 		toolByKey:                make(map[string]*responsesStreamTool),
 		outputIndexToKey:         make(map[int]string),
 		itemIDToKey:              make(map[string]string),
@@ -107,11 +108,15 @@ func ResponsesStreamEventToChatChunks(event *dto.ResponsesStreamResponse, state 
 	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta,
 		responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
 		return state.reasoningDelta(event), nil
-	case responsesEventOutputTextDelta:
-		return state.textDelta(event.Delta), nil
+	case responsesEventOutputTextDelta, responsesEventOutputTextDone, responsesEventRefusalDelta, responsesEventRefusalDone:
+		item := state.messages.ensureItem(event, responsesOutputTypeMessage)
+		return state.textDelta(item.Parts.eventDelta(event)), nil
 	case responsesEventOutputTextAnnotationAdded:
 		return state.annotationRawDelta(event.Annotation)
 	case responsesEventOutputItemAdded, responsesEventOutputItemDone:
+		if event.Item != nil && event.Item.Type == responsesOutputTypeMessage {
+			return state.messageChunks(event), nil
+		}
 		if event.Item == nil || !isResponsesToolOutputType(event.Item.Type) {
 			return nil, nil
 		}
@@ -173,16 +178,114 @@ func (s *ResponsesToChatStreamState) ensureStart() []dto.ChatCompletionsStreamRe
 	}, nil)}
 }
 
-func (s *ResponsesToChatStreamState) textDelta(delta string) []dto.ChatCompletionsStreamResponse {
+// 同一输出项可交错携带正文和拒答。按段记录已发前缀，避免 done 和 completed 重放。
+type responsesMessageParts map[int]*responsesMessagePart
+
+type responsesMessagePart struct {
+	Kind        string
+	Value       strings.Builder
+	Annotations []any
+}
+
+// 部分兼容上游只在快照中提供身份。仅把能验证前缀的匿名分片绑定到该项。
+func (parts responsesMessageParts) matchesSnapshot(item *dto.ResponsesOutput) bool {
+	if item == nil || item.Type != responsesOutputTypeMessage {
+		return false
+	}
+	matched := false
+	for index, part := range parts {
+		if part.Value.Len() == 0 {
+			continue
+		}
+		if index < 0 || index >= len(item.Content) || item.Content[index].Type != part.Kind {
+			return false
+		}
+		content := item.Content[index]
+		value := content.Text
+		if part.Kind == dto.ContentTypeRefusal {
+			value = content.Refusal
+		}
+		if !strings.HasPrefix(value, part.Value.String()) {
+			return false
+		}
+		matched = true
+	}
+	return matched
+}
+
+func (parts *responsesMessageParts) part(index int) *responsesMessagePart {
+	if *parts == nil {
+		*parts = make(responsesMessageParts)
+	}
+	if (*parts)[index] == nil {
+		(*parts)[index] = &responsesMessagePart{}
+	}
+	return (*parts)[index]
+}
+
+func (parts *responsesMessageParts) eventDelta(event *dto.ResponsesStreamResponse) (string, bool) {
+	index := 0
+	if event.ContentIndex != nil {
+		index = *event.ContentIndex
+	}
+	part := parts.part(index)
+	switch event.Type {
+	case responsesEventRefusalDone:
+		return part.snapshot(dto.ResponsesOutputContent{Type: dto.ContentTypeRefusal, Refusal: event.Refusal})
+	case responsesEventOutputTextDone:
+		if event.Text == nil {
+			return "", false
+		}
+		return part.snapshot(dto.ResponsesOutputContent{Type: "output_text", Text: *event.Text})
+	case responsesEventRefusalDelta:
+		part.Kind = dto.ContentTypeRefusal
+	default:
+		part.Kind = "output_text"
+	}
+	part.Value.WriteString(event.Delta)
+	return event.Delta, part.Kind == dto.ContentTypeRefusal
+}
+
+func (part *responsesMessagePart) snapshot(content dto.ResponsesOutputContent) (string, bool) {
+	refusal := content.Type == dto.ContentTypeRefusal
+	value := content.Text
+	if refusal {
+		value = content.Refusal
+	} else if content.Type != "output_text" {
+		return "", false
+	}
+	part.Kind = content.Type
+	tail, ok := strings.CutPrefix(value, part.Value.String())
+	if !ok {
+		return "", refusal
+	}
+	part.Value.WriteString(tail)
+	return tail, refusal
+}
+
+func (s *ResponsesToChatStreamState) messageChunks(event *dto.ResponsesStreamResponse) []dto.ChatCompletionsStreamResponse {
+	if role := event.Item.Role; role != "" && role != "assistant" {
+		return nil
+	}
+	item := s.messages.ensureItem(event, responsesOutputTypeMessage)
+	var chunks []dto.ChatCompletionsStreamResponse
+	for i, content := range event.Item.Content {
+		chunks = append(chunks, s.textDelta(item.Parts.part(i).snapshot(content))...)
+	}
+	return chunks
+}
+
+func (s *ResponsesToChatStreamState) textDelta(delta string, refusal bool) []dto.ChatCompletionsStreamResponse {
 	if delta == "" {
 		return nil
 	}
 	s.usageText.WriteString(delta)
-	s.hasSentText = true
+	part := dto.ChatCompletionsStreamResponseChoiceDelta{Content: &delta}
+	if refusal {
+		part = dto.ChatCompletionsStreamResponseChoiceDelta{Refusal: &delta}
+	}
 	chunks := s.ensureStart()
-	chunks = append(chunks, s.makeChunk(dto.ChatCompletionsStreamResponseChoiceDelta{
-		Content: &delta,
-	}, nil))
+	chunks = append(chunks, s.makeChunk(part, nil))
 	return chunks
 }
 
@@ -192,27 +295,13 @@ func (s *ResponsesToChatStreamState) terminalOutputChunks(response *dto.OpenAIRe
 	}
 
 	var chunks []dto.ChatCompletionsStreamResponse
-	hadSentText := s.hasSentText
 	hadSentReasoning := s.hasSentReasoning
 	annotationOffset := 0
 	for i := range response.Output {
 		out := &response.Output[i]
 		switch {
-		case out.Type == responsesOutputTypeMessage && !hadSentText:
-			var text strings.Builder
-			for _, c := range out.Content {
-				if c.Type == "output_text" && c.Text != "" {
-					text.WriteString(c.Text)
-				}
-			}
-			chunks = append(chunks, s.textDelta(text.String())...)
-			annotationChunks, err := s.remainingAnnotationChunks(out, annotationOffset)
-			if err != nil {
-				return nil, err
-			}
-			chunks = append(chunks, annotationChunks...)
-			annotationOffset += responsesOutputAnnotationCount(out)
 		case out.Type == responsesOutputTypeMessage:
+			chunks = append(chunks, s.messageChunks(&dto.ResponsesStreamResponse{OutputIndex: &i, Item: out})...)
 			annotationChunks, err := s.remainingAnnotationChunks(out, annotationOffset)
 			if err != nil {
 				return nil, err
@@ -718,7 +807,7 @@ type responsesBufferedItem struct {
 	Type          string
 	ID            string
 	Text          strings.Builder
-	Annotations   []any
+	Parts         responsesMessageParts
 	ToolIndex     int
 	ReasoningPart responsesReasoningPart
 }
@@ -747,14 +836,19 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 		return
 	}
 	switch event.Type {
-	case responsesEventOutputTextDelta:
+	case responsesEventOutputTextDelta, responsesEventOutputTextDone, responsesEventRefusalDelta, responsesEventRefusalDone:
 		item := a.ensureItem(event, responsesOutputTypeMessage)
-		item.Text.WriteString(event.Delta)
+		item.Parts.eventDelta(event)
 	case responsesEventOutputTextAnnotationAdded:
 		item := a.ensureItem(event, responsesOutputTypeMessage)
 		var annotation any
 		if err := kitutil.Unmarshal(event.Annotation, &annotation); err == nil && annotation != nil {
-			item.Annotations = append(item.Annotations, annotation)
+			index := 0
+			if event.ContentIndex != nil {
+				index = *event.ContentIndex
+			}
+			part := item.Parts.part(index)
+			part.Annotations = append(part.Annotations, annotation)
 		}
 	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta:
 		if event.Delta == "" {
@@ -776,16 +870,11 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 			}
 		case event.Item.Type == responsesOutputTypeMessage:
 			item := a.ensureItem(event, event.Item.Type)
-			seedText := item.Text.Len() == 0
-			seedAnnotations := len(item.Annotations) == 0
-			for _, content := range event.Item.Content {
-				if content.Type == "output_text" {
-					if seedText {
-						item.Text.WriteString(content.Text)
-					}
-					if seedAnnotations {
-						item.Annotations = append(item.Annotations, content.Annotations...)
-					}
+			for i, content := range event.Item.Content {
+				part := item.Parts.part(i)
+				part.snapshot(content)
+				if len(part.Annotations) == 0 {
+					part.Annotations = content.Annotations
 				}
 			}
 		case isResponsesToolOutputType(event.Item.Type):
@@ -1023,17 +1112,23 @@ func (a *ResponsesBufferedAccumulator) BuildOutput() []dto.ResponsesOutput {
 				},
 			})
 		case responsesOutputTypeMessage:
-			if item.Text.Len() == 0 {
-				continue
+			message := dto.ResponsesOutput{Type: item.Type, ID: item.ID, Role: "assistant"}
+			for _, index := range slices.Sorted(maps.Keys(item.Parts)) {
+				part := item.Parts[index]
+				if part.Value.Len() == 0 {
+					continue
+				}
+				content := dto.ResponsesOutputContent{Type: part.Kind, Annotations: recoverableAnnotations(part.Annotations)}
+				if part.Kind == dto.ContentTypeRefusal {
+					content.Refusal = part.Value.String()
+				} else {
+					content.Text = part.Value.String()
+				}
+				message.Content = append(message.Content, content)
 			}
-			out = append(out, dto.ResponsesOutput{
-				Type: item.Type,
-				ID:   item.ID,
-				Role: "assistant",
-				Content: []dto.ResponsesOutputContent{
-					{Type: "output_text", Text: item.Text.String(), Annotations: recoverableAnnotations(item.Annotations)},
-				},
-			})
+			if len(message.Content) > 0 {
+				out = append(out, message)
+			}
 		case responsesOutputTypeFunctionCall, responsesOutputTypeCustomToolCall:
 			if item.ToolIndex < 0 || item.ToolIndex >= len(a.tools) || a.tools[item.ToolIndex] == nil {
 				continue
@@ -1118,14 +1213,21 @@ func (a *ResponsesBufferedAccumulator) findItemIndex(event *dto.ResponsesStreamR
 	if event == nil {
 		return 0, false
 	}
+	if itemID := responseStreamEventItemID(event); itemID != "" {
+		if idx, ok := a.itemIDToItemIdx[itemID]; ok {
+			return idx, true
+		}
+	}
 	if event.OutputIndex != nil {
 		if idx, ok := a.outputIndexToItemIdx[*event.OutputIndex]; ok {
 			return idx, true
 		}
 	}
-	if itemID := responseStreamEventItemID(event); itemID != "" {
-		idx, ok := a.itemIDToItemIdx[itemID]
-		return idx, ok
+	if idx := a.lastUnindexedItemIdx; idx >= 0 {
+		last := a.items[idx]
+		if last.OutputIndex == nil && last.ID == "" && last.Parts.matchesSnapshot(event.Item) {
+			return idx, true
+		}
 	}
 	return 0, false
 }

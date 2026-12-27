@@ -16,6 +16,8 @@ const (
 	responsesEventDone                      = "response.done"
 	responsesEventIncomplete                = "response.incomplete"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
+	responsesEventRefusalDelta              = "response.refusal.delta"
+	responsesEventRefusalDone               = "response.refusal.done"
 	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 	responsesEventOutputItemAdded           = "response.output_item.added"
 	responsesEventOutputItemDone            = "response.output_item.done"
@@ -60,7 +62,8 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 		return nil, nil, errors.New("response is nil")
 	}
 
-	text := ExtractAssistantTextFromResponses(resp)
+	var refusal strings.Builder
+	text := extractOutputText(resp, false, &refusal)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -110,6 +113,9 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	msg := dto.Message{
 		Role:    "assistant",
 		Content: text,
+	}
+	if refusal.Len() > 0 {
+		msg.Refusal = kitutil.GetPointer(refusal.String())
 	}
 	if annotations, err := responsesAnnotationsToChat(resp); err != nil {
 		return nil, nil, err
@@ -243,17 +249,17 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 
 // ExtractAssistantTextFromResponses excludes reasoning, which can have its own deltas.
 func ExtractAssistantTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
-	return extractOutputText(resp, false)
+	return extractOutputText(resp, false, nil)
 }
 
 // ExtractOutputTextFromResponses keeps the full fallback for callers that
 // estimate usage when the upstream omits it.
 func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 	// 用量估算仍需统计只有推理、尚未生成可见回答的响应。
-	return extractOutputText(resp, true)
+	return extractOutputText(resp, true, nil)
 }
 
-func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool) string {
+func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool, refusal *strings.Builder) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -270,13 +276,21 @@ func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool)
 		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
-			if c.Type == "output_text" && c.Text != "" {
+			switch c.Type {
+			case "output_text":
 				outputText.WriteString(c.Text)
+			case dto.ContentTypeRefusal:
+				// Chat 单独返回拒答，估算用量时按原顺序合并到回答中。
+				if refusal != nil {
+					refusal.WriteString(c.Refusal)
+				} else {
+					outputText.WriteString(c.Refusal)
+				}
 			}
 		}
 		appendSeparatedText(&sb, outputText.String())
 	}
-	if sb.Len() > 0 {
+	if sb.Len() > 0 || refusal != nil && refusal.Len() > 0 {
 		return sb.String()
 	}
 	for _, out := range resp.Output {

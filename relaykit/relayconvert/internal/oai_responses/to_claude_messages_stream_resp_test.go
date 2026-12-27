@@ -128,3 +128,81 @@ func joinedClaudeDeltas(responses []*dto.ClaudeResponse, deltaType string) strin
 	}
 	return result.String()
 }
+
+func TestResponsesMessageSnapshotsPreserveEachPartOnce(t *testing.T) {
+	var events []dto.ResponsesStreamResponse
+	require.NoError(t, kitutil.Unmarshal([]byte(`[
+		{"type":"response.output_text.delta","output_index":0,"content_index":0,"delta":"a"},
+		{"type":"response.output_text.done","output_index":0,"content_index":0,"text":"answer"},
+		{"type":"response.refusal.delta","output_index":0,"content_index":1,"delta":"n"},
+		{"type":"response.refusal.done","output_index":0,"content_index":1,"refusal":"no"},
+		{"type":"response.refusal.delta","output_index":0,"content_index":2,"delta":"t"},
+		{"type":"response.output_item.done","output_index":0,"item":{"id":"m1","type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"},{"type":"refusal","refusal":"no"},{"type":"refusal","refusal":"thanks"}]}},
+		{"type":"response.output_item.done","output_index":1,"item":{"id":"m2","type":"message","role":"assistant","content":[{"type":"refusal","refusal":"no"},{"type":"output_text","text":"again"}]}}
+	]`), &events))
+	final := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{*events[5].Item, *events[6].Item}}
+	chat, _, err := ResponsesResponseToChatCompletionsResponse(final, "resp")
+	require.NoError(t, err)
+	assert.Equal(t, "stop", chat.Choices[0].FinishReason)
+	require.NotNil(t, chat.Choices[0].Refusal)
+	assert.Equal(t, "nothanksno", *chat.Choices[0].Refusal)
+	assert.Equal(t, "answer\n\nagain", chat.Choices[0].Content)
+	claude, _, err := ResponsesResponseToClaudeMessagesResponse(final)
+	require.NoError(t, err)
+	assert.Equal(t, "refusal", claude.StopReason)
+	require.Len(t, claude.Content, 5)
+	assert.Equal(t, "thanks", *claude.Content[2].Text)
+
+	buffer := NewResponsesBufferedAccumulator()
+	for i := range events {
+		buffer.ProcessEvent(&events[i])
+	}
+	assert.Equal(t, final.Output, buffer.BuildOutput())
+	for _, start := range []int{0, len(events)} {
+		chatState := NewResponsesToChatStreamState("gpt-test", false)
+		claudeState := NewResponsesToClaudeStreamState("resp", "gpt-test")
+		var output []*dto.ClaudeResponse
+		var text, refusal, finish string
+		for _, event := range append(events[start:], dto.ResponsesStreamResponse{Type: responsesEventCompleted, Response: final}) {
+			for _, chunk := range mustStreamChunks(t, chatState, &event) {
+				for _, choice := range chunk.Choices {
+					text += choice.Delta.GetContentString()
+					if choice.Delta.Refusal != nil {
+						refusal += *choice.Delta.Refusal
+					}
+					if choice.FinishReason != nil {
+						finish = *choice.FinishReason
+					}
+				}
+			}
+			result, _, err := claudeState.ConvertChunk(&event, 0)
+			require.NoError(t, err)
+			output = append(output, result...)
+		}
+		assert.Equal(t, "answeragain", text)
+		assert.Equal(t, "nothanksno", refusal)
+		assert.Equal(t, "stop", finish)
+		assert.Equal(t, "answernothanksnoagain", joinedClaudeDeltas(output, "text_delta"))
+		end := responsesOfType(output, "message_delta")
+		require.Len(t, end, 1)
+		require.NotNil(t, end[0].Delta.StopReason)
+		assert.Equal(t, "refusal", *end[0].Delta.StopReason)
+	}
+}
+
+func TestResponsesUnindexedTextIsNotRepeatedByIndexedSnapshot(t *testing.T) {
+	chat := NewResponsesToChatStreamState("gpt-test", false)
+	claude := NewResponsesToClaudeStreamState("resp", "gpt-test")
+	final := &dto.OpenAIResponsesResponse{Output: []dto.ResponsesOutput{{Type: "message", ID: "m", Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "answer"}}}}}
+	for _, ev := range []dto.ResponsesStreamResponse{
+		{Type: responsesEventOutputTextDelta, Delta: "answer"},
+		{Type: responsesEventCompleted, Response: final},
+	} {
+		_, err := ResponsesStreamEventToChatChunks(&ev, chat)
+		require.NoError(t, err)
+		_, _, err = claude.ConvertChunk(&ev, 0)
+		require.NoError(t, err)
+	}
+	assert.Equal(t, "answer", chat.UsageText())
+	assert.Equal(t, "answer", claude.UsageText())
+}

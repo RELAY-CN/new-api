@@ -26,6 +26,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 		Usage: sharedclaude.UsageFromOpenAI(usage),
 	}
 	sawToolCall := false
+	sawRefusal := false
 	for index := range resp.Output {
 		output := resp.Output[index]
 		if output.Type == responsesOutputTypeMessage && output.Role != "" && output.Role != "assistant" {
@@ -41,6 +42,16 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 			}
 		case responsesOutputTypeMessage:
 			for _, content := range output.Content {
+				if content.Type == "refusal" {
+					sawRefusal = true
+					if content.Refusal != "" {
+						claudeResponse.Content = append(claudeResponse.Content, dto.ClaudeMediaMessage{
+							Type: "text",
+							Text: kitutil.GetPointer(content.Refusal),
+						})
+					}
+					continue
+				}
 				if content.Type != "output_text" {
 					continue
 				}
@@ -64,7 +75,7 @@ func ResponsesResponseToClaudeMessagesResponse(resp *dto.OpenAIResponsesResponse
 	if len(claudeResponse.Content) == 0 {
 		claudeResponse.Content = []dto.ClaudeMediaMessage{{Type: "text", Text: kitutil.GetPointer("")}}
 	}
-	claudeResponse.StopReason = responsesClaudeStopReason(resp, sawToolCall)
+	claudeResponse.StopReason = responsesClaudeStopReason(resp, sawToolCall, sawRefusal)
 	return claudeResponse, usage, nil
 }
 
@@ -79,9 +90,12 @@ func responsesArgumentsToClaudeInput(arguments string) map[string]any {
 	return map[string]any{"input": arguments}
 }
 
-func responsesClaudeStopReason(resp *dto.OpenAIResponsesResponse, sawToolCall bool) string {
+func responsesClaudeStopReason(resp *dto.OpenAIResponsesResponse, sawToolCall, sawRefusal bool) string {
 	if finishReason, ok := ResponsesFinishReasonFromStatus(resp); ok {
 		return reasonmap.OpenAIFinishReasonToClaudeStopReason(finishReason)
+	}
+	if sawRefusal {
+		return "refusal"
 	}
 	if sawToolCall {
 		return "tool_use"

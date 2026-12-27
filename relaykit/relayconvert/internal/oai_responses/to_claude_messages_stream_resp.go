@@ -19,6 +19,7 @@ type ResponsesToClaudeStreamState struct {
 	sentMessageStart bool
 	done             bool
 	sawToolCall      bool
+	sawRefusal       bool
 	nextBlockIndex   int
 	blocks           []*responsesClaudeStreamBlock
 	byOutputIndex    map[int]*responsesClaudeStreamBlock
@@ -31,6 +32,7 @@ type responsesClaudeStreamBlock struct {
 	Index           int
 	Kind            string
 	ItemID          string
+	OutputIndex     *int
 	CallID          string
 	Name            string
 	Started         bool
@@ -39,6 +41,7 @@ type responsesClaudeStreamBlock struct {
 	SentBytes       int
 	AnnotationCount int
 	ReasoningPart   responsesReasoningPart
+	Parts           responsesMessageParts
 }
 
 func NewResponsesToClaudeStreamState(id string, model string) *ResponsesToClaudeStreamState {
@@ -114,21 +117,14 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 		}
 		delta := block.ReasoningPart.delta(event, block.Value.String())
 		return s.appendDelta(block, delta, estimatedInputTokens), s.Usage, nil
-	case responsesEventOutputTextDelta:
+	case responsesEventOutputTextDelta, responsesEventOutputTextDone, responsesEventRefusalDelta, responsesEventRefusalDone:
 		block, err := s.ensureBlock(event, "text")
 		if err != nil {
 			return nil, s.Usage, err
 		}
-		return s.appendDelta(block, event.Delta, estimatedInputTokens), s.Usage, nil
-	case responsesEventOutputTextDone:
-		block, err := s.ensureBlock(event, "text")
-		if err != nil {
-			return nil, s.Usage, err
-		}
-		if event.Text == nil {
-			return nil, s.Usage, nil
-		}
-		return s.mergeFinalValue(block, *event.Text, estimatedInputTokens), s.Usage, nil
+		delta, refusal := block.Parts.eventDelta(event)
+		s.sawRefusal = s.sawRefusal || refusal
+		return s.appendDelta(block, delta, estimatedInputTokens), s.Usage, nil
 	case responsesEventOutputTextAnnotationAdded:
 		block, err := s.ensureBlock(event, "text")
 		if err != nil {
@@ -236,13 +232,18 @@ func (s *ResponsesToClaudeStreamState) findBlock(event *dto.ResponsesStreamRespo
 	if event == nil {
 		return nil
 	}
+	if itemID := responseStreamEventItemID(event); itemID != "" {
+		if block := s.byItemID[itemID]; block != nil {
+			return block
+		}
+	}
 	if event.OutputIndex != nil {
 		if block := s.byOutputIndex[*event.OutputIndex]; block != nil {
 			return block
 		}
 	}
-	if itemID := responseStreamEventItemID(event); itemID != "" {
-		return s.byItemID[itemID]
+	if last := s.lastByKind["text"]; last != nil && last.OutputIndex == nil && last.ItemID == "" && last.Parts.matchesSnapshot(event.Item) {
+		return last
 	}
 	return nil
 }
@@ -252,6 +253,7 @@ func (s *ResponsesToClaudeStreamState) applyBlockMetadata(block *responsesClaude
 		return
 	}
 	if event.OutputIndex != nil {
+		block.OutputIndex = event.OutputIndex
 		s.byOutputIndex[*event.OutputIndex] = block
 	}
 	if itemID := responseStreamEventItemID(event); itemID != "" {
@@ -396,16 +398,13 @@ func (s *ResponsesToClaudeStreamState) applyOutputItem(event *dto.ResponsesStrea
 	case "thinking":
 		responses = append(responses, s.mergeFinalValue(block, reasoningOutputText(item), estimatedInputTokens)...)
 	case "text":
-		var text strings.Builder
 		var annotations []any
-		for _, content := range item.Content {
-			if content.Type != "output_text" {
-				continue
-			}
-			text.WriteString(content.Text)
+		for i, content := range item.Content {
+			delta, refusal := block.Parts.part(i).snapshot(content)
+			s.sawRefusal = s.sawRefusal || refusal
+			responses = append(responses, s.appendDelta(block, delta, estimatedInputTokens)...)
 			annotations = append(annotations, content.Annotations...)
 		}
-		responses = append(responses, s.mergeFinalValue(block, text.String(), estimatedInputTokens)...)
 		responses = append(responses, s.appendAnnotations(block, annotations, estimatedInputTokens, true)...)
 	case "tool_use":
 		responses = append(responses, s.mergeFinalValue(block, item.ArgumentsString(), estimatedInputTokens)...)
@@ -468,7 +467,7 @@ func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesRespo
 		responses = append(responses, s.stopBlock(block, estimatedInputTokens)...)
 	}
 	responses = append(responses, s.ensureMessageStart(estimatedInputTokens)...)
-	stopReason := responsesClaudeStopReason(response, s.sawToolCall)
+	stopReason := responsesClaudeStopReason(response, s.sawToolCall, s.sawRefusal)
 	usage := sharedclaude.UsageFromOpenAI(s.Usage)
 	responses = append(responses,
 		&dto.ClaudeResponse{
