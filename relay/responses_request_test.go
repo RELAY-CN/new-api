@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -12,6 +13,7 @@ import (
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/pkg/jsplugin"
+	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -117,8 +119,95 @@ func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 	}
 }
 
+func TestResponsesOutboundBodySharesLargeStreamingInput(t *testing.T) {
+	originalDiskCacheConfig := common.GetDiskCacheConfig()
+	testDiskCacheConfig := originalDiskCacheConfig
+	testDiskCacheConfig.Enabled = false
+	common.SetDiskCacheConfig(testDiskCacheConfig)
+	t.Cleanup(func() { common.SetDiskCacheConfig(originalDiskCacheConfig) })
+
+	first := strings.Repeat("x", 128<<10) + `\"quoted\"` + strings.Repeat("x", 128<<10) + `\\`
+	second := strings.Repeat("y", 256<<10)
+	base := []byte(`{"model":"client","instructions":"` + first + `","input":"` + second + `","stream":true}`)
+	outbound := []byte(`{"model":"mapped","instructions":"` + first + `","input":"` + second + `","stream":true}`)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", bytes.NewReader(base))
+	storage, err := common.CreateBodyStorage(base)
+	require.NoError(t, err)
+	require.False(t, storage.IsDisk())
+	c.Set(common.KeyBodyStorage, storage)
+	t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+	info := &relaycommon.RelayInfo{IsStream: true}
+	trackedBefore := common.GetDiskCacheStats().CurrentMemoryUsageBytes
+	body, closer, apiErr := responsesOutboundBody(c, info, outbound)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, closer.Close()) })
+	trackedAfter := common.GetDiskCacheStats().CurrentMemoryUsageBytes
+	assert.Less(t, trackedAfter-trackedBefore, int64(len(outbound)), "共享正文应只保留出站 JSON 的未共享部分")
+
+	upstreamReq, err := http.NewRequest(http.MethodPost, "http://example.com/v1/responses", body)
+	require.NoError(t, err)
+	relaychannel.ApplyUpstreamBodyMetadata(upstreamReq, body)
+	assert.Equal(t, int64(len(outbound)), upstreamReq.ContentLength)
+	require.NotNil(t, upstreamReq.GetBody)
+	prefix := make([]byte, 123)
+	_, err = io.ReadFull(upstreamReq.Body, prefix)
+	require.NoError(t, err)
+	replay, err := upstreamReq.GetBody()
+	require.NoError(t, err)
+	got, err := io.ReadAll(upstreamReq.Body)
+	require.NoError(t, err)
+	assert.Equal(t, outbound, append(prefix, got...))
+	require.NoError(t, upstreamReq.Body.Close())
+	replayed, err := io.ReadAll(replay)
+	require.NoError(t, replay.Close())
+	require.NoError(t, err)
+	assert.Equal(t, outbound, replayed)
+
+	replay, err = upstreamReq.GetBody()
+	require.NoError(t, err)
+	replayed, err = io.ReadAll(replay)
+	require.NoError(t, replay.Close())
+	require.NoError(t, err)
+	assert.Equal(t, outbound, replayed)
+
+	trackedBeforeClose := common.GetDiskCacheStats().CurrentMemoryUsageBytes
+	require.NoError(t, closer.Close())
+	assert.Equal(t, trackedBefore, common.GetDiskCacheStats().CurrentMemoryUsageBytes)
+	assert.Greater(t, trackedBeforeClose, trackedBefore)
+	_, err = upstreamReq.GetBody()
+	assert.ErrorIs(t, err, common.ErrStorageClosed)
+
+	// 入站已在内存中，仍按出站大小选择磁盘存储。
+	testDiskCacheConfig.Enabled = true
+	testDiskCacheConfig.ThresholdMB = 1
+	testDiskCacheConfig.MaxSizeMB = 16
+	testDiskCacheConfig.Path = t.TempDir()
+	common.SetDiskCacheConfig(testDiskCacheConfig)
+	largeOutbound := []byte(`{"model":"mapped","instructions":"` + first + `","input":"` + second + `","extra":"` + strings.Repeat("z", 512<<10) + `","stream":true}`)
+	_, diskCloser, apiErr := responsesOutboundBody(c, info, largeOutbound)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, diskCloser.Close()) })
+	diskStorage, ok := diskCloser.(common.BodyStorage)
+	require.True(t, ok)
+	assert.True(t, diskStorage.IsDisk())
+
+	info.ClientWs = &websocket.Conn{}
+	_, wsCloser, apiErr := responsesOutboundBody(c, info, outbound)
+	require.Nil(t, apiErr)
+	t.Cleanup(func() { require.NoError(t, wsCloser.Close()) })
+	wsStorage, ok := wsCloser.(common.BodyStorage)
+	require.True(t, ok)
+	assert.False(t, wsStorage.IsDisk())
+}
+
 func TestResponsesCodexAgentContextFallback(t *testing.T) {
 	service.InitHttpClient()
+	diskConfig := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{})
+	t.Cleanup(func() { common.SetDiskCacheConfig(diskConfig) })
 	timeout := constant.StreamingTimeout
 	constant.StreamingTimeout = 30
 	t.Cleanup(func() { constant.StreamingTimeout = timeout })
@@ -134,16 +223,17 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 	const page = `{"type":"function_call_output","id":"fco_page","namespace":"agent","name":"codex_apps_open_page","output":"{\"page_id\":null}"}`
 	const response = `{"id":"resp_ok","status":"completed","usage":{"input_tokens":3,"output_tokens":2,"total_tokens":5}}`
 	for _, tc := range []struct {
-		name                          string
-		channel                       int
-		first, second                 string
-		passthrough, stream, realCall bool
-		acceptsContext, compact       bool
-		wantCalls                     int
+		name                           string
+		channel                        int
+		first, second                  string
+		passthrough, stream, realCall  bool
+		acceptsContext, compact, large bool
+		wantCalls                      int
 	}{
 		{name: "gateway", channel: constant.ChannelTypeSub2API, stream: true, wantCalls: 1},
 		{name: "native", channel: constant.ChannelTypeOpenAI, acceptsContext: true, wantCalls: 1},
 		{name: "compatible", channel: constant.ChannelTypeOpenAI, first: missing, stream: true, wantCalls: 2},
+		{name: "compatible shared body", channel: constant.ChannelTypeOpenAI, first: missing, stream: true, large: true, wantCalls: 2},
 		{name: "compatible compact", channel: constant.ChannelTypeNewAPI, compact: true, first: missing, second: other, wantCalls: 2},
 		{name: "return final error", channel: constant.ChannelTypeNewAPI, first: missing, second: other, wantCalls: 2},
 		{name: "retry only once", channel: constant.ChannelTypeOpenAI, first: missing, second: missing, wantCalls: 2},
@@ -158,12 +248,18 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 			}
 			var mu sync.Mutex
 			var sent [][]byte
+			var trackedBefore int64
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				assert.Equal(t, path, r.URL.Path)
 				body, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
+				assert.Equal(t, int64(len(body)), r.ContentLength)
 				mu.Lock()
 				defer mu.Unlock()
+				if tc.large && len(sent) == 0 {
+					trackedOutbound := common.GetDiskCacheStats().CurrentMemoryUsageBytes - trackedBefore
+					assert.Less(t, trackedOutbound, r.ContentLength/2)
+				}
 				sent = append(sent, body)
 				w.Header().Set("Content-Type", "application/json")
 				failure := tc.first
@@ -196,12 +292,18 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 			} else {
 				item += `,{"type":"function_call_output","namespace":"agent","name":"browser_tabs","output":"tabs"}`
 			}
-			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"hello","metadata":{"large":9007199254740993}}]}`
+			text := "hello"
+			if tc.large {
+				text = strings.Repeat(text, 128<<10)
+			}
+			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"` + text + `","metadata":{"large":9007199254740993}}]}`
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))
 			c.Request.Header.Set("Content-Type", "application/json")
 			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			_, err := common.GetBodyStorage(c)
+			require.NoError(t, err)
 			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5")
 			common.SetContextKey(c, constant.ContextKeyChannelType, tc.channel)
 			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
@@ -218,6 +320,9 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 			settlement := &recordedSettlement{}
 			info.Billing = settlement
 			info.DisablePing = true
+			mu.Lock()
+			trackedBefore = common.GetDiskCacheStats().CurrentMemoryUsageBytes
+			mu.Unlock()
 			apiErr := ResponsesHelper(c, info)
 			mu.Lock()
 			defer mu.Unlock()
@@ -237,7 +342,7 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 				assert.Equal(t, "user", gjson.GetBytes(last, "input.0.role").Str)
 				assert.Equal(t, "user", gjson.GetBytes(last, "input.1.role").Str)
 				assert.Contains(t, gjson.GetBytes(last, "input.1.content.0.text").Str, "browser_tabs")
-				assert.Equal(t, "hello", gjson.GetBytes(last, "input.2.content").Str)
+				assert.Equal(t, text, gjson.GetBytes(last, "input.2.content").Str)
 				assert.Equal(t, "preserved", gjson.GetBytes(last, "vendor_extension").Str)
 				assert.Equal(t, "9007199254740993", gjson.GetBytes(last, "input.2.metadata.large").Raw)
 			}
@@ -257,14 +362,18 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 
 func TestResponsesImageToolGroupDenial(t *testing.T) {
 	service.InitHttpClient()
+	diskConfig := common.GetDiskCacheConfig()
+	common.SetDiskCacheConfig(common.DiskCacheConfig{})
+	t.Cleanup(func() { common.SetDiskCacheConfig(diskConfig) })
 	const catalog = `{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}`
 	const other = `{"type":"function","name":"search","parameters":{"type":"object"}}`
 	const denied = `{"error":{"message":"Image generation is not enabled for this group","type":"permission_error"}}`
 	for _, tc := range []struct {
-		name, fields       string
-		retry, passthrough bool
+		name, fields              string
+		retry, passthrough, large bool
 	}{
 		{name: "optional catalog", fields: `"tools":[` + catalog + `,` + other + `],"tool_choice":"auto"`, retry: true},
+		{name: "optional catalog with shared body", fields: `"tools":[` + catalog + `,` + other + `],"tool_choice":"auto"`, retry: true, large: true},
 		{name: "duplicate catalogs", fields: `"tools":[` + catalog + `,` + catalog + `,` + other + `],"tool_choice":"auto"`, retry: true},
 		{name: "only catalog", fields: `"tools":[` + catalog + `]`, retry: true},
 		{name: "only duplicate catalogs", fields: `"tools":[` + catalog + `,` + catalog + `],"tool_choice":"auto"`, retry: true},
@@ -275,17 +384,32 @@ func TestResponsesImageToolGroupDenial(t *testing.T) {
 		{name: "passthrough", fields: `"tools":[` + catalog + `]`, passthrough: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			var mu sync.Mutex
 			var requests []string
+			var trackedBefore int64
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
 				assert.NoError(t, err)
+				mu.Lock()
+				defer mu.Unlock()
+				if tc.large && len(requests) == 0 {
+					assert.Equal(t, int64(len(body)), r.ContentLength)
+					trackedOutbound := common.GetDiskCacheStats().CurrentMemoryUsageBytes - trackedBefore
+					assert.Less(t, trackedOutbound, r.ContentLength/2)
+				}
 				requests = append(requests, string(body))
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusForbidden)
 				_, _ = io.WriteString(w, denied)
 			}))
 			defer upstream.Close()
-			raw := `{"model":"gpt-5","input":"hello",` + tc.fields + `}`
+			input := "hello"
+			fields := tc.fields
+			if tc.large {
+				input = strings.Repeat(input, 128<<10)
+				fields += `,"stream":true`
+			}
+			raw := `{"model":"gpt-5","input":"` + input + `",` + fields + `}`
 			c, _ := gin.CreateTestContext(httptest.NewRecorder())
 			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
 			c.Request.Header.Set("Content-Type", "application/json")
@@ -296,8 +420,16 @@ func TestResponsesImageToolGroupDenial(t *testing.T) {
 			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
 			var req dto.OpenAIResponsesRequest
 			require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+			if tc.large {
+				_, err := common.GetBodyStorage(c)
+				require.NoError(t, err)
+				mu.Lock()
+				trackedBefore = common.GetDiskCacheStats().CurrentMemoryUsageBytes
+				mu.Unlock()
+			}
 			apiErr := ResponsesHelper(c, relaycommon.GenRelayInfoResponses(c, &req))
-			upstream.Close()
+			mu.Lock()
+			defer mu.Unlock()
 			require.NotNil(t, apiErr)
 			assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
 			assert.Equal(t, "permission_error", apiErr.ToOpenAIError().Type)
@@ -308,7 +440,8 @@ func TestResponsesImageToolGroupDenial(t *testing.T) {
 			require.Len(t, requests, 2)
 			assert.Contains(t, requests[0], `"image_gen"`)
 			assert.NotContains(t, requests[1], `"image_gen"`)
-			assert.Equal(t, "hello", gjson.Get(requests[1], "input").Str)
+			assert.Equal(t, input, gjson.Get(requests[0], "input").Str)
+			assert.Equal(t, input, gjson.Get(requests[1], "input").Str)
 			if strings.Contains(tc.fields, other) {
 				assert.JSONEq(t, other, gjson.Get(requests[1], "tools.0").Raw)
 				assert.Equal(t, "auto", gjson.Get(requests[1], "tool_choice").Str)

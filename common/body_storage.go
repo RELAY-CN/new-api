@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"os"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -411,11 +413,14 @@ func CreateBodyStorageFromReader(reader io.Reader, contentLength int64, maxBytes
 // let a transport still writing an earlier attempt, or any GetBodyStorage seek,
 // move the position of this one. EOF and Close release only that cursor.
 type replayableBodyReader struct {
-	storage BodyStorage
-	mu      sync.Mutex
-	cursor  io.ReadCloser
-	ended   bool
-	closed  bool
+	storage interface {
+		Size() int64
+		NewReader() (io.ReadCloser, error)
+	}
+	mu     sync.Mutex
+	cursor io.ReadCloser
+	ended  bool
+	closed bool
 }
 
 func (r *replayableBodyReader) Read(p []byte) (int, error) {
@@ -469,6 +474,55 @@ func (r *replayableBodyReader) NewReader() (io.ReadCloser, error) {
 // cursor. Closing the body, as net/http does, never closes the storage.
 func NewReplayableBodyReader(storage BodyStorage) ReplayableBody {
 	return &replayableBodyReader{storage: storage}
+}
+
+type segmentedBodyStorage struct {
+	mu         sync.Mutex
+	parts      net.Buffers
+	size       int64
+	ownedBytes int64
+}
+
+// NewSegmentedBody takes ownership of the segment list, whose bytes must stay
+// immutable. ownedBytes excludes bytes already accounted for by another store.
+func NewSegmentedBody(parts net.Buffers, size, ownedBytes int64) (ReplayableBody, io.Closer) {
+	storage := &segmentedBodyStorage{parts: parts, size: size, ownedBytes: ownedBytes}
+	IncrementMemoryBuffers(ownedBytes)
+	return &replayableBodyReader{storage: storage}, storage
+}
+
+func (s *segmentedBodyStorage) Size() int64 {
+	return s.size
+}
+
+func (s *segmentedBodyStorage) NewReader() (io.ReadCloser, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parts == nil {
+		return nil, ErrStorageClosed
+	}
+	// 每个游标独立消费切片头。隐藏 WriteTo，让 HTTP 可以合并短片段的写入。
+	parts := slices.Clone(s.parts)
+	return io.NopCloser(struct{ io.Reader }{&parts}), nil
+}
+
+func (s *segmentedBodyStorage) Bytes() ([]byte, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parts == nil {
+		return nil, ErrStorageClosed
+	}
+	return bytes.Join(s.parts, nil), nil
+}
+
+func (s *segmentedBodyStorage) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.parts != nil {
+		s.parts = nil
+		DecrementMemoryBuffers(s.ownedBytes)
+	}
+	return nil
 }
 
 // CleanupOldCacheFiles 清理旧的缓存文件（用于启动时清理残留）

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 
@@ -124,7 +125,7 @@ func prepareResponsesFallback(c *gin.Context, info *relaycommon.RelayInfo, close
 		return nil, nil, nil
 	}
 	// 只有转换后的请求持有独立的出站存储。透传使用客户端存储，不允许改写。
-	storage, ok := closer.(common.BodyStorage)
+	storage, ok := closer.(interface{ Bytes() ([]byte, error) })
 	format := info.GetFinalRequestRelayFormat()
 	if !ok || info.ClientWs != nil || service.RelayOutputStarted(c) || c.Request.Context().Err() != nil ||
 		(info.RelayMode != relayconstant.RelayModeResponses && info.RelayMode != relayconstant.RelayModeResponsesCompact) ||
@@ -157,11 +158,106 @@ func responsesOutboundBody(c *gin.Context, info *relaycommon.RelayInfo, jsonData
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, nil, apiErr
 	}
-
 	logger.LogDebug(c, "requestBody: %s", jsonData)
+	if info.IsStream && info.ClientWs == nil {
+		if body, closer, ok := sharedResponsesOutboundBody(c, jsonData); ok {
+			return body, closer, nil
+		}
+	}
+
 	body, closer, err := relaycommon.NewOutboundJSONBody(jsonData)
 	if err != nil {
 		return nil, nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return body, closer, nil
+}
+
+const (
+	responsesBodySharingThreshold = 512 << 10
+	responsesBodySharingChunkMin  = 1 << 10
+)
+
+// sharedResponsesOutboundBody 只借用不可变的内存入站正文，避免流式请求在等待响应时同时保留整份改写正文。
+func sharedResponsesOutboundBody(c *gin.Context, jsonData []byte) (common.ReplayableBody, io.Closer, bool) {
+	if len(jsonData) < responsesBodySharingThreshold || common.ShouldUseDiskCache(int64(len(jsonData))) {
+		return nil, nil, false
+	}
+	value, exists := c.Get(common.KeyBodyStorage)
+	storage, ok := value.(common.BodyStorage)
+	if !exists || !ok || storage.IsDisk() || storage.Size() < responsesBodySharingThreshold {
+		return nil, nil, false
+	}
+	base, err := storage.Bytes()
+	if err != nil || len(base) < responsesBodySharingThreshold {
+		return nil, nil, false
+	}
+
+	parts, ownedBytes, ok := responsesBodyParts(base, jsonData)
+	if !ok {
+		return nil, nil, false
+	}
+	body, closer := common.NewSegmentedBody(parts, int64(len(jsonData)), ownedBytes)
+	return body, closer, true
+}
+
+// responsesBodyParts 仅按原顺序复用逐字节相同的长字符串，并复制较短的出站片段释放整份临时编码缓冲。
+func responsesBodyParts(base, body []byte) (net.Buffers, int64, bool) {
+	if bytes.Equal(base, body) {
+		return net.Buffers{base}, 0, true
+	}
+
+	var parts net.Buffers
+	sharedBytes := 0
+	baseOffset, gap, position := 0, 0, 0
+	for position < len(body) {
+		quote := bytes.IndexByte(body[position:], '"')
+		if quote < 0 {
+			break
+		}
+		start := position + quote + 1
+		end := start
+		for {
+			quote = bytes.IndexByte(body[end:], '"')
+			if quote < 0 {
+				end = len(body)
+				break
+			}
+			end += quote
+			backslashes := 0
+			for i := end - 1; i >= start && body[i] == '\\'; i-- {
+				backslashes++
+			}
+			if backslashes%2 == 0 {
+				break
+			}
+			end++
+		}
+		if end >= len(body) {
+			break
+		}
+
+		if end-start >= responsesBodySharingChunkMin {
+			chunk := body[start:end]
+			match := bytes.Index(base[baseOffset:], chunk)
+			if match < 0 {
+				break
+			}
+			match += baseOffset
+			parts = append(parts, body[gap:start], base[match:match+len(chunk)])
+			sharedBytes += len(chunk)
+			baseOffset = match + len(chunk)
+			gap = end
+		}
+		position = end + 1
+	}
+
+	ownedBytes := len(body) - sharedBytes
+	if sharedBytes < ownedBytes {
+		return nil, 0, false
+	}
+	parts = append(parts, body[gap:])
+	for i := 0; i < len(parts); i += 2 {
+		parts[i] = bytes.Clone(parts[i])
+	}
+	return parts, int64(ownedBytes), true
 }
