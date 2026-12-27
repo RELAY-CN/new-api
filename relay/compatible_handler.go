@@ -63,13 +63,14 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 	// 如果不支持StreamOptions，将StreamOptions设置为nil
 	if !info.SupportStreamOptions || !lo.FromPtrOr(request.Stream, false) {
 		request.StreamOptions = nil
-	} else {
-		// 如果支持StreamOptions，且请求中没有设置StreamOptions，根据配置文件设置StreamOptions
-		if constant.ForceStreamOption {
-			request.StreamOptions = &dto.StreamOptions{
-				IncludeUsage: true,
-			}
+	} else if constant.ForceStreamOption {
+		options := lo.FromPtr(request.StreamOptions)
+		options.IncludeUsage = true
+		// 客户端关闭用量时，只向上游请求结算所需的最终统计。
+		if !includeUsage && lo.FromPtr(options.ContinuousUsageStats) {
+			options.ContinuousUsageStats = nil
 		}
+		request.StreamOptions = &options
 	}
 
 	info.ShouldIncludeUsage = includeUsage
