@@ -21,21 +21,25 @@ type ResponsesToChatStreamState struct {
 
 	Usage *dto.Usage
 
-	sentStart                  bool
-	finalized                  bool
-	hasSentText                bool
-	sentAnnotationCount        int
-	sawToolCall                bool
-	hasSentReasoning           bool
-	needsReasoningSummaryBreak bool
-	nextToolIndex              int
-	toolByKey                  map[string]*responsesStreamTool
-	outputIndexToKey           map[int]string
-	itemIDToKey                map[string]string
-	callIDToKey                map[string]string
-	pendingArgsByOutputIndex   map[int]*strings.Builder
-	pendingArgsByItemID        map[string]*strings.Builder
-	usageText                  strings.Builder
+	sentStart                 bool
+	finalized                 bool
+	hasSentText               bool
+	sentAnnotationCount       int
+	sawToolCall               bool
+	hasSentReasoning          bool
+	reasoningPart             responsesReasoningPart
+	reasoningItemText         strings.Builder
+	reasoningOutputIndex      *int
+	reasoningItemID           string
+	reasoningTrailingNewlines int
+	nextToolIndex             int
+	toolByKey                 map[string]*responsesStreamTool
+	outputIndexToKey          map[int]string
+	itemIDToKey               map[string]string
+	callIDToKey               map[string]string
+	pendingArgsByOutputIndex  map[int]*strings.Builder
+	pendingArgsByItemID       map[string]*strings.Builder
+	usageText                 strings.Builder
 }
 
 type responsesStreamTool struct {
@@ -100,13 +104,9 @@ func ResponsesStreamEventToChatChunks(event *dto.ResponsesStreamResponse, state 
 	case responsesEventCreated:
 		state.applyResponseMetadata(event.Response)
 		return state.ensureStart(), nil
-	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta:
-		return state.reasoningDelta(event.Delta), nil
-	case responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
-		if state.hasSentReasoning {
-			state.needsReasoningSummaryBreak = true
-		}
-		return nil, nil
+	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta,
+		responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
+		return state.reasoningDelta(event), nil
 	case responsesEventOutputTextDelta:
 		return state.textDelta(event.Delta), nil
 	case responsesEventOutputTextAnnotationAdded:
@@ -220,7 +220,9 @@ func (s *ResponsesToChatStreamState) terminalOutputChunks(response *dto.OpenAIRe
 			chunks = append(chunks, annotationChunks...)
 			annotationOffset += responsesOutputAnnotationCount(out)
 		case out.Type == responsesOutputTypeReasoning && !hadSentReasoning:
-			chunks = append(chunks, s.reasoningDelta(reasoningOutputText(out))...)
+			chunks = append(chunks, s.reasoningDelta(&dto.ResponsesStreamResponse{
+				OutputIndex: &i, Item: out, Delta: reasoningOutputText(out),
+			})...)
 		case isResponsesToolOutputType(out.Type):
 			chunks = append(chunks, s.toolItem(&dto.ResponsesStreamResponse{Item: out})...)
 		}
@@ -287,20 +289,39 @@ func responsesOutputAnnotationCount(output *dto.ResponsesOutput) int {
 	return count
 }
 
-func (s *ResponsesToChatStreamState) reasoningDelta(delta string) []dto.ChatCompletionsStreamResponse {
+func (s *ResponsesToChatStreamState) reasoningDelta(event *dto.ResponsesStreamResponse) []dto.ChatCompletionsStreamResponse {
+	if event.Delta == "" && event.Text == nil &&
+		event.Type != responsesEventReasoningSummaryDone && event.Type != responsesEventReasoningTextDone {
+		return nil
+	}
+	itemID := responseStreamEventItemID(event)
+	newItem := (itemID != "" && s.reasoningItemID != "" && itemID != s.reasoningItemID) ||
+		(event.OutputIndex != nil && s.reasoningOutputIndex != nil && *event.OutputIndex != *s.reasoningOutputIndex)
+	if newItem {
+		s.reasoningPart = responsesReasoningPart{}
+		s.reasoningItemText.Reset()
+		s.reasoningItemID = ""
+		s.reasoningOutputIndex = nil
+	}
+	if itemID != "" {
+		s.reasoningItemID = itemID
+	}
+	if event.OutputIndex != nil {
+		s.reasoningOutputIndex = event.OutputIndex
+	}
+	delta := s.reasoningPart.delta(event, s.reasoningItemText.String())
 	if delta == "" {
 		return nil
 	}
-	if s.needsReasoningSummaryBreak {
-		if strings.HasPrefix(delta, "\n\n") {
-			s.needsReasoningSummaryBreak = false
-		} else if strings.HasPrefix(delta, "\n") {
-			delta = "\n" + delta
-			s.needsReasoningSummaryBreak = false
-		} else {
-			delta = "\n\n" + delta
-			s.needsReasoningSummaryBreak = false
-		}
+	firstInItem := s.reasoningItemText.Len() == 0
+	s.reasoningItemText.WriteString(delta)
+	if s.hasSentReasoning && firstInItem {
+		delta = responsesParagraphSeparator(s.reasoningTrailingNewlines, delta) + delta
+	}
+	if delta == "\n" {
+		s.reasoningTrailingNewlines = min(2, s.reasoningTrailingNewlines+1)
+	} else {
+		s.reasoningTrailingNewlines = trailingNewlines(delta)
 	}
 	s.usageText.WriteString(delta)
 	chunks := s.ensureStart()
@@ -692,14 +713,14 @@ type ResponsesBufferedAccumulator struct {
 }
 
 type responsesBufferedItem struct {
-	OutputIndex         *int
-	Done                *dto.ResponsesOutput
-	Type                string
-	ID                  string
-	Text                strings.Builder
-	Annotations         []any
-	ToolIndex           int
-	NeedsReasoningBreak bool
+	OutputIndex   *int
+	Done          *dto.ResponsesOutput
+	Type          string
+	ID            string
+	Text          strings.Builder
+	Annotations   []any
+	ToolIndex     int
+	ReasoningPart responsesReasoningPart
 }
 
 type responsesBufferedTool struct {
@@ -736,21 +757,13 @@ func (a *ResponsesBufferedAccumulator) ProcessEvent(event *dto.ResponsesStreamRe
 			item.Annotations = append(item.Annotations, annotation)
 		}
 	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta:
-		item := a.ensureItem(event, responsesOutputTypeReasoning)
-		if item.NeedsReasoningBreak {
-			appendSeparatedText(&item.Text, event.Delta)
-			item.NeedsReasoningBreak = false
-		} else {
-			item.Text.WriteString(event.Delta)
+		if event.Delta == "" {
+			return
 		}
+		fallthrough
 	case responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
 		item := a.ensureItem(event, responsesOutputTypeReasoning)
-		if item.Text.Len() == 0 && event.Text != nil {
-			item.Text.WriteString(*event.Text)
-		}
-		if item.Text.Len() > 0 {
-			item.NeedsReasoningBreak = true
-		}
+		item.Text.WriteString(item.ReasoningPart.delta(event, item.Text.String()))
 	case responsesEventOutputItemAdded, responsesEventOutputItemDone:
 		if event.Item == nil {
 			return

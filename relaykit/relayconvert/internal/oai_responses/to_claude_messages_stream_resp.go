@@ -28,17 +28,17 @@ type ResponsesToClaudeStreamState struct {
 }
 
 type responsesClaudeStreamBlock struct {
-	Index               int
-	Kind                string
-	ItemID              string
-	CallID              string
-	Name                string
-	Started             bool
-	Stopped             bool
-	Value               strings.Builder
-	SentBytes           int
-	AnnotationCount     int
-	NeedsReasoningBreak bool
+	Index           int
+	Kind            string
+	ItemID          string
+	CallID          string
+	Name            string
+	Started         bool
+	Stopped         bool
+	Value           strings.Builder
+	SentBytes       int
+	AnnotationCount int
+	ReasoningPart   responsesReasoningPart
 }
 
 func NewResponsesToClaudeStreamState(id string, model string) *ResponsesToClaudeStreamState {
@@ -100,29 +100,20 @@ func (s *ResponsesToClaudeStreamState) ConvertChunk(event *dto.ResponsesStreamRe
 	case responsesEventCreated:
 		return s.ensureMessageStart(estimatedInputTokens), s.Usage, nil
 	case responsesEventReasoningSummaryDelta, responsesEventReasoningTextDelta:
-		block, err := s.ensureBlock(event, "thinking")
-		if err != nil {
-			return nil, s.Usage, err
+		if event.Delta == "" {
+			return nil, s.Usage, nil
 		}
-		delta := event.Delta
-		if block.NeedsReasoningBreak && delta != "" {
-			delta = separatedResponsesDelta(delta)
-			block.NeedsReasoningBreak = false
-		}
-		return s.appendDelta(block, delta, estimatedInputTokens), s.Usage, nil
+		fallthrough
 	case responsesEventReasoningSummaryDone, responsesEventReasoningTextDone:
 		block, err := s.ensureBlock(event, "thinking")
 		if err != nil {
 			return nil, s.Usage, err
 		}
-		var responses []*dto.ClaudeResponse
-		if event.Text != nil {
-			responses = append(responses, s.mergeFinalValue(block, *event.Text, estimatedInputTokens)...)
+		if block.Stopped {
+			return nil, s.Usage, nil
 		}
-		if block.Value.Len() > 0 {
-			block.NeedsReasoningBreak = true
-		}
-		return responses, s.Usage, nil
+		delta := block.ReasoningPart.delta(event, block.Value.String())
+		return s.appendDelta(block, delta, estimatedInputTokens), s.Usage, nil
 	case responsesEventOutputTextDelta:
 		block, err := s.ensureBlock(event, "text")
 		if err != nil {
@@ -489,14 +480,4 @@ func (s *ResponsesToClaudeStreamState) finish(response *dto.OpenAIResponsesRespo
 	)
 	s.done = true
 	return responses, nil
-}
-
-func separatedResponsesDelta(delta string) string {
-	if strings.HasPrefix(delta, "\n\n") {
-		return delta
-	}
-	if strings.HasPrefix(delta, "\n") {
-		return "\n" + delta
-	}
-	return "\n\n" + delta
 }

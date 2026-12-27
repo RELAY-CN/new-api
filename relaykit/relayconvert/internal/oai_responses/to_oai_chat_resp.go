@@ -346,20 +346,81 @@ func appendSeparatedText(builder *strings.Builder, text string) {
 		return
 	}
 	if builder.Len() > 0 {
-		current := builder.String()
-		trailingNewlines := 0
-		for index := len(current) - 1; index >= 0 && trailingNewlines < 2 && current[index] == '\n'; index-- {
-			trailingNewlines++
-		}
-		leadingNewlines := 0
-		for leadingNewlines < len(text) && leadingNewlines < 2 && text[leadingNewlines] == '\n' {
-			leadingNewlines++
-		}
-		for missing := 2 - trailingNewlines - leadingNewlines; missing > 0; missing-- {
-			builder.WriteByte('\n')
-		}
+		builder.WriteString(responsesParagraphSeparator(trailingNewlines(builder.String()), text))
 	}
 	builder.WriteString(text)
+}
+
+func trailingNewlines(text string) int {
+	if strings.HasSuffix(text, "\n\n") {
+		return 2
+	}
+	if strings.HasSuffix(text, "\n") {
+		return 1
+	}
+	return 0
+}
+
+func responsesParagraphSeparator(trailing int, text string) string {
+	missing := 2 - trailing
+	for i := 0; i < len(text) && missing > 0 && text[i] == '\n'; i++ {
+		missing--
+	}
+	return "\n\n"[:missing]
+}
+
+type responsesReasoningPart struct {
+	index *int
+	start int
+	done  bool
+}
+
+func (p *responsesReasoningPart) advance(index *int) bool {
+	// 缺少段索引的兼容上游仍使用 done 标记段边界。
+	newPart := p.done
+	if p.index != nil && index != nil {
+		newPart = *p.index != *index
+	}
+	if index != nil || newPart {
+		p.index = index
+	}
+	p.done = false
+	return newPart
+}
+
+func (p *responsesReasoningPart) delta(event *dto.ResponsesStreamResponse, current string) string {
+	index := cmp.Or(event.SummaryIndex, event.ContentIndex)
+	delta := event.Delta
+	done := event.Type == responsesEventReasoningSummaryDone || event.Type == responsesEventReasoningTextDone
+	if done {
+		if event.Text == nil || *event.Text == "" {
+			p.done = current != ""
+			return ""
+		}
+		delta = *event.Text
+		if p.index == nil || index == nil || *p.index == *index {
+			// 快照只覆盖当前段，已输出的前缀和段间换行不能重复发送。
+			p.done = true
+			tail, ok := strings.CutPrefix(delta, current[p.start:])
+			if !ok {
+				return ""
+			}
+			if index != nil {
+				p.index = index
+			}
+			return tail
+		}
+	}
+	if delta == "" {
+		return ""
+	}
+	if p.advance(index) && current != "" {
+		separator := responsesParagraphSeparator(trailingNewlines(current), delta)
+		p.start = len(current) + len(separator)
+		delta = separator + delta
+	}
+	p.done = done
+	return delta
 }
 
 func ensureIncompleteResponse(resp *dto.OpenAIResponsesResponse) *dto.OpenAIResponsesResponse {
