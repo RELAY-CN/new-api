@@ -135,7 +135,6 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 						content.WriteByte(')')
 					}
 				} else if part.FunctionCall != nil {
-					choice.FinishReason = types.FinishReasonToolCalls
 					if call := geminiResponseToolCall(&part); call != nil {
 						toolCalls = append(toolCalls, *call)
 					}
@@ -166,8 +165,11 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			}
 			choice.Message.SetStringContent(content.String())
 		}
-		if candidate.FinishReason != nil {
-			switch *candidate.FinishReason {
+		reason := candidate.FinishReason
+		if len(choice.Message.ToolCalls) > 0 && (reason == nil || *reason == "" || *reason == "STOP") {
+			choice.FinishReason = types.FinishReasonToolCalls
+		} else if reason != nil {
+			switch *reason {
 			case "STOP":
 				choice.FinishReason = types.FinishReasonStop
 			case "MAX_TOKENS", "CONTINUATION":
@@ -177,10 +179,6 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			default:
 				choice.FinishReason = types.FinishReasonContentFilter
 			}
-		}
-		// 工具结束原因属于单个 candidate，且不能覆盖截断或安全拦截状态。
-		if len(choice.Message.ToolCalls) > 0 && (candidate.FinishReason == nil || *candidate.FinishReason == "" || *candidate.FinishReason == "STOP") {
-			choice.FinishReason = types.FinishReasonToolCalls
 		}
 		choice.Message.Annotations = groundingAnnotationsToChat(candidate.GroundingMetadata, textParts, choice.Message.StringContent())
 

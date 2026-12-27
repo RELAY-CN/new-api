@@ -327,4 +327,12 @@ func TestClaudeBillingLinesPreserveSystemInstructions(t *testing.T) {
 	require.Len(t, parts, 1)
 	assert.Equal(t, "Keep this.", parts[0].Text)
 	assert.JSONEq(t, string(control), string(parts[0].CacheControl))
+
+	req.Model = "openai/gpt-5"
+	responses, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, &convmeta.Values{
+		ChannelMetaAttached: true, UpstreamModelName: req.Model, Options: &convmeta.Options{OpenRouterDialect: true},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, responses.Instructions)
+	assert.JSONEq(t, `[{"role":"developer","content":[{"type":"input_text","text":"Keep this.","prompt_cache_breakpoint":{"mode":"explicit"}}]}]`, string(responses.Input))
 }

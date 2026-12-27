@@ -1,8 +1,9 @@
 package model
 
 import (
+	"cmp"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -80,10 +81,19 @@ func InitChannelCache() {
 	for group := range groups {
 		newGroup2model2channels[group] = make(map[string][]int)
 	}
+	enabledChannels := make([]*Channel, 0, len(channels))
 	for _, channel := range channels {
-		if channel.Status != common.ChannelStatusEnabled {
-			continue // skip disabled channels
+		if channel.Status == common.ChannelStatusEnabled {
+			enabledChannels = append(enabledChannels, channel)
 		}
+	}
+	// Sort enabled channels once by descending priority so every (group, model)
+	// bucket is populated in descending priority order without per-bucket sorts.
+	slices.SortFunc(enabledChannels, func(a, b *Channel) int {
+		return cmp.Compare(b.GetPriority(), a.GetPriority())
+	})
+	for _, channel := range enabledChannels {
+		models := channel.GetModels()
 		for group := range strings.SplitSeq(channel.Group, ",") {
 			// Channels and abilities are read in two queries without a shared
 			// snapshot, and a channel write updates the two tables separately.
@@ -96,19 +106,9 @@ func InitChannelCache() {
 				model2channels = make(map[string][]int)
 				newGroup2model2channels[group] = model2channels
 			}
-			for _, model := range channel.GetModels() {
+			for _, model := range models {
 				model2channels[model] = append(model2channels[model], channel.Id)
 			}
-		}
-	}
-
-	// sort by priority
-	for group, model2channels := range newGroup2model2channels {
-		for model, channels := range model2channels {
-			sort.Slice(channels, func(i, j int) bool {
-				return newChannelId2channel[channels[i]].GetPriority() > newChannelId2channel[channels[j]].GetPriority()
-			})
-			newGroup2model2channels[group][model] = channels
 		}
 	}
 
@@ -155,6 +155,8 @@ func GetRandomSatisfiedChannel(
 	filters []dto.ChannelFilter,
 	admission ...ChannelAdmission,
 ) (*Channel, error) {
+	retry = max(retry, 0)
+
 	// if memory cache is disabled, get channel directly from database
 	if !common.MemoryCacheEnabled {
 		return GetChannel(group, model, retry, filters, admission...)
