@@ -24,6 +24,7 @@ import type { AffinityRule } from './types'
 // https://github.com/openai/codex/commit/ebdd8795e924a8149b616e46ca2ed7848c207a4b
 const CODEX_CLI_HEADER_PASSTHROUGH_HEADERS = [
   'Originator',
+  'Version',
   'Session_id',
   'Thread_id',
   'Session-Id',
@@ -44,6 +45,7 @@ const CODEX_CLI_HEADER_PASSTHROUGH_HEADERS = [
 ]
 
 const CLAUDE_CLI_HEADER_PASSTHROUGH_HEADERS = [
+  'X-Claude-Code-Session-Id',
   'X-Stainless-Arch',
   'X-Stainless-Lang',
   'X-Stainless-Os',
@@ -71,45 +73,55 @@ function buildPassHeadersTemplate(headers: string[]) {
   }
 }
 
-function buildCodexPassHeadersTemplate() {
-  return {
-    operations: [
-      {
-        mode: 'pass_headers',
-        value: [...CODEX_CLI_HEADER_PASSTHROUGH_HEADERS],
-        keep_origin: true,
-      },
-    ],
-  }
-}
-
 export type RuleTemplate = Omit<AffinityRule, 'id'>
 
 export const RULE_TEMPLATES: Record<string, RuleTemplate> = {
   codexCli: {
-    name: 'codex cli trace',
-    model_regex: ['^gpt-.*$'],
-    path_regex: ['/v1/responses'],
-    key_sources: [{ type: 'gjson', path: 'prompt_cache_key' }],
-    param_override_template: buildCodexPassHeadersTemplate(),
+    name: 'codex cli session',
+    user_agent_include: [
+      'codex_cli_rs/',
+      'codex_exec/',
+      'codex desktop/',
+      'codex-tui/',
+    ],
+    model_regex: ['^.+$'],
+    path_regex: ['^/v1/responses(/compact)?$'],
+    key_sources: [
+      { type: 'gjson', path: 'prompt_cache_key' },
+      { type: 'request_header', key: 'Thread-Id' },
+      { type: 'request_header', key: 'Thread_id' },
+      { type: 'gjson', path: 'client_metadata.thread_id' },
+      { type: 'request_header', key: 'Session-Id' },
+      { type: 'request_header', key: 'Session_id' },
+      { type: 'gjson', path: 'client_metadata.session_id' },
+    ],
+    param_override_template: buildPassHeadersTemplate(
+      CODEX_CLI_HEADER_PASSTHROUGH_HEADERS
+    ),
     value_regex: '',
     ttl_seconds: 0,
-    skip_retry_on_failure: true,
+    session_mode: 'inherit',
+    skip_retry_on_failure: false,
     include_using_group: true,
     include_model_name: false,
     include_rule_name: true,
   },
   claudeCli: {
-    name: 'claude cli trace',
-    model_regex: ['^claude-.*$'],
-    path_regex: ['/v1/messages'],
-    key_sources: [{ type: 'gjson', path: 'metadata.user_id' }],
+    name: 'claude cli session',
+    user_agent_include: ['claude-cli/'],
+    model_regex: ['^.+$'],
+    path_regex: ['^/v1/messages$'],
+    key_sources: [
+      { type: 'gjson', path: 'metadata.user_id' },
+      { type: 'request_header', key: 'X-Claude-Code-Session-Id' },
+    ],
     param_override_template: buildPassHeadersTemplate(
       CLAUDE_CLI_HEADER_PASSTHROUGH_HEADERS
     ),
     value_regex: '',
     ttl_seconds: 0,
-    skip_retry_on_failure: true,
+    session_mode: 'inherit',
+    skip_retry_on_failure: false,
     include_using_group: true,
     include_model_name: false,
     include_rule_name: true,

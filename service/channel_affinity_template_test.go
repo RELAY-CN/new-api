@@ -261,6 +261,49 @@ func TestGetPreferredChannelByAffinity_RequestHeaderKeySource(t *testing.T) {
 	require.Equal(t, buildChannelAffinityKeyHint(affinityValue), meta.KeyHint)
 }
 
+func TestCLIAffinityAcrossModelAliases(t *testing.T) {
+	for _, tc := range []struct{ name, path, model, body, header, userAgent, rule string }{
+		{"claude compatibility", "/v1/messages", "gpt-4o-mini", `{"metadata":{"user_id":"claude-compat"}}`, "", "claude-cli/2.1.321 (external, cli)", "claude cli session"},
+		{"claude session header", "/v1/messages", "local/model-cc", `{}`, "X-Claude-Code-Session-Id", "claude-cli/2.1.321 (external, cli)", "claude cli session"},
+		{"codex thread header", "/v1/responses", "local/model-gg", `{}`, "Thread-Id", "codex_cli_rs/0.200.0", "codex cli session"},
+		{"codex metadata", "/v1/responses", "o3", `{"client_metadata":{"thread_id":"codex-thread"}}`, "", "codex_exec/0.200.0", "codex cli session"},
+		{"codex desktop compact", "/v1/responses/compact", "o3", `{}`, "Session_id", "Codex Desktop/0.162.3", "codex cli session"},
+		{"legacy codex", "/v1/responses", "gpt-5", `{"prompt_cache_key":"legacy-codex"}`, "", "ordinary-client/1.0", "codex cli trace"},
+		{"legacy claude", "/v1/messages", "claude-sonnet-4-5", `{"metadata":{"user_id":"legacy-claude"}}`, "", "ordinary-client/1.0", "claude cli trace"},
+		{"ordinary responses client on alias", "/v1/responses", "o3", `{"prompt_cache_key":"generic"}`, "Thread-Id", "ordinary-client/1.0", ""},
+		{"ordinary messages client on alias", "/v1/messages", "gpt-5", `{"metadata":{"user_id":"generic"}}`, "X-Claude-Code-Session-Id", "ordinary-client/1.0", ""},
+		{"cli without a session key", "/v1/responses", "o3", `{}`, "", "codex_exec/0.200.0", ""},
+		{"wrong protocol", "/v1/messages", "gpt-5", `{}`, "Thread-Id", "codex_exec/0.200.0", ""},
+		{"gemini bridge without session", "/v1beta/models/gpt-4o-mini-gg:streamGenerateContent", "gpt-4o-mini-gg", `{}`, "", "codex_exec/0.200.0", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for turn := range 2 {
+				ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+				ctx.Request = httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(tc.body))
+				t.Cleanup(func() { common.CleanupBodyStorage(ctx) })
+				if tc.userAgent != "" {
+					ctx.Request.Header.Set("User-Agent", tc.userAgent)
+				}
+				if tc.header != "" {
+					ctx.Request.Header.Set(tc.header, tc.name)
+				}
+				id, found := GetPreferredChannelByAffinity(ctx, tc.model, t.Name())
+				require.Equal(t, tc.rule, RequestPolicy(ctx).RuleName)
+				if turn == 0 {
+					require.False(t, found)
+					RecordChannelAffinity(ctx, 27)
+					t.Cleanup(func() { ClearCurrentChannelAffinityCache(ctx) })
+				} else if tc.rule != "" {
+					require.True(t, found)
+					assert.Equal(t, 27, id)
+				} else {
+					assert.False(t, found)
+				}
+			}
+		})
+	}
+}
+
 func TestClearCurrentChannelAffinityCache(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 
