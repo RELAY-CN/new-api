@@ -882,6 +882,48 @@ func TestResponsesWebSocketInitialUpstreamRejectionRefundsReservation(t *testing
 	}
 }
 
+func TestResponsesWebSocketImageToolGroupDenialRetriesWithoutOptionalTool(t *testing.T) {
+	received := make(chan []byte, 2)
+	secondRequestSent := make(chan struct{})
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+		_, first, err := ws.ReadMessage()
+		if !assert.NoError(t, err) {
+			return
+		}
+		received <- first
+		if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","status":403,"error":{"type":"permission_error","message":"Image generation is not enabled for this group"}}`))) {
+			return
+		}
+		_, retry, err := ws.ReadMessage()
+		if !assert.NoError(t, err) {
+			return
+		}
+		received <- retry
+		if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.completed","response":{"id":"resp_image_fallback","status":"completed","usage":{"input_tokens":1000,"output_tokens":10,"total_tokens":1010}}}`))) {
+			return
+		}
+		close(secondRequestSent)
+		_, _, _ = ws.ReadMessage()
+	})
+
+	request := `{"type":"response.create","model":"ws-billing","input":"hello","tools":[{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}],"tool_choice":"auto"}`
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(request)))
+	completed := readResponsesWSTestEvent(t, fixture.client)
+	assert.Equal(t, "response.completed", completed["type"])
+	select {
+	case <-secondRequestSent:
+	case <-time.After(3 * time.Second):
+		t.Fatal("the retried response.create was not sent upstream")
+	}
+	first := <-received
+	retry := <-received
+	assert.Contains(t, string(first), `"image_gen"`)
+	assert.NotContains(t, string(retry), `"image_gen"`)
+	assert.Contains(t, string(retry), `"input":"hello"`)
+	assertResponsesWSAccounting(t, fixture, []int{1000})
+	fixture.closeAndWait(t)
+}
+
 func TestClaudeResponsesFailureFixedPrice(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

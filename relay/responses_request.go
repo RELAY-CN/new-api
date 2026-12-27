@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -17,6 +18,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 )
@@ -111,11 +113,20 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 	return adaptor, body, closer, nil
 }
 
-func prepareAgentContextFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+func prepareResponsesFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer, rejection *types.NewAPIError) (common.ReplayableBody, io.Closer, *types.NewAPIError) {
+	var normalize func([]byte) ([]byte, error)
+	switch {
+	case rejection.StatusCode == http.StatusBadRequest && strings.Contains(strings.ToLower(rejection.Error()), "function_call_output requires call_id"):
+		normalize = codex.NormalizeAgentContext
+	case isResponsesImageGroupPermissionDenial(info, rejection):
+		normalize = codex.WithoutOptionalImageTool
+	default:
+		return nil, nil, nil
+	}
 	// 只有转换后的请求持有独立的出站存储。透传使用客户端存储，不允许改写。
 	storage, ok := closer.(common.BodyStorage)
 	format := info.GetFinalRequestRelayFormat()
-	if !ok || info.ClientWs != nil || c.Writer.Written() || c.Request.Context().Err() != nil ||
+	if !ok || info.ClientWs != nil || service.RelayOutputStarted(c) || c.Request.Context().Err() != nil ||
 		(info.RelayMode != relayconstant.RelayModeResponses && info.RelayMode != relayconstant.RelayModeResponsesCompact) ||
 		(format != types.RelayFormatOpenAIResponses && format != types.RelayFormatOpenAIResponsesCompaction) {
 		return nil, nil, nil
@@ -125,7 +136,7 @@ func prepareAgentContextFallback(c *gin.Context, info *relaycommon.RelayInfo, cl
 	if err != nil {
 		return nil, nil, types.NewError(err, types.ErrorCodeReadRequestBodyFailed, types.ErrOptionWithSkipRetry())
 	}
-	normalized, err := codex.NormalizeAgentContext(raw)
+	normalized, err := normalize(raw)
 	if err != nil {
 		return nil, nil, newConvertRequestFailedError(c, info, err)
 	}
@@ -133,6 +144,12 @@ func prepareAgentContextFallback(c *gin.Context, info *relaycommon.RelayInfo, cl
 		return nil, nil, nil
 	}
 	return responsesOutboundBody(c, info, normalized)
+}
+
+func isResponsesImageGroupPermissionDenial(info *relaycommon.RelayInfo, rejection *types.NewAPIError) bool {
+	return info != nil && rejection != nil && info.RelayMode == relayconstant.RelayModeResponses &&
+		rejection.StatusCode == http.StatusForbidden && rejection.Error() == "Image generation is not enabled for this group" &&
+		rejection.ToOpenAIError().Type == "permission_error"
 }
 
 func responsesOutboundBody(c *gin.Context, info *relaycommon.RelayInfo, jsonData []byte) (common.ReplayableBody, io.Closer, *types.NewAPIError) {

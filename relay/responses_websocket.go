@@ -23,12 +23,14 @@ import (
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -248,6 +250,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	modelName := create.Request.Model
 	started := time.Now()
 	var info *relaycommon.RelayInfo
+	var upstreamPayload []byte
 	billingPrepared := false
 	var ingressSteps []relaycommon.RequestPluginStep
 	var ingressRecord []relaycommon.RequestPluginRecord
@@ -334,13 +337,12 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			return apiErr
 		}
 		billingPrepared = true
-		var payload []byte
-		payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
+		upstreamPayload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 		if apiErr != nil {
 			recordResponsesWSPluginError(c, info, apiErr)
 			return apiErr
 		}
-		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
+		if err := s.writeTarget(websocket.TextMessage, upstreamPayload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
@@ -374,8 +376,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 			info.RetryIndex = retry.GetRetry()
 			policy.BeginAttempt(channel, info.UsingGroup)
-			var payload []byte
-			payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
+			upstreamPayload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 			if apiErr != nil {
 				recordResponsesWSPluginError(c, info, apiErr)
 				return apiErr
@@ -400,7 +401,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				return types.NewError(context.Canceled, types.ErrorCodeBadResponse, types.ErrOptionLocal(), types.ErrOptionWithSkipRetry())
 			}
 			defer watchWebSocketTarget(c.Request.Context(), target)()
-			if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
+			if err := s.writeTarget(websocket.TextMessage, upstreamPayload); err != nil {
 				state.closeCode = websocket.CloseInternalServerErr
 				return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 			}
@@ -469,6 +470,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	idle := time.NewTimer(timeout)
 	defer idle.Stop()
 	accepted := false
+	imageToolFallbackTried := false
 	var pendingControl []byte
 	var sentControl []byte
 	// cancelled is set once the response.cancel of a stop went upstream.
@@ -559,6 +561,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					rejected := types.WithOpenAIError(*rejection.Error, rejection.Status, types.ErrOptionWithSkipRetry())
 					if rejected.StatusCode < 400 || rejected.StatusCode > 599 {
 						rejected.StatusCode = http.StatusBadRequest
+					}
+					if !imageToolFallbackTried && isResponsesImageGroupPermissionDenial(info, rejected) {
+						retryPayload, changed, fallbackErr := prepareResponsesWSImageToolFallback(c, info, upstreamPayload, create)
+						if fallbackErr != nil {
+							return fallbackErr
+						}
+						if changed {
+							if err := s.writeTarget(websocket.TextMessage, retryPayload); err != nil {
+								state.closeCode = websocket.CloseInternalServerErr
+								return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+							}
+							upstreamPayload = retryPayload
+							imageToolFallbackTried = true
+							continue
+						}
 					}
 					return rejected
 				}
@@ -808,6 +825,37 @@ func buildResponsesWSCreatePayload(c *gin.Context, info *relaycommon.RelayInfo, 
 		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return event, nil
+}
+
+func prepareResponsesWSImageToolFallback(c *gin.Context, info *relaycommon.RelayInfo, payload []byte, create responsesWSCreateRequest) ([]byte, bool, *types.NewAPIError) {
+	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+		return nil, false, nil
+	}
+	request := ojson.NewDoc(payload)
+	for _, key := range []string{"type", "event_id", "stream_id", "generate", "background", "stream", "stream_options"} {
+		if err := relaycommon.DeleteJSONMember(request, key); err != nil {
+			return nil, false, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	requestBody := request.Bytes()
+	if !ojson.GetBytesNoCopy(requestBody, "@this").IsObject() {
+		return nil, false, nil
+	}
+	normalized, err := codex.WithoutOptionalImageTool(requestBody)
+	if err != nil {
+		return nil, false, newConvertRequestFailedError(c, info, err)
+	}
+	if bytes.Equal(requestBody, normalized) {
+		return nil, false, nil
+	}
+	if apiErr := requestplugin.Egress(c, info, normalized); apiErr != nil {
+		return nil, false, apiErr
+	}
+	retryPayload, err := buildResponsesWSCreateEvent(normalized, create.Generate, create.StreamID)
+	if err != nil {
+		return nil, false, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	return retryPayload, true, nil
 }
 
 func (s *responsesWSSession) startTargetReader(target *websocket.Conn, upstreamURLs []string) {

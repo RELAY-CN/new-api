@@ -255,6 +255,71 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 	}
 }
 
+func TestResponsesImageToolGroupDenial(t *testing.T) {
+	service.InitHttpClient()
+	const catalog = `{"type":"namespace","name":"image_gen","tools":[{"type":"function","name":"imagegen"}]}`
+	const other = `{"type":"function","name":"search","parameters":{"type":"object"}}`
+	const denied = `{"error":{"message":"Image generation is not enabled for this group","type":"permission_error"}}`
+	for _, tc := range []struct {
+		name, fields       string
+		retry, passthrough bool
+	}{
+		{name: "optional catalog", fields: `"tools":[` + catalog + `,` + other + `],"tool_choice":"auto"`, retry: true},
+		{name: "duplicate catalogs", fields: `"tools":[` + catalog + `,` + catalog + `,` + other + `],"tool_choice":"auto"`, retry: true},
+		{name: "only catalog", fields: `"tools":[` + catalog + `]`, retry: true},
+		{name: "only duplicate catalogs", fields: `"tools":[` + catalog + `,` + catalog + `],"tool_choice":"auto"`, retry: true},
+		{name: "native image generation", fields: `"tools":[` + catalog + `,{"type":"image_generation"}]`},
+		{name: "forced tool", fields: `"tools":[` + catalog + `],"tool_choice":"required"`},
+		{name: "selected function", fields: `"tools":[` + catalog + `],"tool_choice":{"type":"function","name":"imagegen"}`},
+		{name: "unrelated tool", fields: `"tools":[` + other + `]`},
+		{name: "passthrough", fields: `"tools":[` + catalog + `]`, passthrough: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				body, err := io.ReadAll(r.Body)
+				assert.NoError(t, err)
+				requests = append(requests, string(body))
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = io.WriteString(w, denied)
+			}))
+			defer upstream.Close()
+			raw := `{"model":"gpt-5","input":"hello",` + tc.fields + `}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-5")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeSub2API)
+			common.SetContextKey(c, constant.ContextKeyChannelBaseUrl, upstream.URL)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.UnmarshalJsonStr(raw, &req))
+			apiErr := ResponsesHelper(c, relaycommon.GenRelayInfoResponses(c, &req))
+			upstream.Close()
+			require.NotNil(t, apiErr)
+			assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
+			assert.Equal(t, "permission_error", apiErr.ToOpenAIError().Type)
+			if !tc.retry {
+				require.Len(t, requests, 1)
+				return
+			}
+			require.Len(t, requests, 2)
+			assert.Contains(t, requests[0], `"image_gen"`)
+			assert.NotContains(t, requests[1], `"image_gen"`)
+			assert.Equal(t, "hello", gjson.Get(requests[1], "input").Str)
+			if strings.Contains(tc.fields, other) {
+				assert.JSONEq(t, other, gjson.Get(requests[1], "tools.0").Raw)
+				assert.Equal(t, "auto", gjson.Get(requests[1], "tool_choice").Str)
+			} else {
+				assert.False(t, gjson.Get(requests[1], "tools").Exists())
+				assert.False(t, gjson.Get(requests[1], "tool_choice").Exists())
+			}
+		})
+	}
+}
+
 func TestCodexPageContextPreservesHistoryAndFragments(t *testing.T) {
 	const input = `{"previous_response_id":"resp_1","input":[
 		{"type":"function_call","call_id":"call_real","name":"read_file","arguments":"{}"},
