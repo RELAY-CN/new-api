@@ -425,25 +425,30 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta
 		Role:  "assistant",
 		Model: openAIResponse.Model,
 	}
+	var sawRefusal, truncated bool
 	for _, choice := range openAIResponse.Choices {
 		stopReason = stopReasonOpenAI2Claude(choice.FinishReason)
+		textContent, refusal := claudeMessageText(choice.Message)
+		refused := refusal != "" || stopReason == "refusal"
+		sawRefusal = sawRefusal || refused
+		truncated = truncated || stopReason == "max_tokens"
 		reasoningContent := choice.Message.GetReasoningContent()
-		textContent := choice.Message.StringContent()
 		toolCalls := choice.Message.ParseToolCalls()
 		if reasoningContent != "" {
 			claudeContent := dto.ClaudeMediaMessage{Type: "thinking"}
 			claudeContent.Thinking = kitutil.GetPointer(reasoningContent)
 			contents = append(contents, claudeContent)
 		}
-		if textContent != "" || (reasoningContent == "" && len(toolCalls) == 0) {
-			claudeContent := dto.ClaudeMediaMessage{}
-			claudeContent.Type = "text"
-			claudeContent.SetText(textContent)
+		if textContent != "" || (!refused && reasoningContent == "" && len(toolCalls) == 0) {
+			claudeContent := dto.ClaudeMediaMessage{Type: "text", Text: &textContent}
 			citations := chatAnnotationsToClaude(choice.Message.Annotations, textContent)
 			if len(citations) > 0 {
 				claudeContent.Citations, _ = kitutil.Marshal(citations)
 			}
 			contents = append(contents, claudeContent)
+		}
+		if refusal != "" {
+			contents = append(contents, dto.ClaudeMediaMessage{Type: "text", Text: &refusal})
 		}
 		for _, toolUse := range toolCalls {
 			claudeContent := dto.ClaudeMediaMessage{}
@@ -463,9 +468,38 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta
 	}
 	claudeResponse.Content = contents
 	claudeResponse.StopReason = stopReason
+	// 多个候选合成一条消息时，截断优先于拒答，普通结束不能覆盖拒答。
+	if sawRefusal && truncated {
+		claudeResponse.StopReason = "max_tokens"
+	} else if sawRefusal {
+		claudeResponse.StopReason = "refusal"
+	}
 	claudeResponse.Usage = buildClaudeUsageFromOpenAIUsage(&openAIResponse.Usage)
 
 	return claudeResponse
+}
+
+func claudeMessageText(message dto.Message) (string, string) {
+	if text, ok := message.Content.(string); ok || message.Content == nil {
+		if message.Refusal != nil {
+			return text, *message.Refusal
+		}
+		return text, ""
+	}
+	// 引用偏移基于拼接后的正文，拒答单独成块。部分上游会省略 assistant 角色。
+	message.Role = cmp.Or(message.Role, "assistant")
+	var text, refusal strings.Builder
+	for _, part := range message.ContentWithRefusal() {
+		switch part.Type {
+		case dto.ContentTypeText:
+			text.WriteString(part.Text)
+		case dto.ContentTypeRefusal:
+			if part.Refusal != nil {
+				refusal.WriteString(*part.Refusal)
+			}
+		}
+	}
+	return text.String(), refusal.String()
 }
 
 func stopReasonOpenAI2Claude(reason string) string {

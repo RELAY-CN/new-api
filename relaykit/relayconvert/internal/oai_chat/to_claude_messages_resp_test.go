@@ -106,6 +106,66 @@ func TestResponseOpenAI2ClaudePreservesReasoningBeforeText(t *testing.T) {
 	assert.Equal(t, "final answer", resp.Content[1].GetText())
 }
 
+func TestResponseOpenAI2ClaudeRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, finish, text, stop string
+	}{
+		{"no role", `{"content":null,"refusal":"declined"}`, "stop", "declined", "refusal"},
+		{"truncated", `{"role":"assistant","content":"","refusal":"part"}`, "length", "part", "max_tokens"},
+		{"empty", `{"content":"ok","refusal":""}`, "stop", "ok", "end_turn"},
+		{"empty message", `{"content":null,"refusal":""}`, "stop", "", "end_turn"},
+		{"array only", `{"content":[{"type":"refusal","refusal":"declined"}]}`, "stop", "declined", "refusal"},
+		{"filtered", `{"content":"partial","refusal":null}`, "content_filter", "partial", "refusal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			choice := dto.OpenAITextResponseChoice{FinishReason: tc.finish}
+			require.NoError(t, kitutil.UnmarshalJsonStr(tc.message, &choice.Message))
+			resp := ResponseOpenAI2Claude(&dto.OpenAITextResponse{Choices: []dto.OpenAITextResponseChoice{choice}}, nil)
+			require.Len(t, resp.Content, 1)
+			assert.Equal(t, "text", resp.Content[0].Type)
+			assert.Equal(t, tc.text, resp.Content[0].GetText())
+			assert.Equal(t, tc.stop, resp.StopReason)
+		})
+	}
+}
+
+func TestResponseOpenAI2ClaudeRefusalWithToolAndCitations(t *testing.T) {
+	var response dto.OpenAITextResponse
+	require.NoError(t, kitutil.UnmarshalJsonStr(`{"choices":[{"finish_reason":"tool_calls","message":{
+		"role":"assistant","reasoning_content":"thinking",
+		"content":[{"type":"text","text":"sou"},{"type":"text","text":"rce"},{"type":"refusal","refusal":"declined"}],
+		"refusal":"declined",
+		"annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":6}],
+		"tool_calls":[{"id":"a","function":{"name":"lookup","arguments":"{}"}}]
+	}}]}`, &response))
+	resp := ResponseOpenAI2Claude(&response, nil)
+	require.Len(t, resp.Content, 4)
+	assert.Equal(t, "thinking", resp.Content[0].Type)
+	assert.Equal(t, "source", resp.Content[1].GetText())
+	assert.JSONEq(t, `[{"type":"web_search_result_location","url":"https://example.org","cited_text":"source"}]`, string(resp.Content[1].Citations))
+	assert.Equal(t, "declined", resp.Content[2].GetText())
+	assert.Empty(t, resp.Content[2].Citations)
+	assert.Equal(t, "tool_use", resp.Content[3].Type)
+	assert.Equal(t, "refusal", resp.StopReason)
+}
+
+func TestResponseOpenAI2ClaudeRefusalAcrossChoices(t *testing.T) {
+	response := &dto.OpenAITextResponse{Choices: []dto.OpenAITextResponseChoice{
+		{FinishReason: "content_filter"},
+		{Message: dto.Message{Content: "answer"}, FinishReason: "stop"},
+	}}
+	resp := ResponseOpenAI2Claude(response, nil)
+	require.Len(t, resp.Content, 1)
+	assert.Equal(t, "answer", resp.Content[0].GetText())
+	assert.Equal(t, "refusal", resp.StopReason)
+
+	response.Choices[0] = dto.OpenAITextResponseChoice{Message: dto.Message{Refusal: ptr("part")}, FinishReason: "length"}
+	resp = ResponseOpenAI2Claude(response, nil)
+	require.Len(t, resp.Content, 2)
+	assert.Equal(t, "part", resp.Content[0].GetText())
+	assert.Equal(t, "max_tokens", resp.StopReason)
+}
+
 func TestBuildClaudeUsageFromOpenAICacheWriteUsage(t *testing.T) {
 	usage := buildClaudeUsageFromOpenAIUsage(&dto.Usage{
 		PromptTokens:     3619,
