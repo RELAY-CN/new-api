@@ -8,6 +8,7 @@ import (
 	"io"
 	"math"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -322,13 +323,6 @@ func getDeepSeekBalanceUSD(response DeepSeekUsageResponse, usdExchangeRate float
 		}
 		return 0, errors.New("currency USD or CNY not found")
 	}
-	if math.IsNaN(usdExchangeRate) || math.IsInf(usdExchangeRate, 0) {
-		return 0, errors.New("USD exchange rate must be finite")
-	}
-	if usdExchangeRate <= 0 {
-		return 0, errors.New("USD exchange rate must be greater than zero")
-	}
-
 	balanceCNY, err := strconv.ParseFloat(*cnyBalance, 64)
 	if err != nil {
 		return 0, err
@@ -339,12 +333,19 @@ func getDeepSeekBalanceUSD(response DeepSeekUsageResponse, usdExchangeRate float
 	if balanceCNY < 0 {
 		return 0, errors.New("CNY balance must be non-negative")
 	}
+	return channelBalanceCNYToUSD(balanceCNY, usdExchangeRate)
+}
+
+func channelBalanceCNYToUSD(balanceCNY, usdExchangeRate float64) (float64, error) {
+	if math.IsNaN(usdExchangeRate) || math.IsInf(usdExchangeRate, 0) {
+		return 0, errors.New("USD exchange rate must be finite")
+	}
+	if usdExchangeRate <= 0 {
+		return 0, errors.New("USD exchange rate must be greater than zero")
+	}
 	balanceUSD := decimal.NewFromFloat(balanceCNY).Div(decimal.NewFromFloat(usdExchangeRate)).InexactFloat64()
 	if math.IsNaN(balanceUSD) || math.IsInf(balanceUSD, 0) {
 		return 0, errors.New("converted USD balance must be finite")
-	}
-	if balanceUSD < 0 {
-		return 0, errors.New("converted USD balance must be non-negative")
 	}
 	return balanceUSD, nil
 }
@@ -400,16 +401,27 @@ func updateChannelOpenRouterBalance(channel *model.Channel) (float64, error) {
 }
 
 func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
-	url := "https://api.moonshot.cn/v1/users/me/balance"
-	body, err := GetResponseBody("GET", url, channel, GetAuthHeader(channel.Key))
+	baseURL := strings.TrimSpace(channel.GetBaseURL())
+	if baseURL == "" {
+		baseURL = constant.GetChannelBaseURL(constant.ChannelTypeMoonshot)
+	}
+	endpoint, err := url.Parse(baseURL)
+	if err != nil {
+		return 0, err
+	}
+	if !strings.HasSuffix(strings.TrimRight(endpoint.Path, "/"), "/v1") {
+		endpoint = endpoint.JoinPath("v1")
+	}
+	endpoint = endpoint.JoinPath("users/me/balance")
+	body, err := GetResponseBody(http.MethodGet, endpoint.String(), channel, GetAuthHeader(channel.Key))
 	if err != nil {
 		return 0, err
 	}
 
 	type MoonshotBalanceData struct {
-		AvailableBalance float64 `json:"available_balance"`
-		VoucherBalance   float64 `json:"voucher_balance"`
-		CashBalance      float64 `json:"cash_balance"`
+		AvailableBalance *float64 `json:"available_balance"`
+		VoucherBalance   float64  `json:"voucher_balance"`
+		CashBalance      float64  `json:"cash_balance"`
 	}
 
 	type MoonshotBalanceResponse struct {
@@ -427,10 +439,22 @@ func updateChannelMoonshotBalance(channel *model.Channel) (float64, error) {
 	if !response.Status || response.Code != 0 {
 		return 0, fmt.Errorf("failed to update moonshot balance, status: %v, code: %d, scode: %s", response.Status, response.Code, response.Scode)
 	}
-	availableBalanceCny := response.Data.AvailableBalance
-	availableBalanceUsd := decimal.NewFromFloat(availableBalanceCny).Div(decimal.NewFromFloat(operation_setting.Price)).InexactFloat64()
-	channel.UpdateBalance(availableBalanceUsd)
-	return availableBalanceUsd, nil
+	if response.Data.AvailableBalance == nil {
+		return 0, errors.New("moonshot response missing available_balance")
+	}
+	balance := *response.Data.AvailableBalance
+	if math.IsNaN(balance) || math.IsInf(balance, 0) {
+		return 0, errors.New("moonshot balance must be finite")
+	}
+	// 国际站直接返回美元，国内站及自定义代理按人民币换算，保留欠费余额。
+	if !strings.EqualFold(endpoint.Hostname(), "api.moonshot.ai") {
+		balance, err = channelBalanceCNYToUSD(balance, operation_setting.USDExchangeRate)
+		if err != nil {
+			return 0, err
+		}
+	}
+	channel.UpdateBalance(balance)
+	return balance, nil
 }
 
 func updateChannelSub2APIBalance(channel *model.Channel) (float64, error) {
