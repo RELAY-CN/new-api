@@ -71,6 +71,8 @@ type ClaudeConvertInfo struct {
 	MessageModel     string
 	MessageStarted   bool
 	HasToolUse       bool
+	HasRefusal       bool
+	PendingRefusal   *strings.Builder
 	LastMessagesType string
 	Index            int
 	Usage            *dto.Usage

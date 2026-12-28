@@ -15,6 +15,20 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
+func claudeTextStart(index int) *dto.ClaudeResponse {
+	return &dto.ClaudeResponse{
+		Index: &index, Type: "content_block_start",
+		ContentBlock: &dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer("")},
+	}
+}
+
+func claudeTextDelta(index int, text string) *dto.ClaudeResponse {
+	return &dto.ClaudeResponse{
+		Index: &index, Type: "content_block_delta",
+		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: &text},
+	}
+}
+
 func generateStopBlock(index int) *dto.ClaudeResponse {
 	return &dto.ClaudeResponse{
 		Type:  "content_block_stop",
@@ -212,6 +226,12 @@ func closeClaudeBlocks(state *convmeta.ClaudeConvertInfo) []*dto.ClaudeResponse 
 			}
 			responses = append(responses, generateStopBlock(tool.BlockIndex))
 		}
+		if state.PendingRefusal != nil {
+			responses = append(responses, claudeTextStart(state.Index),
+				claudeTextDelta(state.Index, state.PendingRefusal.String()), generateStopBlock(state.Index))
+			state.Index++
+			state.PendingRefusal = nil
+		}
 		state.ToolCallBaseIndex = 0
 		state.ToolCallMaxIndexOffset = 0
 		state.ToolBufferBytes = 0
@@ -229,6 +249,10 @@ func finishClaudeMessage(state *convmeta.ClaudeConvertInfo, usage *dto.ClaudeUsa
 		return responses
 	}
 	stopReason := stopReasonOpenAI2Claude(state.FinishReason)
+	// 拒答片段不代表流已结束，等上游给出最终原因后再判断是否截断。
+	if state.HasRefusal && stopReason != "max_tokens" {
+		stopReason = "refusal"
+	}
 	if stopReason == "" {
 		stopReason = "end_turn"
 		if state.HasToolUse {
@@ -307,6 +331,21 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 	if (state.LastMessagesType == convmeta.LastMessageTypeTools || len(calls) > 0) && strings.TrimSpace(text) == "" {
 		text = ""
 	}
+	if delta.Refusal != nil && *delta.Refusal != "" {
+		state.HasRefusal = true
+		if state.LastMessagesType == convmeta.LastMessageTypeTools {
+			// 参数可能还在分片，等所有工具块校验并关闭后再输出拒答。
+			if state.PendingRefusal == nil {
+				state.PendingRefusal = &strings.Builder{}
+			}
+			if len(*delta.Refusal) > sharedopenai.MaxToolCallBufferBytes-state.PendingRefusal.Len() {
+				return abortClaudeConversion(state, "pending refusal exceeds the buffer limit")
+			}
+			state.PendingRefusal.WriteString(*delta.Refusal)
+		} else {
+			text += *delta.Refusal
+		}
+	}
 	citations := chatAnnotationsToClaude(delta.Annotations, "")
 	hasContent := reasoning != "" || text != "" || len(citations) != 0
 
@@ -371,17 +410,11 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			if state.Done {
 				return claudeResponses
 			}
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Index: kitutil.GetPointer(state.Index), Type: "content_block_start",
-				ContentBlock: &dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer("")},
-			})
+			claudeResponses = append(claudeResponses, claudeTextStart(state.Index))
 			state.LastMessagesType = convmeta.LastMessageTypeText
 		}
 		if text != "" {
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Index: kitutil.GetPointer(state.Index), Type: "content_block_delta",
-				Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: &text},
-			})
+			claudeResponses = append(claudeResponses, claudeTextDelta(state.Index, text))
 		}
 		for _, citation := range citations {
 			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
