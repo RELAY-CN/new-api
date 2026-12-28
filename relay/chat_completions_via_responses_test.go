@@ -90,6 +90,7 @@ func TestChatViaResponsesStreamsBeforeUpstreamCompletes(t *testing.T) {
 	require.NoError(t, common.Unmarshal(<-captured, &sent))
 	require.NotNil(t, sent.Stream)
 	assert.True(t, *sent.Stream)
+	assert.Equal(t, "message", gjson.GetBytes(sent.Input, "0.type").Str)
 	close(finish)
 	_, err = io.Copy(io.Discard, resp.Body)
 	require.NoError(t, err)
