@@ -447,6 +447,31 @@ func completeClaudeStreamUsage(c *gin.Context, info *relaycommon.RelayInfo, clau
 	relayconvert.FinalizeClaudeStreamBillingUsage(claudeInfo)
 }
 
+// Claude 会先发送消息元数据和空内容块，等上游产生内容后才记录首响应时间。
+func hasClaudeStreamOutput(data string) bool {
+	var event dto.ClaudeResponse
+	if err := common.UnmarshalJsonStr(data, &event); err != nil {
+		return false
+	}
+	switch event.Type {
+	case "content_block_start":
+		return event.ContentBlock != nil && claudeBlockHasOutput(event.ContentBlock)
+	case "content_block_delta":
+		if event.Delta == nil {
+			return false
+		}
+		switch event.Delta.Type {
+		case "text_delta":
+			return event.Delta.GetText() != ""
+		case "thinking_delta":
+			return event.Delta.Thinking != nil && *event.Delta.Thinking != ""
+		case "input_json_delta":
+			return event.Delta.PartialJson != nil && *event.Delta.PartialJson != ""
+		}
+	}
+	return false
+}
+
 func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
 	stream := NewStream(c, info)
 	var err *types.NewAPIError
@@ -455,7 +480,7 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		if err != nil {
 			sr.Stop(err)
 		}
-	})
+	}, helper.WithFirstResponsePredicate(hasClaudeStreamOutput))
 	info.StreamStatus.RequireTerminal()
 	return stream.Finish(c, info, err)
 }
