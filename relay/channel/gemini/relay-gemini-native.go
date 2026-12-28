@@ -4,6 +4,7 @@ import (
 	"io"
 	"net/http"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
@@ -32,9 +33,22 @@ func GeminiTextGenerationHandler(c *gin.Context, info *relaycommon.RelayInfo, re
 	if apiErr != nil {
 		return nil, apiErr
 	}
-	service.IOCopyBytesGracefully(c, resp, responseBody)
+	return usage, writeGeminiNativeResponse(c, resp, responseBody, geminiResponse.GetUsageMetadata())
+}
 
-	return usage, nil
+const geminiPromptTokenPath = "usageMetadata.promptTokenCount"
+
+func writeGeminiNativeResponse(c *gin.Context, resp *http.Response, body []byte, metadata *dto.GeminiUsageMetadata) *types.NewAPIError {
+	// 只补输入字段，保留原生回包中 DTO 未建模的内容。
+	if prompt, ok := metadata.DerivedPromptTokenCount(); ok && prompt > 0 {
+		patched, err := ojson.SetBytes(body, geminiPromptTokenPath, prompt)
+		if err != nil {
+			return types.NewError(err, types.ErrorCodeBadResponseBody)
+		}
+		body = patched
+	}
+	service.IOCopyBytesGracefully(c, resp, body)
+	return nil
 }
 
 func NativeGeminiEmbeddingHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (*dto.Usage, *types.NewAPIError) {
@@ -83,6 +97,13 @@ func GeminiTextGenerationStreamHandler(c *gin.Context, info *relaycommon.RelayIn
 	return geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
 		if raw := common.StringToByteSlice(data); service.IsErrorEvent("", raw) {
 			data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
+		} else if prompt, ok := geminiResponse.GetUsageMetadata().DerivedPromptTokenCount(); ok && prompt > 0 {
+			patched, err := ojson.Set(data, geminiPromptTokenPath, prompt)
+			if err != nil {
+				logger.LogError(c, common.LogText("failed to patch Gemini prompt token count: %s", err.Error()))
+				return false
+			}
+			data = patched
 		}
 		err := helper.StringData(c, data)
 		if err != nil {

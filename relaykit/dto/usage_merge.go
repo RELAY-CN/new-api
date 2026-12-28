@@ -260,8 +260,10 @@ func MergeGeminiUsageMetadataNonZero(current *GeminiUsageMetadata, incoming *Gem
 	if incoming.BillingUsage != nil {
 		merged.BillingUsage = MergeBillingUsageNonZero(merged.BillingUsage, incoming.BillingUsage)
 	}
-	if total := merged.PromptTokenCount + merged.ToolUsePromptTokenCount + merged.CandidatesTokenCount + merged.ThoughtsTokenCount; total > merged.TotalTokenCount {
-		merged.TotalTokenCount = total
+	// 输入和总量都缺失时，合成总量会把未知输入误判为零。
+	if merged.TotalTokenCount > 0 || merged.PromptTokenCount > 0 || merged.ToolUsePromptTokenCount > 0 {
+		total := merged.PromptTokenCount + merged.ToolUsePromptTokenCount + merged.CandidatesTokenCount + merged.ThoughtsTokenCount
+		merged.TotalTokenCount = max(merged.TotalTokenCount, total)
 	}
 	return &merged
 }
