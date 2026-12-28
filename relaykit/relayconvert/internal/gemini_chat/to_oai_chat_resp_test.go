@@ -82,6 +82,33 @@ func TestGeminiToChatJoinsTextPartsVerbatim(t *testing.T) {
 	}
 }
 
+func TestGeminiToChatSeparatesThoughtsFromAnswer(t *testing.T) {
+	input := &dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{
+		{Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+			{Thought: true, Text: "first"}, {Text: `{"rep`}, {Thought: true},
+			{Thought: true, Text: "second"}, {Text: `ly":"你好"}`},
+		}}},
+		{Index: 1, Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Thought: true, Text: "thinking"}}}},
+		{Index: 2, Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Thought: true}, {Text: "answer"}}}},
+	}}
+	response := ResponseGeminiChat2OpenAI("chatcmpl-test", 1, input)
+	event, _ := StreamResponseGeminiChat2OpenAI(input)
+	require.Len(t, response.Choices, 3)
+	require.Len(t, event.Choices, 3)
+	for index, want := range []struct{ reasoning, text string }{
+		{"first\nsecond", `{"reply":"你好"}`}, {"thinking", ""}, {"", "answer"},
+	} {
+		message := response.Choices[index].Message
+		delta := event.Choices[index].Delta
+		assert.Equal(t, want.reasoning, message.GetReasoningContent())
+		assert.Equal(t, want.text, message.StringContent())
+		assert.Equal(t, want.reasoning, delta.GetReasoningContent())
+		assert.Equal(t, want.text, delta.GetContentString())
+	}
+	assert.Nil(t, event.Choices[1].Delta.Content)
+	assert.Nil(t, event.Choices[2].Delta.ReasoningContent)
+}
+
 func TestGeminiToChatRestoresJSONSplitAtEveryCharacterBoundary(t *testing.T) {
 	const original = `{"reply":"你好，\"世界\"\n","reactions":[],"count":-12.5e3}`
 	require.True(t, kitutil.Valid([]byte(original)))
@@ -203,6 +230,12 @@ func TestGeminiToChatGroundingMatchesVerbatimText(t *testing.T) {
 		want       []groundingCitation
 		wantStream []groundingCitation
 	}{
+		{
+			name:     "thought between cited text parts",
+			parts:    []dto.GeminiPart{{Text: "你好"}, {Thought: true, Text: "thinking"}, {Text: "世界"}},
+			supports: `[{"segment":{"partIndex":2,"startIndex":0,"endIndex":6,"text":"世界"},"groundingChunkIndices":[0]}]`,
+			want:     []groundingCitation{{start: 2, end: 4, text: "世界"}},
+		},
 		{
 			name:     "chinese parts",
 			parts:    []dto.GeminiPart{{Text: "你好"}, {Text: "世界"}},

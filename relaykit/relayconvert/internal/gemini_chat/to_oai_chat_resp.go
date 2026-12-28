@@ -116,6 +116,7 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 				lastWasText = text
 			}
 			var toolCalls []dto.ToolCallResponse
+			var thoughts []string
 			for index, part := range candidate.Content.Parts {
 				textParts[index].startByte = -1
 				if part.InlineData != nil {
@@ -139,7 +140,9 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 						toolCalls = append(toolCalls, *call)
 					}
 				} else if part.Thought {
-					choice.Message.ReasoningContent = &part.Text
+					if part.Text != "" {
+						thoughts = append(thoughts, part.Text)
+					}
 				} else {
 					if part.ExecutableCode != nil {
 						writeSep(false)
@@ -162,6 +165,9 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			}
 			if len(toolCalls) > 0 {
 				choice.Message.SetToolCalls(toolCalls)
+			}
+			if len(thoughts) > 0 {
+				choice.Message.ReasoningContent = kitutil.GetPointer(strings.Join(thoughts, "\n"))
 			}
 			choice.Message.SetStringContent(content.String())
 		}
@@ -224,7 +230,7 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 			appended++
 			lastWasText = text
 		}
-		isThought := false
+		var thoughts []string
 		if candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
 			switch *candidate.FinishReason {
 			case "STOP":
@@ -255,9 +261,10 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 					choice.Delta.ToolCalls = append(choice.Delta.ToolCalls, *call)
 				}
 			} else if part.Thought {
-				isThought = true
-				writeSep(false)
-				content.WriteString(part.Text)
+				// 同帧的思考片段不能占用正文的引用偏移，也不能打断 JSON 分片。
+				if part.Text != "" {
+					thoughts = append(thoughts, part.Text)
+				}
 			} else {
 				if part.ExecutableCode != nil {
 					writeSep(false)
@@ -278,12 +285,11 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 				}
 			}
 		}
+		if len(thoughts) > 0 {
+			choice.Delta.SetReasoningContent(strings.Join(thoughts, "\n"))
+		}
 		var emittedParts []renderedGeminiPart
-		if isThought {
-			if content.Len() > 0 {
-				choice.Delta.SetReasoningContent(content.String())
-			}
-		} else if content.Len() > 0 {
+		if content.Len() > 0 {
 			choice.Delta.SetContentString(content.String())
 			emittedParts = textParts
 		}
