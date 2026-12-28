@@ -70,7 +70,7 @@ var defaultVendorIcons = map[string]string{
 }
 
 // initDefaultVendorMapping 简化的默认供应商映射
-func initDefaultVendorMapping(metaMap map[string]*Model, vendorMap map[int]*Vendor, enableAbilities []AbilityWithChannel) {
+func initDefaultVendorMapping(metaMap map[string]*Model, vendorMap map[int]PricingVendor, names []string) {
 	patterns := make([]string, 0, len(defaultVendorRules))
 	for pattern := range defaultVendorRules {
 		patterns = append(patterns, pattern)
@@ -81,8 +81,7 @@ func initDefaultVendorMapping(metaMap map[string]*Model, vendorMap map[int]*Vend
 		}
 		return strings.Compare(a, b)
 	})
-	for _, ability := range enableAbilities {
-		modelName := ability.Model
+	for _, modelName := range names {
 		if _, exists := metaMap[modelName]; exists {
 			continue
 		}
@@ -136,7 +135,7 @@ var defaultVendorDisplayIDs = map[string]int{
 	"零一万物":       -1023,
 }
 
-func getDisplayVendor(vendorName string, vendorMap map[int]*Vendor) int {
+func getDisplayVendor(vendorName string, vendorMap map[int]PricingVendor) int {
 	for id, vendor := range vendorMap {
 		if strings.EqualFold(vendor.Name, vendorName) {
 			return id
@@ -146,7 +145,7 @@ func getDisplayVendor(vendorName string, vendorMap map[int]*Vendor) int {
 	if id == 0 {
 		return 0
 	}
-	vendorMap[id] = &Vendor{Id: id, Name: vendorName, Status: 1, Icon: getDefaultVendorIcon(vendorName)}
+	vendorMap[id] = PricingVendor{ID: id, Name: vendorName, Icon: getDefaultVendorIcon(vendorName)}
 	return id
 }
 
