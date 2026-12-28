@@ -31,6 +31,100 @@ import (
 	"github.com/tidwall/gjson"
 )
 
+func TestPrepareResponsesRequestMessageTypes(t *testing.T) {
+	settings := model_setting.GetGlobalSettings()
+	previous := settings.PassThroughRequestEnabled
+	settings.PassThroughRequestEnabled = false
+	t.Cleanup(func() { settings.PassThroughRequestEnabled = previous })
+
+	const history = `[
+		{"role":"user","content":"hello","metadata":{"number":9007199254740993}},
+		{"type":null,"role":"assistant","content":"hi"},
+		{"type":" \t","role":"system","content":"rules"},
+		{"type":"","role":"developer","content":"more rules"},
+		{"type":"custom","\u0074ype":null,"role":"user","content":"repeated type"},
+		{"type":"message","role":"user","content":"already typed"},
+		{"type":"","\u0074ype":"custom","role":"user"},
+		{"type":false,"role":"user"},
+		{"role":"tool","content":"result"},
+		{"type":"function_call_output","call_id":"call_1","output":"result"}
+	]`
+	for _, tc := range []struct {
+		name, input                               string
+		websocket, compact, passthrough, override bool
+	}{
+		{name: "HTTP", input: history},
+		{name: "WebSocket", input: history, websocket: true},
+		{name: "Compact", input: history, compact: true},
+		{name: "passthrough", input: history, passthrough: true},
+		{name: "string input", input: `"hello"`},
+		{name: "override", input: `"hello"`, override: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := `{"model":"gpt-4.1","input":` + tc.input + `}`
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", strings.NewReader(raw))
+			c.Request.Header.Set("Content-Type", "application/json")
+			t.Cleanup(func() { common.CleanupBodyStorage(c) })
+			common.SetContextKey(c, constant.ContextKeyOriginalModel, "gpt-4.1")
+			common.SetContextKey(c, constant.ContextKeyChannelType, constant.ChannelTypeOpenAI)
+			common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PassThroughBodyEnabled: tc.passthrough})
+			if tc.override {
+				common.SetContextKey(c, constant.ContextKeyChannelParamOverride, map[string]any{
+					"operations": []any{map[string]any{"path": "input", "mode": "set", "value": []any{
+						map[string]any{"role": "user", "content": "overridden"},
+					}}},
+				})
+			}
+			var req dto.OpenAIResponsesRequest
+			require.NoError(t, common.Unmarshal([]byte(raw), &req))
+			info := relaycommon.GenRelayInfoResponses(c, &req)
+			if tc.compact {
+				info = relaycommon.GenRelayInfoResponsesCompaction(c, &dto.OpenAIResponsesCompactionRequest{Model: req.Model, Input: req.Input})
+			}
+			var wire []byte
+			if tc.websocket {
+				info.ClientWs = &websocket.Conn{}
+				payload, apiErr := buildResponsesWSCreatePayload(c, info, req, nil, "")
+				require.Nil(t, apiErr)
+				assert.Equal(t, "response.create", gjson.GetBytes(payload, "type").Str)
+				wire = payload
+			} else {
+				_, body, closer, apiErr := PrepareResponsesRequest(c, info, &req)
+				require.Nil(t, apiErr)
+				t.Cleanup(func() { require.NoError(t, closer.Close()) })
+				var err error
+				wire, err = io.ReadAll(body)
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.input, string(req.Input))
+			sent := gjson.GetBytes(wire, "input")
+			if tc.passthrough || tc.name == "string input" {
+				assert.Equal(t, tc.input, sent.Raw)
+				return
+			}
+			if tc.override {
+				assert.JSONEq(t, `[{"type":"message","role":"user","content":"overridden"}]`, sent.Raw)
+				return
+			}
+			items, original := sent.Array(), gjson.Parse(history).Array()
+			require.Len(t, items, len(original))
+			for i, item := range items {
+				if i < 5 {
+					assert.Equal(t, "message", item.Get("type").Str, "input[%d]", i)
+					assert.Equal(t, original[i].Get("role").Str, item.Get("role").Str)
+					assert.Equal(t, original[i].Get("content").Str, item.Get("content").Str)
+				} else {
+					assert.Equal(t, original[i].Raw, item.Raw, "input[%d]", i)
+				}
+			}
+			assert.Equal(t, "9007199254740993", items[0].Get("metadata.number").Raw)
+			assert.JSONEq(t, `{"type":"message","role":"user","content":"repeated type"}`, items[4].Raw)
+			assert.NotContains(t, items[4].Raw, `\u0074ype`)
+		})
+	}
+}
+
 func TestPrepareResponsesRequestCodexAgentContext(t *testing.T) {
 	settings := model_setting.GetGlobalSettings()
 	previous := settings.PassThroughRequestEnabled
@@ -296,7 +390,7 @@ func TestResponsesCodexAgentContextFallback(t *testing.T) {
 			if tc.large {
 				text = strings.Repeat(text, 128<<10)
 			}
-			raw := `{"model":"gpt-5","input":[` + item + `,{"role":"user","content":"` + text + `","metadata":{"large":9007199254740993}}]}`
+			raw := `{"model":"gpt-5","input":[` + item + `,{"type":"message","role":"user","content":"` + text + `","metadata":{"large":9007199254740993}}]}`
 			recorder := httptest.NewRecorder()
 			c, _ := gin.CreateTestContext(recorder)
 			c.Request = httptest.NewRequest(http.MethodPost, path, strings.NewReader(raw))

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
@@ -101,6 +102,10 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 			return nil, nil, nil, newAPIErrorFromParamOverride(err)
 		}
 	}
+	jsonData, err = normalizeResponsesMessageTypes(info, jsonData)
+	if err != nil {
+		return nil, nil, nil, newConvertRequestFailedError(c, info, err)
+	}
 	if finalizer, ok := adaptor.(relaychannel.ResponsesRequestFinalizer); ok {
 		jsonData, err = finalizer.FinalizeResponsesRequest(info, jsonData)
 		if err != nil {
@@ -112,6 +117,64 @@ func PrepareResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, req *d
 		return nil, nil, nil, apiErr
 	}
 	return adaptor, body, closer, nil
+}
+
+// normalizeResponsesMessageTypes 为要求显式类型的上游补齐普通消息，保留其余输入项的原始编码。
+func normalizeResponsesMessageTypes(info *relaycommon.RelayInfo, body []byte) ([]byte, error) {
+	switch info.GetFinalRequestRelayFormat() {
+	case types.RelayFormatOpenAIResponses, types.RelayFormatOpenAIResponsesCompaction:
+	default:
+		return body, nil
+	}
+
+	var input ojson.Result
+	for key, value := range ojson.GetBytesNoCopy(body, "@this").All() {
+		if key.Str == "input" {
+			input = value
+		}
+	}
+	if !input.IsArray() {
+		return body, nil
+	}
+
+	var normalized []byte
+	start := 0
+	for item := range input.Values() {
+		if !item.IsObject() {
+			continue
+		}
+		var role, kind ojson.Result
+		// 按常见 JSON 解码器的规则，用最后一个同名字段判断消息类型。
+		for key, value := range item.All() {
+			switch key.Str {
+			case "role":
+				role = value
+			case "type":
+				kind = value
+			}
+		}
+		if kind.Type != ojson.Null && (kind.Type != ojson.String || strings.TrimSpace(kind.Str) != "") {
+			continue
+		}
+		switch role.Str {
+		case "user", "assistant", "system", "developer":
+		default:
+			continue
+		}
+		doc := ojson.NewDocString(item.Raw)
+		if err := relaycommon.SetJSONMember(doc, "", "type", "message"); err != nil {
+			return nil, err
+		}
+		if normalized == nil {
+			normalized = make([]byte, 0, len(body))
+		}
+		normalized = doc.AppendTo(append(normalized, body[start:item.Index]...))
+		start = item.Index + len(item.Raw)
+	}
+	if normalized == nil {
+		return body, nil
+	}
+	return append(normalized, body[start:]...), nil
 }
 
 func prepareResponsesFallback(c *gin.Context, info *relaycommon.RelayInfo, closer io.Closer, rejection *types.NewAPIError) (common.ReplayableBody, io.Closer, *types.NewAPIError) {

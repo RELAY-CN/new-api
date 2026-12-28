@@ -428,6 +428,8 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		// 更新使用量统计
 		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
 			accumulatedUsageMetadata = dto.MergeGeminiUsageMetadataNonZero(accumulatedUsageMetadata, metadata)
+			// 总量与输出可能分帧到达，协议转换和结算共用同一份累计快照。
+			geminiResponse.UsageMetadata = *accumulatedUsageMetadata
 			mappedUsage := buildUsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
 			*usage = mappedUsage
 			hasBillableUsageMetadata = true
@@ -686,7 +688,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		responseBody = claudeRespStr
 	case types.RelayFormatGemini:
-		break
+		return usage, writeGeminiNativeResponse(c, resp, responseBody, geminiResponse.GetUsageMetadata())
 	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)

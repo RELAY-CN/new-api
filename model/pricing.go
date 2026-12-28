@@ -63,9 +63,15 @@ type PricingVendor struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
+// PricingSnapshot 是同一次目录刷新生成的只读快照。缓存失效时整份替换，已取得的快照仍然有效。
+type PricingSnapshot struct {
+	Pricing  []Pricing
+	Vendors  []PricingVendor
+	metadata []Model
+}
+
 var (
-	pricingMap           []Pricing
-	vendorsList          []PricingVendor
+	pricingCache         PricingSnapshot
 	supportedEndpointMap map[string]common.EndpointInfo
 	lastGetPricingTime   time.Time
 	updatePricingLock    sync.Mutex
@@ -81,36 +87,54 @@ var (
 	modelSupportEndpointsLock = sync.RWMutex{}
 )
 
-func GetPricing() []Pricing {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		updatePricingLock.Lock()
-		defer updatePricingLock.Unlock()
-		// Double check after acquiring the lock
-		if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-			modelSupportEndpointsLock.Lock()
-			defer modelSupportEndpointsLock.Unlock()
-			updatePricing()
-		}
+// GetPricingSnapshot 同时读取公开定价、供应商和用于解析历史模型的元数据。
+func GetPricingSnapshot() PricingSnapshot {
+	updatePricingLock.Lock()
+	defer updatePricingLock.Unlock()
+
+	if time.Since(lastGetPricingTime) > time.Minute || len(pricingCache.Pricing) == 0 {
+		modelSupportEndpointsLock.Lock()
+		defer modelSupportEndpointsLock.Unlock()
+		updatePricing()
 	}
-	return pricingMap
+	return pricingCache
+}
+
+func GetPricing() []Pricing {
+	return GetPricingSnapshot().Pricing
 }
 
 func InvalidatePricingCache() {
 	updatePricingLock.Lock()
 	defer updatePricingLock.Unlock()
 
-	pricingMap = nil
-	vendorsList = nil
+	pricingCache = PricingSnapshot{}
 	lastGetPricingTime = time.Time{}
 }
 
 // GetVendors 返回当前定价接口使用到的供应商信息
 func GetVendors() []PricingVendor {
-	if time.Since(lastGetPricingTime) > time.Minute*1 || len(pricingMap) == 0 {
-		// 保证先刷新一次
-		GetPricing()
+	return GetPricingSnapshot().Vendors
+}
+
+// ResolveModelVendors 按目录规则解析隐藏或已下线的模型，临时补出的默认供应商仅供本次查询使用。
+func (s PricingSnapshot) ResolveModelVendors(names []string) map[string]PricingVendor {
+	if len(names) == 0 {
+		return nil
 	}
-	return vendorsList
+	byID := make(map[int]PricingVendor, len(s.Vendors))
+	for _, vendor := range s.Vendors {
+		byID[vendor.ID] = vendor
+	}
+	resolved := resolveModelMetadata(s.metadata, names)
+	initDefaultVendorMapping(resolved, byID, names)
+	result := make(map[string]PricingVendor, len(names))
+	for _, name := range names {
+		if vendor, ok := byID[resolved[name].VendorID]; ok {
+			result[name] = vendor
+		}
+	}
+	return result
 }
 
 func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
@@ -233,23 +257,18 @@ func updatePricing() {
 	// 预加载供应商
 	var vendors []Vendor
 	_ = DB.Find(&vendors).Error
-	vendorMap := make(map[int]*Vendor)
-	for i := range vendors {
-		vendorMap[vendors[i].Id] = &vendors[i]
+	vendorMap := make(map[int]PricingVendor, len(vendors))
+	for _, v := range vendors {
+		vendorMap[v.Id] = PricingVendor{ID: v.Id, Name: v.Name, Description: v.Description, Icon: v.Icon}
 	}
 
 	// 初始化默认供应商映射
-	initDefaultVendorMapping(metaMap, vendorMap, enableAbilities)
+	initDefaultVendorMapping(metaMap, vendorMap, names)
 
 	// 构建对前端友好的供应商列表
-	vendorsList = make([]PricingVendor, 0, len(vendorMap))
+	vendorsList := make([]PricingVendor, 0, len(vendorMap))
 	for _, v := range vendorMap {
-		vendorsList = append(vendorsList, PricingVendor{
-			ID:          v.Id,
-			Name:        v.Name,
-			Description: v.Description,
-			Icon:        v.Icon,
-		})
+		vendorsList = append(vendorsList, v)
 	}
 
 	modelGroupsMap := make(map[string]*types.Set[string])
@@ -361,7 +380,7 @@ func updatePricing() {
 		}
 	}
 
-	pricingMap = make([]Pricing, 0)
+	pricingMap := make([]Pricing, 0)
 	for model, groups := range modelGroupsMap {
 		pricing := Pricing{
 			ModelName:              model,
@@ -493,6 +512,7 @@ func updatePricing() {
 	}
 	modelEnableGroupsLock.Unlock()
 
+	pricingCache = PricingSnapshot{Pricing: pricingMap, Vendors: vendorsList, metadata: allMeta}
 	lastGetPricingTime = time.Now()
 }
 

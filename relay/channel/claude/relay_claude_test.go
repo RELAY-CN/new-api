@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 	"testing/iotest"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -308,6 +309,60 @@ func TestClaudeStreamFinalUsageEstimatesOnlyUncountedUsage(t *testing.T) {
 			require.True(t, ok)
 			assert.Equal(t, tc.wantInput, canonical.PromptTokens, "settlement must bill the same input")
 			assert.Equal(t, tc.wantOutput, canonical.CompletionTokens)
+		})
+	}
+}
+
+func TestClaudeStreamHandlerFirstResponseTime(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const (
+		start     = `{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":11}}}`
+		empty     = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		blockStop = `{"type":"content_block_stop","index":0}`
+		stop      = `{"type":"message_stop"}`
+	)
+	for _, tc := range []struct {
+		name   string
+		frames []string
+		output string
+	}{
+		{name: "metadata", frames: []string{`{"type":"ping"}`, `{"type":"message_delta","delta":{"stop_reason":"refusal"},"usage":{"output_tokens":0}}`}},
+		{name: "empty text block", frames: []string{empty, blockStop}},
+		{name: "empty delta", frames: []string{empty, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":""}}`, blockStop}},
+		{name: "initial text", frames: []string{`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":"hello"}}`, blockStop}, output: `"text":"hello"`},
+		{name: "text delta", frames: []string{empty, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"answer"}}`, blockStop}, output: `"text":"answer"`},
+		{name: "thinking delta", frames: []string{`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}`, `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"plan"}}`, blockStop}, output: `"thinking":"plan"`},
+		{name: "tool call", frames: []string{`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t","name":"read","input":{}}}`, blockStop}, output: `"name":"read"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now().Add(-time.Second))
+			info := relaycommon.GenRelayInfoClaude(c, &dto.ClaudeRequest{Stream: commonPointer(true)})
+			info.ChannelMeta = &relaycommon.ChannelMeta{UpstreamModelName: "claude-test"}
+			info.DisablePing = true
+			var body strings.Builder
+			fmt.Fprintf(&body, "data: %s\n\n", start)
+			for _, frame := range tc.frames {
+				fmt.Fprintf(&body, "data: %s\n\n", frame)
+			}
+			fmt.Fprintf(&body, "data: %s\n\n", stop)
+
+			usage, apiErr := ClaudeStreamHandler(c, &http.Response{Body: io.NopCloser(strings.NewReader(body.String()))}, info)
+
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 11, usage.PromptTokens)
+			assert.Contains(t, w.Body.String(), "event: message_stop\n")
+			assert.Equal(t, tc.output == "", info.IsFirstResponsePending())
+			assert.Equal(t, tc.output != "", info.HasSendResponse())
+			if tc.output != "" {
+				assert.Contains(t, w.Body.String(), tc.output)
+			}
 		})
 	}
 }
