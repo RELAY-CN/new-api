@@ -547,6 +547,42 @@ func TestMediaReencode(t *testing.T) {
 	assert.Equal(t, input, forced.Body)
 }
 
+func TestScanMediaPluginView(t *testing.T) {
+	const body = `{
+		"ordinary": [1, null, "text"],
+		"claude": {"source":{"data":"YQ==","type":"\u0062ase64","media_type":"image/png","media_type":"image/gif"}},
+		"gemini": {"i\u006elineData":{"data":"Yg==","mimeType":"image/webp"}},
+		"audio": {"\u0069nput_audio":{"data":"Yw==","format":"WAV"}},
+		"file/~": {"file_data":"data:text/plain;charset=utf-8;\u0062ase64,ZA==","filename":"notes.txt"}
+	}`
+	view, media := scanMedia([]byte(body))
+	require.Len(t, media, 4)
+	assert.Equal(t, `{"ordinary":[1,null,"text"],"claude":{"source":{"data":"[media:0]","type":"\u0062ase64","media_type":"image/png","media_type":"image/gif"}},"gemini":{"i\u006elineData":{"data":"[media:1]","mimeType":"image/webp"}},"audio":{"\u0069nput_audio":{"data":"[media:2]","format":"WAV"}},"file/~":{"file_data":"[media:3]","filename":"notes.txt"}}`, string(view))
+	assert.Equal(t, []inlineMedia{
+		{path: "/claude/source/data", mimePath: "/claude/source/media_type", mime: "image/png", data: "YQ=="},
+		{path: "/gemini/inlineData/data", mimePath: "/gemini/inlineData/mimeType", mime: "image/webp", data: "Yg=="},
+		{path: "/audio/input_audio/data", mime: "audio/wav", data: "Yw==", audio: true},
+		{path: "/file~1~0/file_data", mime: "text/plain", urlPrefix: "data:text/plain;charset=utf-8;base64,", data: "ZA==", filename: "notes.txt"},
+	}, media)
+
+	plain := []byte(`{ "text": "\u4e2d" }`)
+	view, media = scanMedia(plain)
+	assert.Equal(t, plain, view)
+	assert.Empty(t, media)
+}
+
+func BenchmarkScanMedia(b *testing.B) {
+	body := []byte(`{"messages":[{"content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,` + strings.Repeat("A", 8<<20) + `"}}]}]}`)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		view, media := scanMedia(body)
+		if len(media) != 1 || len(view) > 128 {
+			b.Fatal("expected one inline image to be replaced by a placeholder")
+		}
+	}
+}
+
 func TestNormalizeInlineMedia(t *testing.T) {
 	const original = `{"inlineData":{"mimeType":"image/webp","data":"-_8"},"inline_data":{"mime_type":"audio/wav","data":"data:audio/wav;base64,YQ"},"url":"data:text/plain;charset=utf-8;base64,YWJj\r\nZA","text":"-_8"}`
 	const normalized = `{"inlineData":{"mimeType":"image/webp","data":"+/8="},"inline_data":{"mime_type":"audio/wav","data":"YQ=="},"url":"data:text/plain;charset=utf-8;base64,YWJjZA==","text":"-_8"}`
