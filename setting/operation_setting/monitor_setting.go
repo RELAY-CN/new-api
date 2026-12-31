@@ -9,10 +9,11 @@ import (
 )
 
 type MonitorSetting struct {
-	AutoTestChannelEnabled bool    `json:"auto_test_channel_enabled"`
-	AutoTestChannelMinutes float64 `json:"auto_test_channel_minutes"`
-	ChannelTestMode        string  `json:"channel_test_mode"`
-	ChannelTestConcurrency int     `json:"channel_test_concurrency"`
+	AutoTestChannelEnabled     bool    `json:"auto_test_channel_enabled"`
+	AutoTestFingerprintEnabled bool    `json:"auto_test_fingerprint_enabled"`
+	AutoTestChannelMinutes     float64 `json:"auto_test_channel_minutes"`
+	ChannelTestMode            string  `json:"channel_test_mode"`
+	ChannelTestConcurrency     int     `json:"channel_test_concurrency"`
 }
 
 const (
@@ -27,10 +28,11 @@ const (
 
 // 默认配置
 var monitorSetting = MonitorSetting{
-	AutoTestChannelEnabled: false,
-	AutoTestChannelMinutes: 10,
-	ChannelTestMode:        ChannelTestModeScheduledAll,
-	ChannelTestConcurrency: DefaultChannelTestConcurrency,
+	AutoTestChannelEnabled:     false,
+	AutoTestFingerprintEnabled: false,
+	AutoTestChannelMinutes:     10,
+	ChannelTestMode:            ChannelTestModeScheduledAll,
+	ChannelTestConcurrency:     DefaultChannelTestConcurrency,
 }
 
 func init() {

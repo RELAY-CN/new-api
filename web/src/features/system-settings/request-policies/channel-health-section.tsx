@@ -17,8 +17,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { zodResolver } from '@hookform/resolvers/zod'
-import { useMemo, useRef, useEffect } from 'react'
-import { useForm } from 'react-hook-form'
+import { useMemo, useRef, useEffect, type FormEvent } from 'react'
+import { useForm, useWatch } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import * as z from 'zod'
@@ -88,6 +88,7 @@ const createChannelHealthSchema = (
       AutomaticDisableStatusCodes: z.string(),
       monitor_setting: z.object({
         auto_test_channel_enabled: z.boolean(),
+        auto_test_fingerprint_enabled: z.boolean(),
         auto_test_channel_minutes: z.coerce
           .number()
           .int()
@@ -137,6 +138,7 @@ type NormalizedChannelHealthValues = {
   AutomaticDisableKeywords: string
   AutomaticDisableStatusCodes: string
   'monitor_setting.auto_test_channel_enabled': boolean
+  'monitor_setting.auto_test_fingerprint_enabled': boolean
   'monitor_setting.auto_test_channel_minutes': number
   'monitor_setting.channel_test_concurrency': number
   'monitor_setting.channel_test_mode': ChannelTestMode
@@ -162,6 +164,8 @@ const buildFormDefaults = (
   monitor_setting: {
     auto_test_channel_enabled:
       defaults['monitor_setting.auto_test_channel_enabled'],
+    auto_test_fingerprint_enabled:
+      defaults['monitor_setting.auto_test_fingerprint_enabled'],
     auto_test_channel_minutes:
       defaults['monitor_setting.auto_test_channel_minutes'],
     channel_test_concurrency:
@@ -186,6 +190,8 @@ const normalizeDefaults = (
   ).normalized,
   'monitor_setting.auto_test_channel_enabled':
     defaults['monitor_setting.auto_test_channel_enabled'],
+  'monitor_setting.auto_test_fingerprint_enabled':
+    defaults['monitor_setting.auto_test_fingerprint_enabled'],
   'monitor_setting.auto_test_channel_minutes':
     defaults['monitor_setting.auto_test_channel_minutes'],
   'monitor_setting.channel_test_concurrency':
@@ -209,6 +215,8 @@ const normalizeFormValues = (
   ).normalized,
   'monitor_setting.auto_test_channel_enabled':
     values.monitor_setting.auto_test_channel_enabled,
+  'monitor_setting.auto_test_fingerprint_enabled':
+    values.monitor_setting.auto_test_fingerprint_enabled,
   'monitor_setting.auto_test_channel_minutes':
     values.monitor_setting.auto_test_channel_minutes,
   'monitor_setting.channel_test_concurrency':
@@ -245,8 +253,22 @@ export function ChannelHealthSection({
     baselineRef.current = normalizeDefaults(defaultValues)
   }, [defaultValues])
 
-  const autoDisableStatusCodes = form.watch('AutomaticDisableStatusCodes')
-  const channelTestMode = form.watch('monitor_setting.channel_test_mode')
+  const [
+    autoDisableStatusCodes,
+    channelTestMode,
+    autoDisableEnabled,
+    autoEnableEnabled,
+    autoTestChannelEnabled,
+  ] = useWatch({
+    control: form.control,
+    name: [
+      'AutomaticDisableStatusCodes',
+      'monitor_setting.channel_test_mode',
+      'AutomaticDisableChannelEnabled',
+      'AutomaticEnableChannelEnabled',
+      'monitor_setting.auto_test_channel_enabled',
+    ],
+  })
   let channelTestModeDescription: string
   switch (channelTestMode) {
     case 'auto_ban_only':
@@ -290,12 +312,20 @@ export function ChannelHealthSection({
     }
   }
 
+  const handleFormSubmit = (event: FormEvent<HTMLFormElement>) => {
+    void form.handleSubmit(onSubmit)(event)
+  }
+
+  const handleSave = () => {
+    void form.handleSubmit(onSubmit)()
+  }
+
   return (
     <SettingsSection title={t('Channel health')}>
       <div className='text-muted-foreground space-y-1 text-sm'>
         <p>{t('Source: global settings. Changes take effect after saving.')}</p>
         <p>
-          {form.watch('AutomaticDisableChannelEnabled')
+          {autoDisableEnabled
             ? t(
                 'Channels must also enable Auto Ban before automatic disabling can take effect.'
               )
@@ -303,8 +333,7 @@ export function ChannelHealthSection({
                 'With these settings, automatic disabling is off for all channels.'
               )}
         </p>
-        {form.watch('AutomaticEnableChannelEnabled') &&
-          !form.watch('monitor_setting.auto_test_channel_enabled') && (
+        {autoEnableEnabled && !autoTestChannelEnabled && (
             <p>
               {t(
                 'Scheduled recovery is off. Bulk channel tests can still re-enable automatically disabled channels.'
@@ -313,9 +342,9 @@ export function ChannelHealthSection({
           )}
       </div>
       <Form {...form}>
-        <SettingsForm onSubmit={form.handleSubmit(onSubmit)}>
+        <SettingsForm onSubmit={handleFormSubmit}>
           <SettingsPageFormActions
-            onSave={form.handleSubmit(onSubmit)}
+            onSave={handleSave}
             isSaving={form.formState.isSubmitting}
           />
 
@@ -335,6 +364,29 @@ export function ChannelHealthSection({
                         <FormDescription>
                           {t(
                             'Run background checks using the selected test mode'
+                          )}
+                        </FormDescription>
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
+                  name='monitor_setting.auto_test_fingerprint_enabled'
+                  render={({ field }) => (
+                    <SettingsSwitchItem>
+                      <SettingsSwitchContent>
+                        <FormLabel>{t('Scheduled fingerprint tests')}</FormLabel>
+                        <FormDescription>
+                          {t(
+                            'Run Dubias fingerprint checks using the channel test interval'
                           )}
                         </FormDescription>
                       </SettingsSwitchContent>
