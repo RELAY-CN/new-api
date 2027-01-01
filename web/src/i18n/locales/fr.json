@@ -3667,6 +3667,7 @@
     "Logo URL": "URL du logo",
     "Logs": "Journaux",
     "Logs deleted and database optimized.": "Journaux supprimés et base de données optimisée.",
+    "Long context": "Contexte long",
     "Long passwords are unavailable until the password storage upgrade is complete.": "Les mots de passe longs seront disponibles après la mise à niveau du stockage des mots de passe.",
     "Longest log time range (days)": "Plage maximale des journaux (jours)",
     "Look for a special ratio rule matching this user group and this billing group. If one exists, use its ratio. Otherwise use the billing group base ratio from the pricing table.": "Cherchez une règle de taux spécial correspondant à ce groupe d’utilisateurs et ce groupe de facturation. Si elle existe, utilisez son taux ; sinon le taux de base du groupe de facturation.",

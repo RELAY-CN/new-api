@@ -3667,6 +3667,7 @@
     "Logo URL": "ロゴURL",
     "Logs": "ログ",
     "Logs deleted and database optimized.": "ログを削除し、データベースを最適化しました。",
+    "Long context": "長いコンテキスト",
     "Long passwords are unavailable until the password storage upgrade is complete.": "パスワード保存方式の更新が完了するまで、長いパスワードは使用できません。",
     "Longest log time range (days)": "ログの最長期間（日）",
     "Look for a special ratio rule matching this user group and this billing group. If one exists, use its ratio. Otherwise use the billing group base ratio from the pricing table.": "このユーザーグループと課金グループに一致する特別倍率ルールを探します。あればその倍率を、なければ料金表の課金グループの基本倍率を使います。",

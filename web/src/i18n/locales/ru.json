@@ -3667,6 +3667,7 @@
     "Logo URL": "URL логотипа",
     "Logs": "Журналы",
     "Logs deleted and database optimized.": "Журналы удалены, база данных оптимизирована.",
+    "Long context": "Длинный контекст",
     "Long passwords are unavailable until the password storage upgrade is complete.": "Длинные пароли будут доступны после обновления системы хранения паролей.",
     "Longest log time range (days)": "Максимальный период журналов (дни)",
     "Look for a special ratio rule matching this user group and this billing group. If one exists, use its ratio. Otherwise use the billing group base ratio from the pricing table.": "Найдите правило особого коэффициента для этой группы пользователя и тарифной группы. Если оно есть — используется его коэффициент, иначе базовый коэффициент тарифной группы.",

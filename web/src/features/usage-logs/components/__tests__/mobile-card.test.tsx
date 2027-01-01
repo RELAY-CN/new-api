@@ -18,6 +18,7 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import {
+  flexRender,
   getCoreRowModel,
   useReactTable,
   type VisibilityState,
@@ -60,6 +61,7 @@ function Fixture(props: {
   visibility?: VisibilityState
   logs?: UsageLog[]
   loading?: boolean
+  showDesktopTokenCell?: boolean
 }) {
   const columns = useCommonLogsColumns(props.admin ?? true, false)
   const context = useUsageLogsContext()
@@ -69,11 +71,20 @@ function Fixture(props: {
     getCoreRowModel: getCoreRowModel(),
     state: { columnVisibility: props.visibility ?? {} },
   })
+  const tokenCell = table
+    .getRowModel()
+    .rows[0]?.getVisibleCells()
+    .find((cell) => cell.column.id === 'prompt_tokens')
   return (
     <>
       <button type='button' onClick={() => context.setSensitiveVisible(false)}>
         Hide sensitive data
       </button>
+      {props.showDesktopTokenCell && tokenCell && (
+        <div data-testid='desktop-token-cell'>
+          {flexRender(tokenCell.column.columnDef.cell, tokenCell.getContext())}
+        </div>
+      )}
       <UsageLogsMobileList
         table={table}
         logCategory='common'
@@ -225,6 +236,50 @@ it('keeps input, output and cache quantities readable without empty metric cells
   expect(screen.getByText(/300/)).toBeVisible()
   expect(screen.getByText('Cache ↑ 200')).toBeVisible()
 })
+
+it('marks the token usage when the long_context billing tier was recorded', () => {
+  renderLogs({
+    showDesktopTokenCell: true,
+    logs: [
+      {
+        ...log,
+        prompt_tokens: 142231,
+        completion_tokens: 1581,
+        other: JSON.stringify({
+          billing_mode: 'tiered_expr',
+          matched_tier: 'long_context',
+        }),
+      },
+    ],
+  })
+
+  expect(
+    within(screen.getByTestId('desktop-token-cell')).getByText(
+      '142,231 / 1,581'
+    )
+  ).toBeVisible()
+  expect(
+    within(screen.getByTestId('desktop-token-cell')).getByText('Long context')
+  ).toBeVisible()
+  expect(screen.getByText('Input').parentElement).toHaveTextContent('142,231')
+  expect(screen.getByText('Output').parentElement).toHaveTextContent('1,581')
+  expect(screen.getAllByText('Long context')).toHaveLength(2)
+})
+
+it.each([
+  { billing_mode: 'tiered_expr', matched_tier: 'standard' },
+  { billing_mode: 'ratio', matched_tier: 'long_context' },
+])(
+  'does not mark token usage when the recorded billing tier is not long_context: %j',
+  (other) => {
+    renderLogs({
+      showDesktopTokenCell: true,
+      logs: [{ ...log, other: JSON.stringify(other) }],
+    })
+
+    expect(screen.queryByText('Long context')).not.toBeInTheDocument()
+  }
+)
 
 it('shows the established empty state when no logs exist', () => {
   renderLogs({ logs: [] })
