@@ -352,6 +352,15 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 		if clientErr.Code != nil && clientErr.Code != "" {
 			code = fmt.Sprint(clientErr.Code)
 		}
+		// 下游按 type 识别请求错误，param 只使用对外过滤后的字段路径。
+		detail := gin.H{
+			"code":    code,
+			"message": clientErr.Message,
+			"type":    clientErr.Type,
+		}
+		if clientErr.Param != "" {
+			detail["param"] = clientErr.Param
+		}
 		data, err := common.Marshal(gin.H{
 			"type":            "response.failed",
 			"sequence_number": 0,
@@ -362,7 +371,7 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 				"model":      common.GetContextKeyString(c, constant.ContextKeyOriginalModel),
 				"status":     "failed",
 				"output":     []any{},
-				"error":      gin.H{"code": code, "message": clientErr.Message},
+				"error":      detail,
 			},
 		})
 		if err == nil {
