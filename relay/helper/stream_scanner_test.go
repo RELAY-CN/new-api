@@ -649,6 +649,38 @@ func TestGoogleGeminiSDKStreamSkipsCommentHeartbeat(t *testing.T) {
 	assert.Zero(t, StreamPingInterval(c, info))
 }
 
+func TestStreamKeepAliveContinuesAfterThirtyMinutes(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 60
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 2 * 60 * 60
+	t.Cleanup(func() {
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousSeconds
+		constant.StreamingTimeout = previousTimeout
+	})
+
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+		info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: types.RelayFormatOpenAI}
+		reader, writer := io.Pipe()
+		done := make(chan struct{})
+		go func() {
+			StreamScannerHandler(c, &http.Response{Body: reader}, info, func(string, *StreamResult) {})
+			close(done)
+		}()
+		synctest.Wait()
+		time.Sleep(31*time.Minute + time.Second)
+		synctest.Wait()
+		assert.Equal(t, 31, strings.Count(recorder.Body.String(), ": PING\n\n"))
+		assert.NoError(t, writer.Close())
+		synctest.Wait()
+		<-done
+	})
+}
+
 func TestGeminiStreamErrorUsesGoogleRPCStatus(t *testing.T) {
 	for _, tc := range []struct {
 		code int
