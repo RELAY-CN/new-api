@@ -12,6 +12,11 @@ type ClientRule struct {
 	UAContains []string `json:"ua_contains,omitempty"`
 }
 
+// Magpie 会保留新版 Codex TUI 的两个标识。仅兼容控制台原有的完整预设，避免放宽自定义规则。
+func (r ClientRule) isCodexPreset() bool {
+	return r.Originator == "codex_cli_rs" && len(r.UAContains) == 1 && r.UAContains[0] == "codex_cli_rs/"
+}
+
 // DownstreamClientPolicy 定义令牌鉴权通过后的客户端筛选规则。
 type DownstreamClientPolicy struct {
 	Enabled bool         `json:"enabled"`
@@ -66,6 +71,9 @@ func AllowsDownstreamClient(originator, userAgent string) bool {
 	ua := strings.ToLower(userAgent)
 	// 拒绝规则命中任意一项即生效，优先于要求全部匹配的允许规则。
 	for _, rule := range p.Deny {
+		if rule.isCodexPreset() && (originator == "codex-tui" || strings.Contains(ua, "codex-tui/")) {
+			return false
+		}
 		if rule.Originator != "" && rule.Originator == originator {
 			return false
 		}
@@ -76,6 +84,9 @@ func AllowsDownstreamClient(originator, userAgent string) bool {
 		}
 	}
 	for _, rule := range p.Allow {
+		if rule.isCodexPreset() && originator == "codex-tui" && strings.HasPrefix(ua, "codex-tui/") {
+			return true
+		}
 		if rule.Originator != "" && rule.Originator != originator {
 			continue
 		}
