@@ -234,13 +234,8 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg)),
 					})
 				case "document":
-					if mediaMsg.Source != nil && mediaMsg.Source.Type == "text" {
-						if text := kitutil.Interface2String(mediaMsg.Source.Data); text != "" {
-							mediaMessages = append(mediaMessages, dto.MediaContent{Type: "text", Text: text, PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg))})
-						}
-						continue
-					}
-					if mediaMsg.Source == nil || mediaMsg.Source.Type != "base64" || mediaMsg.Source.MediaType != "application/pdf" {
+					document, ok := claudeInlineDocument(mediaMsg.Source)
+					if !ok {
 						prefix.OmitContent(breakpoints.marker(mediaMsg))
 						sourceType, mediaType := "", ""
 						if mediaMsg.Source != nil {
@@ -254,14 +249,11 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						})
 						continue
 					}
-					mediaMessages = append(mediaMessages, dto.MediaContent{
-						Type:                  dto.ContentTypeFile,
-						PromptCacheBreakpoint: prefix.Keep(breakpoints.marker(mediaMsg)),
-						File: &dto.MessageFile{
-							FileName: "document.pdf",
-							FileData: "data:application/pdf;base64," + kitutil.Interface2String(mediaMsg.Source.Data),
-						},
-					})
+					if document.Type == dto.ContentTypeText && document.Text == "" {
+						continue
+					}
+					document.PromptCacheBreakpoint = prefix.Keep(breakpoints.marker(mediaMsg))
+					mediaMessages = append(mediaMessages, document)
 				case "tool_use":
 					toolCall := dto.ToolCallRequest{
 						ID:   mediaMsg.Id,
@@ -291,9 +283,7 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 						if len(markedText) == 0 {
 							content, media := claudeToolResultToChat(blocks)
 							oaiToolMessage.SetStringContent(content)
-							// A Chat tool message only carries text. Images from the tool result
-							// join the user message this Claude message becomes, which lands right
-							// after the tool batch and keeps the tool messages contiguous.
+							// Chat 工具消息只接收文本，附件统一放在整批工具结果后的用户消息中。
 							mediaMessages = append(mediaMessages, media...)
 						}
 					}
@@ -339,36 +329,66 @@ func ClaudeMessagesRequestToOpenAIChat(ctx context.Context, claudeRequest dto.Cl
 	return &openAIRequest, nil
 }
 
-// claudeToolResultToChat maps a structured tool_result content array onto Chat Completions,
-// where a tool message may only carry text. Text blocks stay on the tool message and image
-// blocks come back in Chat shape for the caller to place on the following user message;
-// stringifying them instead would hand base64 image data to the upstream text tokenizer.
-// Arrays holding any other block type keep the historical stringified form so nothing is lost.
+// Chat 和 Responses 都能直接接收文本文档和内嵌 PDF，外部 URL 由 Responses 单独处理。
+func claudeInlineDocument(source *dto.ClaudeMessageSource) (dto.MediaContent, bool) {
+	if source == nil {
+		return dto.MediaContent{}, false
+	}
+	if source.Type == "text" {
+		return dto.MediaContent{Type: dto.ContentTypeText, Text: kitutil.Interface2String(source.Data)}, true
+	}
+	if source.Type != "base64" || source.MediaType != "application/pdf" || source.Url != "" {
+		return dto.MediaContent{}, false
+	}
+	data := claudeSourceURL(source)
+	if data == "" {
+		return dto.MediaContent{}, false
+	}
+	file := &dto.MessageFile{FileName: "document.pdf", FileData: data}
+	return dto.MediaContent{Type: dto.ContentTypeFile, File: file}, true
+}
+
+// 遇到无法表示的内容块时保留原数组，避免部分转换丢失工具输出。
 func claudeToolResultToChat(blocks []dto.ClaudeMediaMessage) (string, []dto.MediaContent) {
 	texts := make([]string, 0, len(blocks))
 	media := make([]dto.MediaContent, 0, len(blocks))
+	var labels []string
 	for _, block := range blocks {
-		switch {
-		case block.Type == "text" || block.Type == "input_text":
-			if text := block.GetText(); text != "" {
-				texts = append(texts, text)
-			}
-		case block.Type == "image":
+		var part dto.MediaContent
+		switch block.Type {
+		case "text", "input_text":
+			part = dto.MediaContent{Type: dto.ContentTypeText, Text: block.GetText()}
+		case "image":
 			url := claudeImageSourceURL(block.Source)
 			if url == "" {
 				return requestToJSONString(blocks), nil
 			}
-			media = append(media, dto.MediaContent{Type: "image_url", ImageUrl: &dto.MessageImageUrl{Url: url}})
+			part = dto.MediaContent{Type: dto.ContentTypeImageURL, ImageUrl: &dto.MessageImageUrl{Url: url}}
+		case "document":
+			var ok bool
+			part, ok = claudeInlineDocument(block.Source)
+			if !ok {
+				return requestToJSONString(blocks), nil
+			}
 		default:
 			return requestToJSONString(blocks), nil
+		}
+		if part.Type == dto.ContentTypeText {
+			if part.Text != "" {
+				texts = append(texts, part.Text)
+			}
+			continue
+		}
+		media = append(media, part)
+		if label := "[" + block.Type + "]"; !slices.Contains(labels, label) {
+			labels = append(labels, label)
 		}
 	}
 	switch {
 	case len(texts) == 0 && len(media) == 0:
 		return requestToJSONString(blocks), nil
 	case len(texts) == 0:
-		// Upstreams reject empty tool content; the images ride on the following user message.
-		return "[image]", media
+		return strings.Join(labels, " "), media
 	default:
 		return strings.Join(texts, "\n"), media
 	}
@@ -378,17 +398,10 @@ func claudeToolResultToChat(blocks []dto.ClaudeMediaMessage) (string, []dto.Medi
 // URL for base64 data or the URL of a url source. Other sources, such as Files
 // API references, have no Chat equivalent and yield "".
 func claudeImageSourceURL(source *dto.ClaudeMessageSource) string {
-	if source == nil || source.Type == "file" {
+	if source != nil && source.Type == "file" {
 		return ""
 	}
-	if source.Url != "" {
-		return source.Url
-	}
-	data := kitutil.Interface2String(source.Data)
-	if data == "" {
-		return ""
-	}
-	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
+	return claudeSourceURL(source)
 }
 
 func requestToJSONString(v any) string {

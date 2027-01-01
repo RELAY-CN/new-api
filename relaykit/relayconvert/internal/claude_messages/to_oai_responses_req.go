@@ -333,8 +333,25 @@ func claudeResponsesPart(block dto.ClaudeMediaMessage, role string) map[string]a
 			return map[string]any{"type": "input_image", "image_url": source, "detail": relaymedia.DefaultResponsesImageDetail}
 		}
 	case "document":
-		if source := claudeSourceURL(block.Source); source != "" {
-			return map[string]any{"type": "input_file", "file_data": source}
+		// Responses 区分文件地址和内嵌数据，Claude 的纯文本文档直接作为正文传递。
+		if block.Source == nil {
+			return nil
+		}
+		if url := strings.TrimSpace(block.Source.Url); url != "" {
+			return map[string]any{"type": "input_file", "file_url": url}
+		}
+		if document, ok := claudeInlineDocument(block.Source); ok {
+			if document.Type == dto.ContentTypeText {
+				if document.Text == "" {
+					return nil
+				}
+				return map[string]any{"type": "input_text", "text": document.Text}
+			}
+			file := document.GetFile()
+			return map[string]any{"type": "input_file", "filename": file.FileName, "file_data": file.FileData}
+		}
+		if data := claudeSourceURL(block.Source); data != "" {
+			return map[string]any{"type": "input_file", "file_data": data}
 		}
 	}
 	return nil

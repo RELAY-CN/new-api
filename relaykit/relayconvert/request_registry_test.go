@@ -723,6 +723,60 @@ func TestConvertRequestClaudeToResponsesDefaultsImageDetail(t *testing.T) {
 	]`, string(responsesReq.Input))
 }
 
+func TestConvertRequestClaudeDocuments(t *testing.T) {
+	var req dto.ClaudeRequest
+	require.NoError(t, kitutil.Unmarshal([]byte(`{"model":"gpt-test","messages":[
+		{"role":"user","content":[
+			{"type":"document","source":{"type":"text","media_type":"text/plain","data":"read this"}},
+			{"type":"document","source":{"type":"url","url":"https://example.test/spec.pdf"}}
+		]},
+		{"role":"assistant","content":[
+			{"type":"tool_use","id":"call_1","name":"Read","input":{}},
+			{"type":"tool_use","id":"call_2","name":"Read","input":{}}
+		]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"call_1","content":[
+				{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjcK"}}
+			]},
+			{"type":"tool_result","tool_use_id":"call_2","content":[
+				{"type":"document","source":{"type":"text","media_type":"text/plain","data":"notes"}}
+			]}
+		]}
+	]}`), &req))
+
+	responses, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAIResponses, &req)
+	require.NoError(t, err)
+	assert.JSONEq(t, `[
+		{"role":"user","content":[
+			{"type":"input_text","text":"read this"},
+			{"type":"input_file","file_url":"https://example.test/spec.pdf"}
+		]},
+		{"type":"function_call","call_id":"call_1","name":"Read","arguments":"{}"},
+		{"type":"function_call","call_id":"call_2","name":"Read","arguments":"{}"},
+		{"type":"function_call_output","call_id":"call_1","output":[
+			{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjcK"}
+		]},
+		{"type":"function_call_output","call_id":"call_2","output":[
+			{"type":"input_text","text":"notes"}
+		]}
+	]`, string(responses.Value.(*dto.OpenAIResponsesRequest).Input))
+
+	chat, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, &req)
+	require.NoError(t, err)
+	messages := chat.Value.(*dto.GeneralOpenAIRequest).Messages
+	require.Len(t, messages, 5)
+	assert.Equal(t, "tool", messages[2].Role)
+	assert.Equal(t, "call_1", messages[2].ToolCallId)
+	assert.Equal(t, "[document]", messages[2].StringContent())
+	assert.Equal(t, "tool", messages[3].Role)
+	assert.Equal(t, "call_2", messages[3].ToolCallId)
+	assert.Equal(t, "notes", messages[3].StringContent())
+	assert.Equal(t, "user", messages[4].Role)
+	parts := messages[4].ParseContent()
+	require.Len(t, parts, 1)
+	assert.Equal(t, &dto.MessageFile{FileName: "document.pdf", FileData: "data:application/pdf;base64,JVBERi0xLjcK"}, parts[0].GetFile())
+}
+
 func TestConvertRequestClaudeToResponsesDropsIncompatibleContextManagement(t *testing.T) {
 	req := &dto.ClaudeRequest{
 		Model: "gpt-test",
