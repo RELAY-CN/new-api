@@ -29,7 +29,11 @@ import { api } from '@/lib/api'
 const chart = vi.hoisted(() =>
   vi.fn(
     (_props: {
-      spec: { data: { id: string; values: Record<string, unknown>[] }[] }
+      spec: {
+        data: { id: string; values: Record<string, unknown>[] }[]
+        seriesField?: string
+        legends?: { visible?: boolean }
+      }
     }) => null
   )
 )
@@ -65,19 +69,33 @@ const groups = [
         success_rate: 100,
         avg_tps: 5,
       },
+      {
+        ts: windowStart + 3600,
+        avg_ttft_ms: 125,
+        avg_latency_ms: 1050,
+        success_rate: 100,
+        avg_tps: 5.5,
+      },
     ],
   },
   {
     group: 'b',
     success_rate: 0,
     avg_latency_ms: 2000,
-    avg_ttft_ms: 0,
+    avg_ttft_ms: 180,
     avg_tps: 0,
     series: [
       {
         ts: windowStart,
-        avg_ttft_ms: 0,
+        avg_ttft_ms: 175,
         avg_latency_ms: 2000,
+        success_rate: 0,
+        avg_tps: 0,
+      },
+      {
+        ts: windowStart + 3600,
+        avg_ttft_ms: 185,
+        avg_latency_ms: 2100,
         success_rate: 0,
         avg_tps: 0,
       },
@@ -166,6 +184,23 @@ describe('server performance summaries', () => {
     const uptimeValues = uptime?.data[0].values.map((value) => value.uptime)
     expect(uptimeValues).toContain(99.01)
     expect(uptimeValues).not.toContain(50)
+  })
+
+  it('plots one latency trend line for each performance group', async () => {
+    renderModelDetails()
+    await waitFor(() => expect(chart).toHaveBeenCalled())
+    const latency = chart.mock.calls
+      .map(([props]) => props.spec)
+      .find((value) => value.data[0].id === 'latency')
+
+    expect(latency?.seriesField).toBe('group')
+    expect(latency?.legends).toMatchObject({ visible: true })
+    expect(latency?.data[0].values.map((value) => value.group)).toEqual([
+      'a',
+      'a',
+      'b',
+      'b',
+    ])
   })
 
   it('shows each group success rate in its own sparkline label', () => {

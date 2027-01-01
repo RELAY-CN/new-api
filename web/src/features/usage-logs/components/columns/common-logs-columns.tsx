@@ -24,6 +24,7 @@ import { useTranslation } from 'react-i18next'
 import { GroupBadge } from '@/components/group-badge'
 import { StatusBadge, type StatusBadgeProps } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { Badge } from '@/components/ui/badge'
 import {
   Popover,
   PopoverContent,
@@ -60,6 +61,7 @@ import {
   decodeBillingExprB64,
   getTieredBillingSummary,
   hasAnyCacheTokens,
+  isLongContextBilling,
   parseLogOther,
   isViolationFeeLog,
   logTokenName,
@@ -754,10 +756,17 @@ export function useCommonLogsColumns(
 
           return (
             <div className='flex flex-col gap-0.5'>
-              <span className='font-mono text-xs font-medium tabular-nums'>
-                {promptTokens.toLocaleString()} /{' '}
-                {completionTokens.toLocaleString()}
-              </span>
+              <div className='flex flex-wrap items-center gap-1.5'>
+                <span className='font-mono text-xs font-medium tabular-nums'>
+                  {promptTokens.toLocaleString()} /{' '}
+                  {completionTokens.toLocaleString()}
+                </span>
+                {isLongContextBilling(other) && (
+                  <Badge variant='warning' className='h-4 px-1 text-[10px]'>
+                    {t('Long context')}
+                  </Badge>
+                )}
+              </div>
               {(cacheReadTokens > 0 || cacheWriteTokens > 0) && (
                 <div className='flex items-center gap-1 text-[11px]'>
                   {cacheReadTokens > 0 && (

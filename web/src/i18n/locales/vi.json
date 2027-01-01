@@ -3671,6 +3671,7 @@
     "Logo URL": "URL Logo",
     "Logs": "Nhật ký",
     "Logs deleted and database optimized.": "Đã xóa nhật ký và tối ưu hóa cơ sở dữ liệu.",
+    "Long context": "Ngữ cảnh dài",
     "Long passwords are unavailable until the password storage upgrade is complete.": "Mật khẩu dài chỉ khả dụng sau khi hoàn tất nâng cấp hệ thống lưu trữ mật khẩu.",
     "Longest log time range (days)": "Khoảng thời gian nhật ký tối đa (ngày)",
     "Look for a special ratio rule matching this user group and this billing group. If one exists, use its ratio. Otherwise use the billing group base ratio from the pricing table.": "Tìm quy tắc hệ số đặc biệt khớp với nhóm người dùng và nhóm tính phí này. Nếu có thì dùng hệ số của quy tắc, nếu không thì dùng hệ số cơ bản của nhóm tính phí trong bảng định giá.",

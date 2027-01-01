@@ -2,9 +2,8 @@ package service
 
 import (
 	"crypto/tls"
+	"hash/maphash"
 	"net/http"
-	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/QuantumNous/new-api/common"
@@ -12,13 +11,16 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 )
 
+const shardOriginCounterBuckets = 256
+
 // shardedRoundTripper fans requests for each origin across N independent
 // transports so each origin can keep N reusable HTTP/2 connections.
 type shardedRoundTripper struct {
 	shards   []http.RoundTripper
 	n        uint32
 	policy   HTTPTransportPolicy
-	counters sync.Map // origin -> *atomic.Uint32
+	seed     maphash.Seed
+	counters [shardOriginCounterBuckets]atomic.Uint32
 }
 
 func newShardedRoundTripper(policy HTTPTransportPolicy, factory func() *http.Transport) *shardedRoundTripper {
@@ -34,28 +36,38 @@ func newShardedRoundTripper(policy HTTPTransportPolicy, factory func() *http.Tra
 		shards: shards,
 		n:      uint32(n),
 		policy: policy,
+		seed:   maphash.MakeSeed(),
 	}
 }
 
-func originKey(req *http.Request) string {
-	if req == nil || req.URL == nil {
-		return ""
+func shardOriginCounterIndex(seed maphash.Seed, req *http.Request) uint32 {
+	var hash maphash.Hash
+	hash.SetSeed(seed)
+	if req != nil && req.URL != nil {
+		for i := 0; i < len(req.URL.Scheme); i++ {
+			character := req.URL.Scheme[i]
+			if character >= 'A' && character <= 'Z' {
+				character += 'a' - 'A'
+			}
+			hash.WriteByte(character)
+		}
+		hash.WriteByte(0)
+		hash.WriteString(req.URL.Host)
 	}
-	return strings.ToLower(req.URL.Scheme) + "://" + req.URL.Host
+	return uint32(hash.Sum64() & (shardOriginCounterBuckets - 1))
 }
 
-func (s *shardedRoundTripper) pickShard(origin string) uint32 {
+func (s *shardedRoundTripper) pickShard(req *http.Request) uint32 {
 	if s.n <= 1 {
 		return 0
 	}
-	counterAny, _ := s.counters.LoadOrStore(origin, &atomic.Uint32{})
-	counter := counterAny.(*atomic.Uint32)
-	return (counter.Add(1) - 1) % s.n
+	index := shardOriginCounterIndex(s.seed, req)
+	// shortcut: 哈希桶冲突的 origin 共用计数器；观测到分片客户端 origin 数接近桶数时再提高桶数。
+	return (s.counters[index].Add(1) - 1) % s.n
 }
 
 func (s *shardedRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
-	origin := originKey(req)
-	idx := s.pickShard(origin)
+	idx := s.pickShard(req)
 	resp, err := s.shards[idx].RoundTrip(req)
 	if common.DebugEnabled {
 		proto := ""

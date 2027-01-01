@@ -25,6 +25,10 @@ func TestGetMonitorSetting_ChannelTestEnabledEnvOverridesEnabledConfig(t *testin
 	assert.Equal(t, float64(5), setting.AutoTestChannelMinutes)
 }
 
+func TestMonitorSettingFingerprintTestDefaultsToDisabled(t *testing.T) {
+	assert.False(t, MonitorSetting{}.AutoTestFingerprintEnabled)
+}
+
 func TestGetMonitorSetting_ChannelTestEnabledEnvCanEnableDisabledConfig(t *testing.T) {
 	orig := monitorSetting
 	t.Cleanup(func() { monitorSetting = orig })

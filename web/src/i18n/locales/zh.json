@@ -3671,6 +3671,7 @@
     "Logo URL": "徽标 URL",
     "Logs": "日志",
     "Logs deleted and database optimized.": "日志已清空，数据库已优化。",
+    "Long context": "长上下文",
     "Long passwords are unavailable until the password storage upgrade is complete.": "密码存储升级完成前暂不支持长密码。",
     "Longest log time range (days)": "日志最长时间范围（天）",
     "Look for a special ratio rule matching this user group and this billing group. If one exists, use its ratio. Otherwise use the billing group base ratio from the pricing table.": "查找匹配「该用户分组 + 该计费分组」的特殊倍率规则。有就用规则里的倍率，没有就用定价分组表中计费分组的基础倍率。",

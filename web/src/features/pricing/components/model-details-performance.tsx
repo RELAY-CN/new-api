@@ -90,14 +90,16 @@ function toUptimePct(value: number): number {
   return Math.round(clamped * 100) / 100
 }
 
-function toLatencySeries(series: PerformanceSeriesPoint[]) {
-  return series
-    .filter((point) => point.avg_ttft_ms > 0)
-    .map((point) => ({
-      timestamp: new Date(point.ts * 1000).toISOString(),
-      group: 'latency',
-      ttft_ms: point.avg_ttft_ms,
-    }))
+function toLatencySeries(groups: PerformanceGroup[]) {
+  return groups.flatMap((group) =>
+    group.series
+      .filter((point) => point.avg_ttft_ms > 0)
+      .map((point) => ({
+        timestamp: new Date(point.ts * 1000).toISOString(),
+        group: group.group,
+        ttft_ms: point.avg_ttft_ms,
+      }))
+  )
 }
 
 function toUptimeSeries(series: PerformanceSeriesPoint[]): UptimeDayPoint[] {
@@ -149,7 +151,7 @@ export function ModelDetailsPerformance(props: { model: PricingModel }) {
       })),
     [groups]
   )
-  const latencySeries = useMemo(() => toLatencySeries(series), [series])
+  const latencySeries = useMemo(() => toLatencySeries(groups), [groups])
   const uptimeSeries = useMemo(() => toUptimeSeries(series), [series])
   const uptimeByGroup = useMemo<Record<string, UptimeDayPoint[]>>(() => {
     const map: Record<string, UptimeDayPoint[]> = {}

@@ -20,7 +20,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
+
+const codexCLIClientVersion = "0.200.0"
 
 type Adaptor struct {
 }
@@ -433,13 +436,42 @@ func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *rel
 
 	req.Set("Authorization", "Bearer "+accessToken)
 	req.Set("chatgpt-account-id", accountID)
+	req.Set("Originator", "codex_cli_rs")
+	req.Set("User-Agent", "codex_cli_rs/"+codexCLIClientVersion)
+	req.Set("Version", codexCLIClientVersion)
 
 	if req.Get("OpenAI-Beta") == "" {
 		req.Set("OpenAI-Beta", "responses=experimental")
 	}
-	if req.Get("originator") == "" {
-		req.Set("originator", "codex_cli_rs")
+
+	// Magpie 等网关依赖这些 turn 标识识别 Codex 的 Responses 请求。
+	sessionID := uuid.NewString()
+	turnID := uuid.NewString()
+	windowID := sessionID + ":0"
+	req.Set("Session-Id", sessionID)
+	req.Set("Thread-Id", sessionID)
+	req.Set("session_id", sessionID)
+	req.Set("X-Client-Request-Id", turnID)
+	req.Set("X-Codex-Window-Id", windowID)
+	turnMetadata, err := common.Marshal(struct {
+		SessionID   string `json:"session_id"`
+		ThreadID    string `json:"thread_id"`
+		TurnID      string `json:"turn_id"`
+		WindowID    string `json:"window_id"`
+		RequestKind string `json:"request_kind"`
+		Model       string `json:"model,omitempty"`
+	}{
+		SessionID:   sessionID,
+		ThreadID:    sessionID,
+		TurnID:      turnID,
+		WindowID:    windowID,
+		RequestKind: "turn",
+		Model:       info.ChannelMeta.UpstreamModelName,
+	})
+	if err != nil {
+		return err
 	}
+	req.Set("X-Codex-Turn-Metadata", string(turnMetadata))
 
 	// chatgpt.com/backend-api/codex/responses is strict about Content-Type.
 	// Clients may omit it or include parameters like `application/json; charset=utf-8`,

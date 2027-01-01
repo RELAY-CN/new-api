@@ -127,6 +127,7 @@ beforeEach(() => {
     AutomaticDisableChannelEnabled: true,
     AutomaticEnableChannelEnabled: true,
     'monitor_setting.auto_test_channel_enabled': true,
+    'monitor_setting.auto_test_fingerprint_enabled': false,
     'channel_affinity_setting.rules': JSON.stringify([
       {
         name: 'Existing session rule',
@@ -292,6 +293,24 @@ describe('request policy settings', () => {
       screen.getByRole('switch', { name: 'Re-enable on success' })
     ).toBeChecked()
     expect(api.put).not.toHaveBeenCalled()
+  })
+
+  it('enabling scheduled fingerprint tests saves the dedicated option', async () => {
+    await renderPolicies('/system-settings/request-policies/health')
+    const fingerprintSwitch = await screen.findByRole('switch', {
+      name: 'Scheduled fingerprint tests',
+    })
+    expect(fingerprintSwitch).not.toBeChecked()
+    await userEvent.click(fingerprintSwitch)
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() =>
+      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+        '/api/option/request_policy',
+        {
+          options: { 'monitor_setting.auto_test_fingerprint_enabled': 'true' },
+        }
+      )
+    )
   })
 
   it('the affinity cache section opens with the keyboard and keeps the existing values', async () => {

@@ -1320,6 +1320,8 @@ func UpdateChannel(c *gin.Context) {
 	originProxy := originChannel.GetSetting().Proxy
 	proxyChanged := false
 	_, settingProvided := requestData["setting"]
+	transportPolicyChanged := settingProvided &&
+		service.NormalizeHTTPTransportPolicy(channel.GetSetting()) != service.NormalizeHTTPTransportPolicy(originChannel.GetSetting())
 	if settingProvided {
 		newProxy, _ := service.NormalizeProxyURL(channel.GetSetting().Proxy)
 		normalizedOriginProxy, originProxyErr := service.NormalizeProxyURL(originProxy)
@@ -1524,7 +1526,7 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	model.InitChannelCache()
-	if proxyChanged {
+	if proxyChanged || transportPolicyChanged {
 		service.InvalidateProxyClient(originProxy)
 	}
 	if keyChanged {
@@ -1661,78 +1663,119 @@ func cleanMultiKeyLines(raw string) (string, []int) {
 }
 
 type fetchModelsRequest struct {
-	MultiKey       bool           `json:"multi_key"`
-	MultiKeyRemark map[int]string `json:"multi_key_remark"`
-	ChannelID      int            `json:"channel_id"`
-	BaseURL        *string        `json:"base_url"`
-	Type           int            `json:"type"`
-	Key            string         `json:"key"`
-	TaskPluginKey  string         `json:"task_plugin_key"`
-	AdvancedCustom *string        `json:"advanced_custom"`
-	HeaderOverride *string        `json:"header_override"`
-	Proxy          *string        `json:"proxy"`
+	MultiKey              bool           `json:"multi_key"`
+	MultiKeyRemark        map[int]string `json:"multi_key_remark"`
+	ChannelID             int            `json:"channel_id"`
+	BaseURL               *string        `json:"base_url"`
+	Type                  int            `json:"type"`
+	Key                   *string        `json:"key"`
+	TaskPluginKey         *string        `json:"task_plugin_key"`
+	HTTPProtocol          *string        `json:"http_protocol"`
+	HTTP2ConnectionShards *int           `json:"http2_connection_shards"`
+	TLSInsecureSkipVerify *bool          `json:"tls_insecure_skip_verify"`
+	AdvancedCustom        *string        `json:"advanced_custom"`
+	PluginConfig          map[string]any `json:"plugin_config"`
+	HeaderOverride        *string        `json:"header_override"`
+	Proxy                 *string        `json:"proxy"`
 }
 
-func buildAdvancedCustomModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
+func buildModelPreviewChannel(req fetchModelsRequest) (*model.Channel, error) {
 	var channel *model.Channel
 	if req.ChannelID > 0 {
 		savedChannel, err := model.GetChannelById(req.ChannelID, true)
 		if err != nil {
 			return nil, err
 		}
-		if savedChannel.Type != constant.ChannelTypeAdvancedCustom {
-			return nil, fmt.Errorf("channel %d is not an advanced custom channel", req.ChannelID)
-		}
 		channel = savedChannel
+		if req.Type != 0 && req.Type != savedChannel.Type {
+			return nil, fmt.Errorf("channel type does not match saved channel")
+		}
+		if req.Key != nil {
+			// 草稿密钥只覆盖预览副本，不能改写数据库中的渠道凭据。
+			channel.Key = *req.Key
+			channel.Keys = nil
+			channel.ChannelInfo = model.ChannelInfo{}
+		}
 	} else {
+		baseURL := ""
+		if req.BaseURL != nil {
+			baseURL = strings.TrimSpace(*req.BaseURL)
+		}
+		if baseURL == "" {
+			baseURL = constant.GetChannelBaseURL(req.Type)
+		}
+		key := ""
+		if req.Key != nil {
+			key = *req.Key
+		}
 		channel = &model.Channel{
-			Type: req.Type,
-			Key:  req.Key,
+			Type:    req.Type,
+			Key:     key,
+			BaseURL: &baseURL,
 		}
 	}
 
-	if channel.Type != constant.ChannelTypeAdvancedCustom {
-		return nil, fmt.Errorf("channel type must be advanced custom")
-	}
 	if req.BaseURL != nil {
 		baseURL := strings.TrimSpace(*req.BaseURL)
 		channel.BaseURL = &baseURL
 	}
-
-	settings := channel.GetOtherSettings()
-	if req.AdvancedCustom != nil {
-		rawConfig := strings.TrimSpace(*req.AdvancedCustom)
-		if rawConfig == "" {
-			return nil, fmt.Errorf("advanced_custom is required")
-		}
-		var config dto.AdvancedCustomConfig
-		if err := common.UnmarshalJsonStr(rawConfig, &config); err != nil {
-			return nil, err
-		}
-		settings.AdvancedCustom = &config
-	} else if req.ChannelID <= 0 {
-		return nil, fmt.Errorf("advanced_custom is required")
-	}
-	channel.SetOtherSettings(settings)
-
-	if req.HeaderOverride != nil {
-		rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
-		if rawHeaderOverride != "" {
-			var headerOverride map[string]any
-			if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
-				return nil, fmt.Errorf("header_override must be a JSON object: %w", err)
-			}
-		}
-		channel.HeaderOverride = &rawHeaderOverride
+	settings := channel.GetSetting()
+	if req.TaskPluginKey != nil {
+		settings.TaskPluginKey = strings.TrimSpace(*req.TaskPluginKey)
 	}
 	if req.Proxy != nil {
-		channelSettings := channel.GetSetting()
-		channelSettings.Proxy = strings.TrimSpace(*req.Proxy)
-		channel.SetSetting(channelSettings)
+		settings.Proxy = strings.TrimSpace(*req.Proxy)
+	}
+	if req.HTTPProtocol != nil {
+		settings.HTTPProtocol = strings.TrimSpace(*req.HTTPProtocol)
+	}
+	if req.HTTP2ConnectionShards != nil {
+		settings.HTTP2ConnectionShards = *req.HTTP2ConnectionShards
+	}
+	if req.TLSInsecureSkipVerify != nil {
+		settings.TLSInsecureSkipVerify = *req.TLSInsecureSkipVerify
+	}
+	channel.SetSetting(settings)
+
+	if channel.Type == constant.ChannelTypeAdvancedCustom {
+		settings := channel.GetOtherSettings()
+		if req.AdvancedCustom != nil {
+			rawConfig := strings.TrimSpace(*req.AdvancedCustom)
+			if rawConfig == "" {
+				return nil, fmt.Errorf("advanced_custom is required")
+			}
+			var config dto.AdvancedCustomConfig
+			if err := common.UnmarshalJsonStr(rawConfig, &config); err != nil {
+				return nil, err
+			}
+			settings.AdvancedCustom = &config
+		} else if req.ChannelID <= 0 {
+			return nil, fmt.Errorf("advanced_custom is required")
+		}
+		channel.SetOtherSettings(settings)
 	}
 
-	if err := validateChannel(channel, false); err != nil {
-		return nil, err
+	if channel.Type == constant.ChannelTypeTaskPlugin {
+		if err := applyTaskPluginModelPreview(channel, req); err != nil {
+			return nil, err
+		}
+	} else {
+		if req.HeaderOverride != nil {
+			rawHeaderOverride := strings.TrimSpace(*req.HeaderOverride)
+			if rawHeaderOverride != "" {
+				var headerOverride map[string]any
+				if err := common.UnmarshalJsonStr(rawHeaderOverride, &headerOverride); err != nil {
+					return nil, fmt.Errorf("header_override must be a JSON object: %w", err)
+				}
+			}
+			channel.HeaderOverride = &rawHeaderOverride
+		}
+	}
+
+	if channel.Type == constant.ChannelTypeAdvancedCustom {
+		if err := validateChannel(channel, false); err != nil {
+			return nil, err
+		}
 	}
 	return channel, nil
 }
@@ -1757,14 +1800,24 @@ func checkPluginChannelKeys(c *gin.Context, channel *model.Channel, key, storedK
 // meta.baseUrl stands in for an empty base URL, and the form's header
 // override and proxy apply.
 func applyTaskPluginModelPreview(channel *model.Channel, req fetchModelsRequest) error {
-	pluginKey := strings.TrimSpace(req.TaskPluginKey)
-	settings := dto.ChannelSettings{TaskPluginKey: pluginKey}
-	if req.Proxy != nil {
-		settings.Proxy = strings.TrimSpace(*req.Proxy)
+	settings := channel.GetSetting()
+	pluginKey := settings.TaskPluginKey
+	plugin, pluginExists := jsplugin.DefaultRegistry.Get(pluginKey)
+	if req.PluginConfig != nil && pluginExists {
+		// 草稿配置只覆盖预览副本，并复用保存渠道时的 schema 校验。
+		config, err := common.Marshal(req.PluginConfig)
+		if err != nil {
+			return err
+		}
+		otherSettings := channel.GetOtherSettings()
+		otherSettings.PluginConfig = config
+		channel.SetOtherSettings(otherSettings)
+		if err := normalizePluginConfig(channel, plugin); err != nil {
+			return err
+		}
 	}
-	channel.SetSetting(settings)
 	if channel.GetBaseURL() == "" {
-		if plugin, ok := jsplugin.DefaultRegistry.Get(pluginKey); ok && plugin.Meta.BaseURL != "" {
+		if pluginExists && plugin.Meta.BaseURL != "" {
 			baseURL := plugin.Meta.BaseURL
 			channel.BaseURL = &baseURL
 		}
@@ -1793,45 +1846,26 @@ func FetchModels(c *gin.Context) {
 		return
 	}
 
+	channel, err := buildModelPreviewChannel(req)
+	if err != nil {
+		common.ApiError(c, err)
+		return
+	}
+
 	var info model.ChannelInfo
-	if req.ChannelID == 0 && req.MultiKey && req.Type != constant.ChannelTypeCodex {
+	if req.ChannelID == 0 && req.MultiKey && channel.Type != constant.ChannelTypeCodex {
+		key := ""
+		if req.Key != nil {
+			key = *req.Key
+		}
 		var indices []int
-		req.Key, indices = cleanMultiKeyLines(req.Key)
+		channel.Key, indices = cleanMultiKeyLines(key)
 		info = model.ChannelInfo{IsMultiKey: true, MultiKeyRemark: req.MultiKeyRemark}
 		info.RetainMultiKeys(indices)
-	} else {
-		req.Key = strings.TrimSpace(req.Key)
-		if req.Type != constant.ChannelTypeCodex {
-			req.Key, _, _ = strings.Cut(req.Key, "\n")
-		}
-	}
-	var channel *model.Channel
-	if req.Type == constant.ChannelTypeAdvancedCustom || req.ChannelID > 0 {
-		var err error
-		channel, err = buildAdvancedCustomModelPreviewChannel(req)
-		if err != nil {
-			common.ApiError(c, err)
-			return
-		}
-	} else {
-		baseURL := ""
-		if req.BaseURL != nil {
-			baseURL = strings.TrimSpace(*req.BaseURL)
-		}
-		if baseURL == "" {
-			baseURL = constant.GetChannelBaseURL(req.Type)
-		}
-
-		channel = &model.Channel{
-			Type:    req.Type,
-			Key:     req.Key,
-			BaseURL: &baseURL,
-		}
-		if req.Type == constant.ChannelTypeTaskPlugin {
-			if err := applyTaskPluginModelPreview(channel, req); err != nil {
-				common.ApiError(c, err)
-				return
-			}
+	} else if req.Key != nil {
+		channel.Key = strings.TrimSpace(channel.Key)
+		if channel.Type != constant.ChannelTypeCodex {
+			channel.Key, _, _ = strings.Cut(channel.Key, "\n")
 		}
 	}
 

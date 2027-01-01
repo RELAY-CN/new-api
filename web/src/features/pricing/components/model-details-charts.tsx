@@ -122,7 +122,7 @@ export function LatencyTrendChart(props: {
       line: {
         style: { lineWidth: 2 },
       },
-      legends: { visible: false },
+      legends: { visible: true, orient: 'bottom' },
       tooltip: {
         mark: {
           title: { value: (d: { time: string }) => d.time },

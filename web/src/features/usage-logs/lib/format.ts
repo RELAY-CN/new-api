@@ -174,6 +174,15 @@ export function parseLogOther(other: string): LogOtherData | null {
   }
 }
 
+export function isLongContextBilling(
+  other: LogOtherData | null | undefined
+): boolean {
+  return (
+    other?.billing_mode === 'tiered_expr' &&
+    normalizeTierLabel(other.matched_tier) === 'long_context'
+  )
+}
+
 export function getReasoningEffortVariant(
   effort: string | undefined
 ): StatusBadgeProps['variant'] {

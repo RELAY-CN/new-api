@@ -749,7 +749,11 @@ export async function fetchModels(data: {
   multi_key_remark?: Record<number, string>
   channel_id?: number
   task_plugin_key?: string
+  http_protocol?: string
+  http2_connection_shards?: number
+  tls_insecure_skip_verify?: boolean
   advanced_custom?: string
+  plugin_config?: Record<string, unknown>
   header_override?: string
   proxy?: string
 }): Promise<FetchModelsResponse> {

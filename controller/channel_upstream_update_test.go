@@ -218,10 +218,11 @@ func TestFetchModelsAdvancedCustomCreatePreview(t *testing.T) {
 	rawConfig := string(configBytes)
 	baseURL := server.URL
 	emptyProxy := ""
+	createKey := "create-preview-key"
 	req := fetchModelsRequest{
 		BaseURL:        &baseURL,
 		Type:           constant.ChannelTypeAdvancedCustom,
-		Key:            "create-preview-key",
+		Key:            &createKey,
 		AdvancedCustom: &rawConfig,
 		Proxy:          &emptyProxy,
 	}
@@ -269,7 +270,7 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	savedChannel.SetSetting(dto.ChannelSettings{Proxy: "http://127.0.0.1:1"})
 	require.NoError(t, db.Create(savedChannel).Error)
 
-	preserved, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id})
+	preserved, err := buildModelPreviewChannel(fetchModelsRequest{ChannelID: savedChannel.Id})
 	require.NoError(t, err)
 	require.Equal(t, "http://127.0.0.1:1", preserved.GetBaseURL())
 	require.Equal(t, savedHeaderOverride, *preserved.HeaderOverride)
@@ -289,14 +290,14 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 		ChannelID:      savedChannel.Id,
 		BaseURL:        &baseURL,
 		Type:           constant.ChannelTypeAdvancedCustom,
-		Key:            "request-key-must-be-ignored",
 		AdvancedCustom: &rawConfig,
 		HeaderOverride: &explicitEmpty,
 		Proxy:          &explicitEmpty,
 	}
-	cleared, err := buildAdvancedCustomModelPreviewChannel(fetchModelsRequest{
+	cleared, err := buildModelPreviewChannel(fetchModelsRequest{
 		ChannelID:      savedChannel.Id,
 		BaseURL:        &explicitEmpty,
+		Key:            &explicitEmpty,
 		AdvancedCustom: &rawConfig,
 		HeaderOverride: &explicitEmpty,
 		Proxy:          &explicitEmpty,
@@ -326,11 +327,118 @@ func TestFetchModelsAdvancedCustomEditPreviewUsesSavedKeyAndExplicitClears(t *te
 	require.True(t, response.Success, response.Message)
 	require.Equal(t, []string{"edited-preview-model"}, response.Data)
 	require.NotContains(t, recorder.Body.String(), "enabled-saved-key")
-	require.NotContains(t, recorder.Body.String(), "request-key-must-be-ignored")
 
 	headers := <-receivedHeaders
 	require.Equal(t, "Bearer enabled-saved-key", headers.Get("Authorization"))
 	require.Empty(t, headers.Get("X-Saved"))
+}
+
+func TestFetchModelsChannelEditPreviewUsesDraftConnectionSettings(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	receivedHeaders := make(chan http.Header, 1)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		receivedHeaders <- r.Header.Clone()
+		_, _ = w.Write([]byte(`{"data":[{"id":"draft-model"}]}`))
+	}))
+	defer server.Close()
+
+	savedBaseURL := "http://127.0.0.1:1"
+	savedHeaderOverride := `{"X-Saved":"must-not-be-sent"}`
+	savedChannel := &model.Channel{
+		Type:           constant.ChannelTypeOpenAI,
+		Key:            "saved-key",
+		BaseURL:        &savedBaseURL,
+		HeaderOverride: &savedHeaderOverride,
+	}
+	savedChannel.SetSetting(dto.ChannelSettings{
+		Proxy:                 "http://127.0.0.1:1",
+		HTTPProtocol:          dto.HTTPProtocolHTTP1,
+		TLSInsecureSkipVerify: true,
+	})
+	require.NoError(t, db.Create(savedChannel).Error)
+
+	draftHeaderOverride := `{"X-Draft":"on"}`
+	emptyProxy := ""
+	draftBaseURL := server.URL
+	draftKey := "draft-key"
+	draftHTTPProtocol := dto.HTTPProtocolAuto
+	draftHTTP2Shards := 4
+	draftSkipTLSVerify := false
+	body, err := common.Marshal(fetchModelsRequest{
+		ChannelID:             savedChannel.Id,
+		BaseURL:               &draftBaseURL,
+		Type:                  constant.ChannelTypeOpenAI,
+		Key:                   &draftKey,
+		HTTPProtocol:          &draftHTTPProtocol,
+		HTTP2ConnectionShards: &draftHTTP2Shards,
+		TLSInsecureSkipVerify: &draftSkipTLSVerify,
+		HeaderOverride:        &draftHeaderOverride,
+		Proxy:                 &emptyProxy,
+	})
+	require.NoError(t, err)
+
+	recorder := httptest.NewRecorder()
+	ctx, _ := gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(ctx)
+
+	var response struct {
+		Success bool     `json:"success"`
+		Message string   `json:"message"`
+		Data    []string `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, response.Message)
+	require.Equal(t, []string{"draft-model"}, response.Data)
+
+	headers := <-receivedHeaders
+	require.Equal(t, "Bearer draft-key", headers.Get("Authorization"))
+	require.Equal(t, "on", headers.Get("X-Draft"))
+	require.Empty(t, headers.Get("X-Saved"))
+
+	stored, err := model.GetChannelById(savedChannel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "saved-key", stored.Key)
+	require.Equal(t, savedBaseURL, stored.GetBaseURL())
+	require.Equal(t, savedHeaderOverride, *stored.HeaderOverride)
+	require.Equal(t, "http://127.0.0.1:1", stored.GetSetting().Proxy)
+	require.Equal(t, dto.HTTPProtocolHTTP1, stored.GetSetting().HTTPProtocol)
+	require.True(t, stored.GetSetting().TLSInsecureSkipVerify)
+
+	preview, err := buildModelPreviewChannel(fetchModelsRequest{
+		ChannelID:             savedChannel.Id,
+		HTTPProtocol:          &draftHTTPProtocol,
+		HTTP2ConnectionShards: &draftHTTP2Shards,
+		TLSInsecureSkipVerify: &draftSkipTLSVerify,
+	})
+	require.NoError(t, err)
+	assert.Equal(t, draftHTTPProtocol, preview.GetSetting().HTTPProtocol)
+	assert.Equal(t, draftHTTP2Shards, preview.GetSetting().HTTP2ConnectionShards)
+	assert.False(t, preview.GetSetting().TLSInsecureSkipVerify)
+
+	emptyKey := ""
+	body, err = common.Marshal(fetchModelsRequest{
+		ChannelID: savedChannel.Id,
+		BaseURL:   &draftBaseURL,
+		Type:      constant.ChannelTypeOpenAI,
+		Key:       &emptyKey,
+		Proxy:     &emptyProxy,
+	})
+	require.NoError(t, err)
+	recorder = httptest.NewRecorder()
+	ctx, _ = gin.CreateTestContext(recorder)
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/api/channel/fetch_models", bytes.NewReader(body))
+	ctx.Request.Header.Set("Content-Type", "application/json")
+	FetchModels(ctx)
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success, response.Message)
+	require.Equal(t, []string{"draft-model"}, response.Data)
+	assert.Equal(t, "Bearer", (<-receivedHeaders).Get("Authorization"), "an explicitly cleared draft key must not fall back to the saved credential")
+
+	stored, err = model.GetChannelById(savedChannel.Id, true)
+	require.NoError(t, err)
+	require.Equal(t, "saved-key", stored.Key, "preview must never persist the draft key")
 }
 
 func TestFailedAdvancedCustomDetectionDoesNotStageFullRemoval(t *testing.T) {
