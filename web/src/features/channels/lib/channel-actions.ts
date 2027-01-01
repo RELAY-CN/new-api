@@ -43,7 +43,11 @@ import {
   type ChannelBalanceTask,
 } from '../api'
 import { CHANNEL_STATUS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
-import type { ChannelTestResponse, CopyChannelParams } from '../types'
+import type {
+  ChannelTestMode,
+  ChannelTestResponse,
+  CopyChannelParams,
+} from '../types'
 
 // ============================================================================
 // Query Keys
@@ -280,6 +284,7 @@ export async function handleTestChannel(
     channelName?: string
     testModel?: string
     endpointType?: string
+    testMode?: ChannelTestMode
     keyIndex?: number
     stream?: boolean
     silent?: boolean
@@ -295,12 +300,16 @@ export async function handleTestChannel(
     options &&
     (options.testModel ||
       options.endpointType ||
+      options.testMode ||
       options.stream ||
       options.keyIndex !== undefined)
       ? {
           ...(options.testModel ? { model: options.testModel } : {}),
           ...(options.endpointType
             ? { endpoint_type: options.endpointType }
+            : {}),
+          ...(options.testMode && options.testMode !== 'default'
+            ? { test_mode: options.testMode }
             : {}),
           ...(options.stream ? { stream: true } : {}),
           ...(options.keyIndex !== undefined

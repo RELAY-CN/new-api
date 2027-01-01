@@ -12,6 +12,7 @@ import (
 )
 
 func TestDownstreamClientPolicy(t *testing.T) {
+	assert.True(t, defaultOpenaiSettings.DownstreamClientPolicy.Enabled)
 	settings := GetGlobalSettings()
 	previous := settings.DownstreamClientPolicy
 	t.Cleanup(func() { settings.DownstreamClientPolicy = previous })
@@ -29,16 +30,28 @@ func TestDownstreamClientPolicy(t *testing.T) {
 	assert.False(t, AllowsDownstreamClient(" BAD ", "other"))
 	assert.False(t, AllowsDownstreamClient("", "Robot"))
 	assert.True(t, AllowsDownstreamClient("", "other"), "removed allow rules must not survive a reload")
+	load(`{"enabled":true,"allow":[{"ua_contains":["zcode/"]}]}`)
+	assert.True(t, AllowsDownstreamClient("", "ZCode/3.17.1"))
+	assert.False(t, AllowsDownstreamClient("", "opencode/2.4.2"))
+	load(`{"enabled":true,"allow":[{"originator":"cli"}],"deny":[{"ua_contains":["magpie/"]}]}`)
+	assert.True(t, AllowsDownstreamClient("cli", "other"))
+	assert.False(t, AllowsDownstreamClient("cli", "Magpie/1.0"))
+	load(`{"enabled":true}`)
+	assert.True(t, AllowsDownstreamClient("", "any client"), "enabled empty policy has no selected client rules")
 	load(`{"enabled":false}`)
 	assert.True(t, AllowsDownstreamClient("bad", "bot"))
 	for _, raw := range []string{
-		`null`, `{}`, `{"enabled":true}`, `{"enabled":true,"allow":[{"originator":"cli"}]}`,
-		`{"enabled":true,"allow":[{"ua_contains":["cli"]}]}`, `{"enabled":true,"deny":[{}]}`,
+		`null`, `{}`, `{"enabled":true,"allow":[{}]}`, `{"enabled":true,"deny":[{}]}`,
 		`{"enabled":true,"deny":[{"ua_contains":[" "]}]}`, `{"enabled":true,"deny":[{"originator":"cli","ua_contain":["bot"]}]}`,
 	} {
 		var policy DownstreamClientPolicy
 		assert.Error(t, common.UnmarshalJsonStr(raw, &policy), raw)
 	}
+	load(`{"enabled":true,"allow":[{}]}`)
+	assert.False(t, AllowsDownstreamClient("cli", "other"), "malformed policy must fail closed")
+	configValues, err := config.ConfigToMap(settings)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"enabled":true,"allow":[{}]}`, configValues["downstream_client_policy"])
 }
 
 func TestShouldPreserveThinkingSuffixExactAndRegex(t *testing.T) {

@@ -34,6 +34,7 @@ import (
 	hosttypes "github.com/QuantumNous/new-api/types"
 
 	"github.com/MoeForge/moego/ojson"
+	"github.com/google/uuid"
 	"github.com/samber/lo"
 
 	"github.com/gin-gonic/gin"
@@ -44,6 +45,71 @@ type testResult struct {
 	localErr    error
 	newAPIError *types.NewAPIError
 	answer      string
+}
+
+type channelTestPrompt struct {
+	system      string
+	user        string
+	fingerprint bool
+}
+
+// 测活和指纹采样共用各协议的消息格式。仅采样需要更长的输出，普通测活沿用原有上限。
+func (prompt channelTestPrompt) apply(request dto.Request) error {
+	if prompt.user == "" {
+		return nil
+	}
+	limit := uint(4096)
+	switch req := request.(type) {
+	case *dto.GeneralOpenAIRequest:
+		req.Messages = []dto.Message{{Role: "user", Content: prompt.user}}
+		if prompt.system != "" {
+			req.Messages = append([]dto.Message{{Role: "system", Content: prompt.system}}, req.Messages...)
+		}
+		if prompt.fingerprint {
+			if req.MaxCompletionTokens != nil {
+				req.MaxCompletionTokens = &limit
+			} else {
+				req.MaxTokens = &limit
+			}
+		}
+	case *dto.OpenAIResponsesRequest:
+		input, err := common.Marshal([]dto.Message{{Role: "user", Content: prompt.user}})
+		if err != nil {
+			return err
+		}
+		req.Input = input
+		if prompt.system != "" {
+			req.Instructions, err = common.Marshal(prompt.system)
+			if err != nil {
+				return err
+			}
+		}
+		if prompt.fingerprint {
+			req.MaxOutputTokens = &limit
+		}
+	case *dto.ClaudeRequest:
+		req.Messages = []dto.ClaudeMessage{{Role: "user", Content: prompt.user}}
+		if prompt.system != "" {
+			req.System = prompt.system
+		}
+		if prompt.fingerprint {
+			req.MaxTokens = &limit
+		}
+	case *dto.GeminiChatRequest:
+		req.Contents = []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: prompt.user}}}}
+		if prompt.system != "" {
+			req.SystemInstructions = &dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: prompt.system}}}
+		}
+		if prompt.fingerprint {
+			req.GenerationConfig.MaxOutputTokens = &limit
+		}
+	default:
+		if prompt.fingerprint {
+			return errFingerprintUnsupported
+		}
+		return common.NewMessage("Invalid parameters")
+	}
+	return nil
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -104,10 +170,10 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
-	return testChannelWithPrompt(ctx, channel, testUserID, testModel, endpointType, isStream, "")
+	return testChannelWithPrompt(ctx, channel, testUserID, testModel, endpointType, isStream, channelTestPrompt{})
 }
 
-func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUserID int, testModel, endpointType string, isStream bool, prompt string) testResult {
+func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUserID int, testModel, endpointType string, isStream bool, prompt channelTestPrompt) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -254,10 +320,8 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 	}
 
 	request := buildTestRequest(testModel, endpointType, channel, isStream)
-	if prompt != "" {
-		if err := setFingerprintPrompt(request, prompt); err != nil {
-			return testResult{context: c, localErr: err}
-		}
+	if err := prompt.apply(request); err != nil {
+		return testResult{context: c, localErr: err}
 	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
@@ -547,7 +611,7 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 		Group:            info.UsingGroup,
 		Other:            other,
 	})
-	if prompt != "" {
+	if prompt.fingerprint {
 		// 只把可见回答交给本机评分器，避免在日志中保存整轮采样内容。
 		answer, err := fingerprintAnswer(relayFormat, respBody)
 		return testResult{context: c, answer: answer, localErr: err}
@@ -931,7 +995,28 @@ func TestChannel(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{"success": true, "fingerprint": result})
 		return
 	}
-	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
+	var prompt channelTestPrompt
+	// 手动指定的端点优先，自动模式按所选提示词使用对应的原生协议。
+	switch c.DefaultQuery("test_mode", "default") {
+	case "default":
+	case "codex":
+		prompt.system = "You are Codex, a coding assistant. Continue the requested session and report the result briefly."
+		if strings.TrimSpace(endpointType) == "" {
+			endpointType = string(constant.EndpointTypeOpenAIResponse)
+		}
+	case "anthropic":
+		prompt.system = "You are Claude, an AI assistant. Continue the requested session and report the result briefly."
+		if strings.TrimSpace(endpointType) == "" {
+			endpointType = string(constant.EndpointTypeAnthropic)
+		}
+	default:
+		common.ApiErrorT(c, "Invalid parameters")
+		return
+	}
+	if prompt.system != "" {
+		prompt.user = "继续完成 " + uuid.NewString() + " 会话"
+	}
+	result := testChannelWithPrompt(requestCtx, channel, testUserID, testModel, endpointType, isStream, prompt)
 	// 上游可能在错误详情里回显认证头，手动测试不得绕过查看密钥验证。
 	var testKey string
 	if result.context != nil {

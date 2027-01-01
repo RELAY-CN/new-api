@@ -159,6 +159,78 @@ test('manual and batch tests use Auto by default and preserve key index zero whe
   )
 })
 
+test.each([
+  { label: 'Codex mode', value: 'codex' },
+  { label: 'Anthropic mode', value: 'anthropic' },
+])(
+  'selecting $label sends its test mode to the API',
+  async ({ label, value }) => {
+    const get = vi
+      .mocked(api.get)
+      .mockResolvedValue({ data: { success: true, time: 1 } })
+    const user = userEvent.setup()
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <ChannelsProvider>
+          <OpenDialog channel={channel(1)} />
+        </ChannelsProvider>
+      </QueryClientProvider>
+    )
+
+    await user.click(await screen.findByRole('combobox', { name: 'Test Mode' }))
+    await user.click(await screen.findByRole('option', { name: label }))
+    await user.click(
+      await screen.findByRole('button', { name: 'Test Connection' })
+    )
+
+    await vi.waitFor(() =>
+      expect(get).toHaveBeenCalledWith(
+        '/api/channel/test/9',
+        expect.objectContaining({
+          params: { model: 'model-a', test_mode: value },
+        })
+      )
+    )
+  }
+)
+
+test('locks the selected prompt during a batch and resets it for embeddings', async () => {
+  let finish!: () => void
+  const pending = new Promise<void>((resolve) => {
+    finish = resolve
+  })
+  const get = vi.mocked(api.get).mockImplementation(async () => {
+    await pending
+    return { data: { success: true, time: 1 } }
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  const mode = await screen.findByRole('combobox', { name: 'Test Mode' })
+  await user.click(mode)
+  await user.click(await screen.findByRole('option', { name: 'Codex mode' }))
+  await user.click(screen.getByRole('button', { name: 'Test all 1 models' }))
+  expect(get).toHaveBeenCalledWith(
+    '/api/channel/test/9',
+    expect.objectContaining({
+      params: { model: 'model-a', test_mode: 'codex' },
+    })
+  )
+  expect(mode).toBeDisabled()
+  finish()
+  await vi.waitFor(() => expect(mode).toBeEnabled())
+  await user.click(screen.getByRole('combobox', { name: 'Endpoint Type' }))
+  await user.click(await screen.findByRole('option', { name: /Embeddings/ }))
+  expect(mode).toBeDisabled()
+  expect(mode).toHaveValue('Default mode')
+  expect(screen.getByText('Not tested')).toBeVisible()
+})
+
 test('runs a fingerprint check directly without marking a model as connectivity-tested', async () => {
   const get = vi.mocked(api.get).mockResolvedValue({
     data: {

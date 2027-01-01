@@ -102,6 +102,7 @@ import {
 } from '../../lib'
 import type {
   Channel,
+  ChannelTestMode,
   GetChannelsResponse,
   SearchChannelsResponse,
 } from '../../types'
@@ -365,6 +366,7 @@ function ChannelTestDialogContent({
     typeof toast.loading
   > | null>(null)
   const [endpointType, setEndpointType] = useState('auto')
+  const [testMode, setTestMode] = useState<ChannelTestMode>('default')
   const [keyChoice, setKeyChoice] = useState('auto')
   const keyOptions = useMemo(
     () => [
@@ -450,14 +452,20 @@ function ChannelTestDialogContent({
 
   useEffect(() => dismissBatchProgressToast, [dismissBatchProgressToast])
 
+  const clearTestResults = useCallback(() => {
+    setTestResults({})
+    setRowSelection({})
+    setFailureDetails(null)
+  }, [])
+
   const resetState = useCallback(() => {
     batchStopRequestedRef.current = true
     setEndpointType('auto')
+    setTestMode('default')
     setKeyChoice('auto')
     setIsStreamTest(false)
     setSearchTerm('')
-    setTestResults({})
-    setRowSelection({})
+    clearTestResults()
     setTestingModels(() => new Set())
     setIsBatchTesting(false)
     setIsBatchStopRequested(false)
@@ -465,12 +473,23 @@ function ChannelTestDialogContent({
     setRemovedModels(() => new Set())
     setIsDeleteFailedDialogOpen(false)
     setIsDeletingFailed(false)
-    setFailureDetails(null)
     setPagination({ pageIndex: 0, pageSize: 30 })
-  }, [])
+  }, [clearTestResults])
 
   const streamDisabled = STREAM_INCOMPATIBLE_ENDPOINTS.has(endpointType)
   const effectiveStreamTest = !streamDisabled && isStreamTest
+  const modeOptions = [
+    { value: 'default', label: t('Default mode') },
+    { value: 'codex', label: t('Codex mode') },
+    { value: 'anthropic', label: t('Anthropic mode') },
+  ] as const
+  const modeDescriptions = {
+    default: t('Use the default connectivity test request.'),
+    codex: t('Use the Codex prompt and a UUID session continuation input.'),
+    anthropic: t(
+      'Use the Anthropic prompt and a UUID session continuation input.'
+    ),
+  }
 
   // 指纹采样独立于测活，失败不能把模型加入批量删除列表。
   const fingerprint = useMutation({
@@ -500,14 +519,18 @@ function ChannelTestDialogContent({
   })
   const runFingerprint = fingerprint.mutate
 
-  const handleEndpointTypeChange = useCallback((value: string | null) => {
-    if (value === null) return
-
-    setEndpointType(value)
-    if (STREAM_INCOMPATIBLE_ENDPOINTS.has(value)) {
-      setIsStreamTest(false)
-    }
-  }, [])
+  const handleEndpointTypeChange = useCallback(
+    (value: string | null) => {
+      if (value === null || value === endpointType) return
+      setEndpointType(value)
+      clearTestResults()
+      if (STREAM_INCOMPATIBLE_ENDPOINTS.has(value)) {
+        setIsStreamTest(false)
+        setTestMode('default')
+      }
+    },
+    [clearTestResults, endpointType]
+  )
 
   const handleSearchTermChange = useCallback(
     (event: ChangeEvent<HTMLInputElement>) => {
@@ -643,6 +666,7 @@ function ChannelTestDialogContent({
             channelName: currentRow.name,
             testModel: model,
             endpointType: endpointType === 'auto' ? undefined : endpointType,
+            testMode,
             keyIndex: keyChoice === 'auto' ? undefined : Number(keyChoice),
             stream: effectiveStreamTest || undefined,
             silent,
@@ -682,6 +706,7 @@ function ChannelTestDialogContent({
     [
       currentRow,
       endpointType,
+      testMode,
       keyChoice,
       effectiveStreamTest,
       markModelTesting,
@@ -1115,9 +1140,7 @@ function ChannelTestDialogContent({
                   className='w-full min-w-0'
                   onValueChange={(value) => {
                     setKeyChoice(value || 'auto')
-                    setTestResults({})
-                    setRowSelection({})
-                    setFailureDetails(null)
+                    clearTestResults()
                   }}
                 />
                 <p className='text-muted-foreground text-xs'>
@@ -1133,6 +1156,7 @@ function ChannelTestDialogContent({
                 options={endpointSelectItems}
                 value={endpointType}
                 onValueChange={handleEndpointTypeChange}
+                disabled={isAnyTesting}
                 id='endpoint-type'
                 className='w-full min-w-0'
                 placeholder={t('Auto detect (default)')}
@@ -1141,6 +1165,31 @@ function ChannelTestDialogContent({
                 {t(
                   'Override the endpoint used for testing. Leave empty to auto detect.'
                 )}
+              </p>
+            </div>
+            <div className='grid gap-2'>
+              <Label htmlFor='test-mode'>{t('Test Mode')}</Label>
+              <Combobox
+                id='test-mode'
+                options={modeOptions}
+                value={testMode}
+                disabled={isAnyTesting || streamDisabled}
+                onValueChange={(value: string | null) => {
+                  const option = modeOptions.find(
+                    (item) => item.value === value
+                  )
+                  if (!option || option.value === testMode) return
+                  setTestMode(option.value)
+                  clearTestResults()
+                }}
+                aria-describedby='test-mode-description'
+                className='w-full min-w-0'
+              />
+              <p
+                id='test-mode-description'
+                className='text-muted-foreground text-xs'
+              >
+                {modeDescriptions[testMode]}
               </p>
             </div>
             <div className='grid gap-2'>

@@ -16,6 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { DownstreamClientSection } from '../request-limits/downstream-client-section'
 import { RateLimitSection } from '../request-limits/rate-limit-section'
 import { SSRFSection } from '../request-limits/ssrf-section'
 import { TokenLimitSection } from '../request-limits/token-limit-section'
@@ -23,6 +24,18 @@ import type { SecuritySettings } from '../types'
 import { createSectionRegistry } from '../utils/section-registry'
 
 const SECURITY_SECTIONS = [
+  {
+    id: 'downstream-clients',
+    titleKey: 'Downstream Client Restrictions',
+    build: (settings: SecuritySettings) => (
+      <DownstreamClientSection
+        defaultValues={{
+          'global.downstream_client_policy':
+            settings['global.downstream_client_policy'],
+        }}
+      />
+    ),
+  },
   {
     id: 'rate-limit',
     titleKey: 'Rate Limiting',

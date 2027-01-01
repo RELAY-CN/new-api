@@ -66,6 +66,7 @@ var defaultOpenaiSettings = GlobalSettings{
 		Enabled:     false,
 		AllChannels: true,
 	},
+	DownstreamClientPolicy: DownstreamClientPolicy{Enabled: true, valid: true},
 }
 
 // 全局实例

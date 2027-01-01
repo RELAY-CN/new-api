@@ -57,7 +57,7 @@ func TestFingerprintSampleUsesTheChannelAdapterAndModelMapping(t *testing.T) {
 	channel := &model.Channel{Type: constant.ChannelTypeOpenAI, Name: t.Name(), BaseURL: &upstream.URL, Key: t.Name(),
 		Models: "gpt-4o-mini", ModelMapping: &mapping, Status: common.ChannelStatusEnabled, Group: "default"}
 	require.NoError(t, channel.Insert())
-	result := testChannelWithPrompt(t.Context(), channel, userID, "", "", false, "sample prompt")
+	result := testChannelWithPrompt(t.Context(), channel, userID, "", "", false, channelTestPrompt{user: "sample prompt", fingerprint: true})
 	require.NoError(t, result.localErr)
 	assert.Equal(t, "1 2 3", result.answer)
 

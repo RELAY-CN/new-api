@@ -83,7 +83,7 @@ func detectChannelFingerprint(ctx context.Context, channel *model.Channel, userI
 		if err := ctx.Err(); err != nil {
 			return "", err
 		}
-		result := testChannelWithPrompt(ctx, channel, userID, name, endpoint, false, prompt)
+		result := testChannelWithPrompt(ctx, channel, userID, name, endpoint, false, channelTestPrompt{user: prompt, fingerprint: true})
 		if result.localErr != nil {
 			var key string
 			if result.context != nil {
@@ -93,37 +93,6 @@ func detectChannelFingerprint(ctx context.Context, channel *model.Channel, userI
 		}
 		return result.answer, nil
 	})
-}
-
-// 在适配、模型映射和计费前替换测试问候语，沿用渠道原有的代理和请求覆盖配置。
-func setFingerprintPrompt(request dto.Request, prompt string) error {
-	// 普通测活的 16 token 容纳不了约 300 个数字及其分隔符。
-	limit := uint(4096)
-	switch req := request.(type) {
-	case *dto.GeneralOpenAIRequest:
-		req.Messages = []dto.Message{{Role: "user", Content: prompt}}
-		if req.MaxCompletionTokens != nil {
-			req.MaxCompletionTokens = &limit
-		} else {
-			req.MaxTokens = &limit
-		}
-	case *dto.OpenAIResponsesRequest:
-		input, err := common.Marshal([]dto.Message{{Role: "user", Content: prompt}})
-		if err != nil {
-			return err
-		}
-		req.Input = input
-		req.MaxOutputTokens = &limit
-	case *dto.ClaudeRequest:
-		req.Messages = []dto.ClaudeMessage{{Role: "user", Content: prompt}}
-		req.MaxTokens = &limit
-	case *dto.GeminiChatRequest:
-		req.Contents = []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: prompt}}}}
-		req.GenerationConfig.MaxOutputTokens = &limit
-	default:
-		return errFingerprintUnsupported
-	}
-	return nil
 }
 
 func fingerprintAnswer(format types.RelayFormat, body []byte) (string, error) {
