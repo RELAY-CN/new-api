@@ -18,6 +18,7 @@ import (
 // as one task row. Call this before service.StartSystemTaskRunner.
 func RegisterScheduledSystemTasks() {
 	service.RegisterSystemTaskHandler(channelTestHandler{})
+	service.RegisterSystemTaskHandler(fingerprintTestHandler{})
 	service.RegisterSystemTaskHandler(channelBalanceHandler{})
 	service.RegisterSystemTaskHandler(modelUpdateHandler{})
 	service.RegisterSystemTaskHandler(modelCatalogSyncHandler{})
@@ -91,6 +92,30 @@ func (channelTestHandler) Run(ctx context.Context, task *model.SystemTask, runne
 		return
 	}
 	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, summary, nil)
+}
+
+// fingerprintTestHandler stores the latest calibrated model fingerprint by group.
+type fingerprintTestHandler struct{}
+
+func (fingerprintTestHandler) Type() string { return model.SystemTaskTypeFingerprintTest }
+
+func (fingerprintTestHandler) Enabled() bool {
+	return operation_setting.GetMonitorSetting().AutoTestFingerprintEnabled
+}
+
+func (fingerprintTestHandler) Interval() time.Duration {
+	return (channelTestHandler{}).Interval()
+}
+
+func (fingerprintTestHandler) NewPayload() any { return nil }
+
+func (fingerprintTestHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
+	result, err := runFingerprintTestTask(ctx)
+	if err != nil {
+		finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusFailed, nil, err)
+		return
+	}
+	finishSystemTaskHandler(task, runnerID, model.SystemTaskStatusSucceeded, result, nil)
 }
 
 // channelBalanceHandler runs an update of all balances, queued by an

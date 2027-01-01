@@ -22,6 +22,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { PerformanceOverview } from '@/features/dashboard/components/models/performance-overview'
 import { PerformanceHealthPanel } from '@/features/dashboard/components/overview/performance-health-panel'
+import { ModelDetailsFingerprint } from '@/features/pricing/components/model-details-fingerprint'
 import { ModelDetailsPerformance } from '@/features/pricing/components/model-details-performance'
 import { UptimeSparkline } from '@/features/pricing/components/model-details-uptime-sparkline'
 import { api } from '@/lib/api'
@@ -139,6 +140,42 @@ function renderModelDetails() {
   )
 }
 
+function renderFingerprintDetails(modelName: string) {
+  client.setQueryData(['perf-metrics', modelName], {
+    success: true,
+    data: {
+      model_name: modelName,
+      groups: [],
+      fingerprint: {
+        updated_at: 1798761600,
+        groups: [
+          {
+            group: 'a',
+            candidate: 'candidate-a',
+            probability: 0.82,
+            reasoning_accuracy: 0,
+          },
+          { group: 'b', candidate: 'candidate-b', probability: 0.64 },
+        ],
+      },
+    },
+  })
+  return render(
+    <QueryClientProvider client={client}>
+      <ModelDetailsFingerprint
+        model={{
+          id: 1,
+          model_name: modelName,
+          quota_type: 0,
+          model_ratio: 1,
+          completion_ratio: 1,
+          enable_groups: ['a', 'b'],
+        }}
+      />
+    </QueryClientProvider>
+  )
+}
+
 describe('server performance summaries', () => {
   it.each([PerformanceHealthPanel, PerformanceOverview])(
     'shows the site-wide weighted summary on the administrator dashboard',
@@ -197,9 +234,12 @@ describe('server performance summaries', () => {
     expect(latency?.legends).toMatchObject({ visible: true })
     expect(latency?.data[0].values.map((value) => value.group)).toEqual([
       'a',
+      'b',
       'a',
       'b',
-      'b',
+    ])
+    expect(latency?.data[0].values.map((value) => value.ttft)).toEqual([
+      100, 175, 125, 185,
     ])
   })
 
@@ -207,6 +247,59 @@ describe('server performance summaries', () => {
     renderModelDetails()
     expect(screen.getByText('100.00%')).toBeVisible()
     expect(screen.getByText('0.00%')).toBeVisible()
+  })
+
+  it('shows calibrated fingerprint confidence and candidates for each group', async () => {
+    renderFingerprintDetails('fingerprint-model')
+
+    expect(screen.getByText('Fingerprint confidence')).toBeVisible()
+    expect(screen.getByText('candidate-a')).toBeVisible()
+    expect(screen.getByText('candidate-b')).toBeVisible()
+    expect(screen.getByText('82.00%')).toBeVisible()
+    expect(screen.getByText('64.00%')).toBeVisible()
+    expect(screen.getByText('0.00%')).toBeVisible()
+    expect(
+      screen.getByRole('img', { name: 'Reasoning accuracy by group' })
+    ).toBeVisible()
+    await waitFor(() => expect(chart).toHaveBeenCalled())
+    const fingerprint = chart.mock.calls
+      .map(([props]) => props.spec)
+      .find((value) => value.data[0].id === 'fingerprint')
+    expect(
+      fingerprint?.data[0].values.map((value) => value.probability)
+    ).toEqual([82, 64])
+    const reasoning = chart.mock.calls
+      .map(([props]) => props.spec)
+      .find((value) => value.data[0].id === 'reasoning')
+    expect(reasoning?.data[0].values).toEqual([
+      expect.objectContaining({ group: 'a', reasoning_accuracy: 0 }),
+    ])
+  })
+
+  it('shows an empty state when a model has no fingerprint result', () => {
+    client.setQueryData(['perf-metrics', 'empty-fingerprint-model'], {
+      success: true,
+      data: { model_name: 'empty-fingerprint-model', groups: [] },
+    })
+    render(
+      <QueryClientProvider client={client}>
+        <ModelDetailsFingerprint
+          model={{
+            id: 1,
+            model_name: 'empty-fingerprint-model',
+            quota_type: 0,
+            model_ratio: 1,
+            completion_ratio: 1,
+            enable_groups: [],
+          }}
+        />
+      </QueryClientProvider>
+    )
+
+    expect(
+      screen.getByText('No fingerprint data is available for this model.')
+    ).toBeVisible()
+    expect(chart).not.toHaveBeenCalled()
   })
 
   it('displays the supplied group summary instead of averaging hourly percentages', () => {

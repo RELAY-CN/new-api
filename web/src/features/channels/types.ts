@@ -18,6 +18,8 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
 
+import type { FingerprintResult } from '@/features/performance-metrics/types'
+
 // ============================================================================
 // Channel Schema & Types
 // ============================================================================
@@ -241,6 +243,7 @@ export interface ChannelOpsResponse {
 
 export interface ChannelTestResponse {
   success: boolean
+  fingerprint?: FingerprintResult
   message?: string
   error_code?: string
   time?: number

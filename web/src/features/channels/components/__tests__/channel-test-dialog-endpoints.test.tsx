@@ -159,6 +159,117 @@ test('manual and batch tests use Auto by default and preserve key index zero whe
   )
 })
 
+test('runs a fingerprint check directly without marking a model as connectivity-tested', async () => {
+  const get = vi.mocked(api.get).mockResolvedValue({
+    data: {
+      success: true,
+      fingerprint: {
+        candidate: 'GPT-4.1',
+        probability: 0.84,
+        reasoning_accuracy: 0.6,
+      },
+    },
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+
+  await user.click(
+    await screen.findByRole('button', { name: 'Test fingerprint' })
+  )
+  expect(get).toHaveBeenCalledExactlyOnceWith(
+    '/api/channel/test/9',
+    expect.objectContaining({ params: { model: 'model-a', fingerprint: true } })
+  )
+  expect(
+    await screen.findByRole('dialog', { name: 'Fingerprint details' })
+  ).toBeVisible()
+  expect(screen.getByText('Detected as GPT-4.1')).toBeVisible()
+  expect(screen.getByText('84.00%')).toBeVisible()
+  expect(screen.getByText('60.00%')).toBeVisible()
+  await user.keyboard('{Escape}')
+  expect(await screen.findByText('Not tested')).toBeVisible()
+})
+
+test('a failed fingerprint check never puts the model in the delete-failed list', async () => {
+  vi.mocked(api.get).mockResolvedValue({
+    data: { success: false, message: 'Not enough valid samples' },
+  })
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={channel(1)} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Test fingerprint' })
+  )
+  expect(await screen.findByText('Not enough valid samples')).toBeVisible()
+  await user.keyboard('{Escape}')
+  expect(await screen.findByText('Not tested')).toBeVisible()
+  expect(screen.queryByRole('button', { name: /Delete failed/ })).toBeNull()
+})
+
+test('fingerprint sampling uses the selected endpoint and key and cancels when closed', async () => {
+  const row = channel(1)
+  row.channel_info = {
+    ...row.channel_info,
+    is_multi_key: true,
+    multi_key_size: 2,
+    multi_key_remark: { 0: 'Primary' },
+  }
+  const get = vi.mocked(api.get).mockImplementation(
+    (_url, config) =>
+      new Promise((_resolve, reject) => {
+        config?.signal?.addEventListener?.('abort', () =>
+          reject(new Error('cancelled'))
+        )
+      })
+  )
+  const user = userEvent.setup()
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog channel={row} />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(await screen.findByRole('combobox', { name: 'API Key' }))
+  await user.click(await screen.findByRole('option', { name: /Primary/ }))
+  const endpoint = screen.getByRole('combobox', { name: 'Endpoint Type' })
+  await user.click(endpoint)
+  await user.click(await screen.findByRole('option', { name: /Embeddings/ }))
+  expect(
+    screen.getByRole('button', { name: 'Test fingerprint' })
+  ).toBeDisabled()
+  await user.click(endpoint)
+  await user.click(
+    await screen.findByRole('option', { name: /OpenAI Responses/ })
+  )
+  await user.click(screen.getByRole('button', { name: 'Test fingerprint' }))
+  expect(await screen.findByText('Testing...')).toBeVisible()
+  const config = get.mock.calls[0][1]
+  expect(config?.params).toEqual({
+    model: 'model-a',
+    endpoint_type: 'openai-response',
+    key_index: 0,
+    fingerprint: true,
+  })
+  expect(config?.signal?.aborted).toBe(false)
+  await user.keyboard('{Escape}')
+  expect(config?.signal?.aborted).toBe(true)
+  expect(
+    await screen.findByRole('button', { name: 'Test fingerprint' })
+  ).toBeEnabled()
+})
+
 test('a built-in channel offers every endpoint', async () => {
   render(
     <QueryClientProvider client={new QueryClient()}>

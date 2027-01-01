@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQuery } from '@tanstack/react-query'
 import { AlertTriangle, HeartPulse, Timer } from 'lucide-react'
 import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
@@ -26,7 +25,7 @@ import {
   staticDataTableClassNames as tableStyles,
 } from '@/components/data-table'
 import { GroupBadge } from '@/components/group-badge'
-import { getPerfMetrics } from '@/features/performance-metrics/api'
+import { useModelPerfMetrics } from '@/features/performance-metrics/api'
 import {
   formatLatency,
   formatThroughput,
@@ -37,7 +36,6 @@ import type {
   PerformanceGroup,
   PerformanceSeriesPoint,
 } from '@/features/performance-metrics/types'
-import { requireServerSuccess } from '@/lib/server-error-message'
 import { cn } from '@/lib/utils'
 
 import type { UptimeDayPoint } from '../lib/mock-stats'
@@ -91,15 +89,18 @@ function toUptimePct(value: number): number {
 }
 
 function toLatencySeries(groups: PerformanceGroup[]) {
-  return groups.flatMap((group) =>
-    group.series
-      .filter((point) => point.avg_ttft_ms > 0)
-      .map((point) => ({
-        timestamp: new Date(point.ts * 1000).toISOString(),
-        group: group.group,
-        ttft_ms: point.avg_ttft_ms,
-      }))
-  )
+  // 某组缺少早期采样时，仍按所有分组的公共时间轴绘制。
+  return groups
+    .flatMap((group) =>
+      group.series
+        .filter((point) => point.avg_ttft_ms > 0)
+        .map((point) => ({
+          timestamp: new Date(point.ts * 1000).toISOString(),
+          group: group.group,
+          ttft_ms: point.avg_ttft_ms,
+        }))
+    )
+    .sort((a, b) => a.timestamp.localeCompare(b.timestamp))
 }
 
 function toUptimeSeries(series: PerformanceSeriesPoint[]): UptimeDayPoint[] {
@@ -125,12 +126,7 @@ function toGroupUptimeSeries(group: PerformanceGroup): UptimeDayPoint[] {
 
 export function ModelDetailsPerformance(props: { model: PricingModel }) {
   const { t } = useTranslation()
-  const metricsQuery = useQuery({
-    queryKey: ['perf-metrics', props.model.model_name],
-    queryFn: async () =>
-      requireServerSuccess(await getPerfMetrics(props.model.model_name, 24)),
-    staleTime: 60 * 1000,
-  })
+  const metricsQuery = useModelPerfMetrics(props.model.model_name)
   const groups = useMemo(
     () => metricsQuery.data?.data.groups ?? [],
     [metricsQuery.data]

@@ -398,6 +398,12 @@ export const STATIC_I18N_KEYS = [
   // Models section-registry nav (dynamic titleKey)
   'Grok',
 
+  // Model detail tab, system task and channel test messages
+  'Fingerprint',
+  'Fingerprint test',
+  'Fingerprint checks require a text generation endpoint.',
+  'Failed to load the Dubias reference data.',
+
   // Channel Affinity section
   'Channel Affinity',
 

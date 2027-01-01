@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useQueryClient } from '@tanstack/react-query'
+import { useMutation, useQueryClient } from '@tanstack/react-query'
 import type {
   ColumnDef,
   RowSelectionState,
@@ -26,6 +26,7 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  Fingerprint,
   Gauge,
   Info,
   Loader2,
@@ -57,6 +58,8 @@ import {
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
+import { ErrorState } from '@/components/error-state'
+import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -77,11 +80,16 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { formatUptimePct } from '@/features/performance-metrics/lib/format'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { handleServerError } from '@/lib/handle-server-error'
+import {
+  getServerErrorMessage,
+  requireServerSuccess,
+} from '@/lib/server-error-message'
 
-import { updateChannel } from '../../api'
+import { testChannel, updateChannel } from '../../api'
 import { CHANNEL_TYPE_TASK_PLUGIN } from '../../constants'
 import { useTaskPluginOption } from '../../hooks/use-task-plugin-option'
 import {
@@ -463,6 +471,34 @@ function ChannelTestDialogContent({
 
   const streamDisabled = STREAM_INCOMPATIBLE_ENDPOINTS.has(endpointType)
   const effectiveStreamTest = !streamDisabled && isStreamTest
+
+  // 指纹采样独立于测活，失败不能把模型加入批量删除列表。
+  const fingerprint = useMutation({
+    mutationFn: async (input: {
+      model: string
+      controller: AbortController
+    }) => {
+      const response = requireServerSuccess(
+        await testChannel(
+          currentChannelId,
+          {
+            model: input.model,
+            fingerprint: true,
+            ...(endpointType === 'auto' ? {} : { endpoint_type: endpointType }),
+            ...(keyChoice === 'auto' ? {} : { key_index: Number(keyChoice) }),
+          },
+          input.controller.signal
+        )
+      )
+      if (!response.fingerprint) {
+        throw new Error(t('No fingerprint analysis available.'))
+      }
+      return response.fingerprint
+    },
+    meta: { errorToast: false },
+    retry: false,
+  })
+  const runFingerprint = fingerprint.mutate
 
   const handleEndpointTypeChange = useCallback((value: string | null) => {
     if (value === null) return
@@ -874,7 +910,8 @@ function ChannelTestDialogContent({
     [handleClose]
   )
 
-  const isAnyTesting = testingModels.size > 0 || isBatchTesting
+  const isAnyTesting =
+    testingModels.size > 0 || isBatchTesting || fingerprint.isPending
   const isFilteringModels = searchTerm.trim().length > 0
   const testAllButtonLabel = isFilteringModels
     ? t('Test {{count}} matching models', { count: filteredModels.length })
@@ -967,26 +1004,52 @@ function ChannelTestDialogContent({
           const isTestingModel = testingModels.has(model)
 
           return (
-            <Tooltip>
-              <TooltipTrigger
-                render={
-                  <Button
-                    variant='ghost'
-                    size='icon-sm'
-                    onClick={() => testSingleModel(model)}
-                    disabled={isTestingModel || isBatchTesting}
-                    aria-label={t('Test Connection')}
-                  />
-                }
-              >
-                {isTestingModel ? (
-                  <Loader2 className='size-4 animate-spin' />
-                ) : (
-                  <Gauge className='size-4' />
-                )}
-              </TooltipTrigger>
-              <TooltipContent>{t('Test Connection')}</TooltipContent>
-            </Tooltip>
+            <div className='flex items-center gap-1'>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant='ghost'
+                      size='icon-sm'
+                      onClick={() => testSingleModel(model)}
+                      disabled={isTestingModel || isBatchTesting}
+                      aria-label={t('Test Connection')}
+                    />
+                  }
+                >
+                  {isTestingModel ? (
+                    <Loader2 className='size-4 animate-spin' />
+                  ) : (
+                    <Gauge className='size-4' />
+                  )}
+                </TooltipTrigger>
+                <TooltipContent>{t('Test Connection')}</TooltipContent>
+              </Tooltip>
+              <Tooltip>
+                <TooltipTrigger
+                  render={
+                    <Button
+                      variant='ghost'
+                      size='icon-sm'
+                      aria-label={t('Test fingerprint')}
+                      aria-haspopup='dialog'
+                      disabled={isAnyTesting || streamDisabled}
+                      onClick={() =>
+                        runFingerprint({
+                          model,
+                          controller: new AbortController(),
+                        })
+                      }
+                    />
+                  }
+                >
+                  <Fingerprint />
+                </TooltipTrigger>
+                <TooltipContent>
+                  {t('Run three fingerprint samples and one reasoning quiz')}
+                </TooltipContent>
+              </Tooltip>
+            </div>
           )
         },
         enableSorting: false,
@@ -994,7 +1057,10 @@ function ChannelTestDialogContent({
     ],
     [
       defaultTestModel,
+      isAnyTesting,
       isBatchTesting,
+      runFingerprint,
+      streamDisabled,
       t,
       testResults,
       testingModels,
@@ -1219,6 +1285,54 @@ function ChannelTestDialogContent({
         confirmText={t('Delete')}
         handleConfirm={handleDeleteFailedModels}
       />
+      <Dialog
+        open={!fingerprint.isIdle}
+        onOpenChange={(nextOpen) => {
+          if (!nextOpen) {
+            fingerprint.variables?.controller.abort()
+            fingerprint.reset()
+          }
+        }}
+        title={t('Fingerprint details')}
+        description={fingerprint.variables?.model}
+        contentClassName='sm:max-w-md'
+        descriptionClassName='break-all'
+      >
+        {fingerprint.isPending && <LoadingState message={t('Testing...')} />}
+        {fingerprint.isError && (
+          <ErrorState
+            title={t('Test failed')}
+            description={getServerErrorMessage(fingerprint.error)}
+          />
+        )}
+        {fingerprint.data && (
+          <div className='flex flex-col gap-3'>
+            <p className='text-base font-medium break-words'>
+              {t('Detected as {{model}}', {
+                model: fingerprint.data.candidate,
+              })}
+            </p>
+            <dl className='grid grid-cols-[1fr_auto] gap-2 text-sm tabular-nums'>
+              <dt>{t('Reference-bank probability')}</dt>
+              <dd>{formatUptimePct(fingerprint.data.probability * 100)}</dd>
+              <dt>{t('Reasoning accuracy')}</dt>
+              <dd>
+                {fingerprint.data.reasoning_accuracy == null
+                  ? t('Unavailable')
+                  : formatUptimePct(fingerprint.data.reasoning_accuracy * 100)}
+              </dd>
+            </dl>
+            <p className='text-muted-foreground text-xs'>
+              {t(
+                'Fingerprint confidence is calibrated within the reference model bank.'
+              )}
+            </p>
+            <p className='text-muted-foreground text-xs'>
+              {t('Percentage of correct answers on five reasoning questions.')}
+            </p>
+          </div>
+        )}
+      </Dialog>
       <FailureDetailsSheet
         details={failureDetails}
         onOpenChange={(sheetOpen) => {
