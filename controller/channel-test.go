@@ -42,6 +42,7 @@ type testResult struct {
 	context     *gin.Context
 	localErr    error
 	newAPIError *types.NewAPIError
+	answer      string
 }
 
 func normalizeChannelTestEndpoint(channel *model.Channel, endpointType string) string {
@@ -102,6 +103,10 @@ func resolveChannelTestUserID(c *gin.Context) (int, error) {
 }
 
 func testChannel(ctx context.Context, channel *model.Channel, testUserID int, testModel string, endpointType string, isStream bool) testResult {
+	return testChannelWithPrompt(ctx, channel, testUserID, testModel, endpointType, isStream, "")
+}
+
+func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUserID int, testModel, endpointType string, isStream bool, prompt string) testResult {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -129,20 +134,7 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 
-	testModel = strings.TrimSpace(testModel)
-	if testModel == "" {
-		if channel.TestModel != nil && *channel.TestModel != "" {
-			testModel = strings.TrimSpace(*channel.TestModel)
-		} else {
-			models := channel.GetModels()
-			if len(models) > 0 {
-				testModel = strings.TrimSpace(models[0])
-			}
-			if testModel == "" {
-				testModel = "gpt-4o-mini"
-			}
-		}
-	}
+	testModel = resolveChannelTestModel(channel, testModel)
 
 	endpointType = normalizeChannelTestEndpoint(channel, endpointType)
 
@@ -252,6 +244,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 	}
 
 	request := buildTestRequest(testModel, endpointType, channel, isStream)
+	if prompt != "" {
+		if err := setFingerprintPrompt(request, prompt); err != nil {
+			return testResult{context: c, localErr: err}
+		}
+	}
 
 	info, err := relaycommon.GenRelayInfo(c, relayFormat, request, nil)
 
@@ -540,6 +537,11 @@ func testChannel(ctx context.Context, channel *model.Channel, testUserID int, te
 		Group:            info.UsingGroup,
 		Other:            other,
 	})
+	if prompt != "" {
+		// 只把可见回答交给本机评分器，避免在日志中保存整轮采样内容。
+		answer, err := fingerprintAnswer(relayFormat, respBody)
+		return testResult{context: c, answer: answer, localErr: err}
+	}
 	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
 	return testResult{
 		context:     c,
@@ -908,6 +910,16 @@ func TestChannel(c *gin.Context) {
 	requestCtx := context.Background()
 	if c.Request != nil {
 		requestCtx = c.Request.Context()
+	}
+	// 指纹会产生多次上游调用，只有显式请求才执行，也不更新连通性延迟。
+	if c.Query("fingerprint") == "true" {
+		result, err := detectChannelFingerprint(requestCtx, channel, testUserID, testModel, endpointType)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		c.JSON(http.StatusOK, gin.H{"success": true, "fingerprint": result})
+		return
 	}
 	result := testChannel(requestCtx, channel, testUserID, testModel, endpointType, isStream)
 	// 上游可能在错误详情里回显认证头，手动测试不得绕过查看密钥验证。

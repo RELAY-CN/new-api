@@ -104,7 +104,7 @@ export function LatencyTrendChart(props: {
   const spec = useMemo(() => {
     if (props.series.length === 0) return null
     const data = props.series.map((point) => ({
-      time: formatHourLabel(point.timestamp),
+      time: point.timestamp,
       group: point.group,
       ttft: point.ttft_ms,
     }))
@@ -125,7 +125,10 @@ export function LatencyTrendChart(props: {
       legends: { visible: true, orient: 'bottom' },
       tooltip: {
         mark: {
-          title: { value: (d: { time: string }) => d.time },
+          title: {
+            value: (d: { time: string; group: string }) =>
+              `${d.group} · ${formatHourLabel(d.time)}`,
+          },
           content: [
             {
               key: t('Average TTFT'),
@@ -138,6 +141,7 @@ export function LatencyTrendChart(props: {
         {
           orient: 'bottom',
           label: {
+            formatMethod: formatHourLabel,
             style: { fill: textColor, fontSize: 10 },
           },
           tick: { visible: false },

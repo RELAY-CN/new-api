@@ -21,6 +21,7 @@ For commercial licensing, please contact support@quantumnous.com
 export const SYSTEM_TASK_TYPE_LABEL: Record<string, string> = {
   log_cleanup: 'Log cleanup',
   channel_test: 'Batch channel test',
+  fingerprint_test: 'Fingerprint test',
   channel_balance: 'Batch balance update',
   model_update: 'Batch upstream model update',
   model_catalog_sync: 'Model metadata and price sync',

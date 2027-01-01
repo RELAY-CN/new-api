@@ -39,6 +39,19 @@ export type PerformanceGroup = {
   series: PerformanceSeriesPoint[]
 }
 
+export type FingerprintResult = {
+  candidate: string
+  probability: number
+  reasoning_accuracy?: number
+}
+
+export type FingerprintGroupMetric = FingerprintResult & { group: string }
+
+export type FingerprintMetrics = {
+  updated_at: number
+  groups: FingerprintGroupMetric[]
+}
+
 export type PerformanceMetricsData = {
   success: boolean
   message?: string
@@ -50,6 +63,7 @@ export type PerformanceMetricsData = {
     model_name: string
     series_schema?: string
     groups: PerformanceGroup[]
+    fingerprint?: FingerprintMetrics
   }
 }
 

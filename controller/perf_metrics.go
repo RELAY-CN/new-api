@@ -2,10 +2,12 @@ package controller
 
 import (
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
@@ -77,12 +79,18 @@ func GetPerfMetrics(c *gin.Context) {
 		}
 	}
 
+	allowedGroups := usablePerfMetricGroups(c)
 	result, err := perfmetrics.Query(perfmetrics.QueryParams{
 		Model:         modelName,
 		Group:         c.Query("group"),
 		Hours:         hours,
-		AllowedGroups: usablePerfMetricGroups(c),
+		AllowedGroups: allowedGroups,
 	})
+	if err != nil {
+		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
+		return
+	}
+	fingerprint, err := getFingerprintMetricsForModel(modelName, allowedGroups, c.Query("group"))
 	if err != nil {
 		common.ApiErrorStatus(c, http.StatusInternalServerError, err)
 		return
@@ -90,6 +98,42 @@ func GetPerfMetrics(c *gin.Context) {
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
-		"data":    result,
+		"data": modelPerfMetricsResponse{
+			QueryResult: result,
+			Fingerprint: fingerprint,
+		},
 	})
+}
+
+type fingerprintMetricsData struct {
+	UpdatedAt int64                  `json:"updated_at"`
+	Groups    []fingerprintTaskEntry `json:"groups"`
+}
+
+type modelPerfMetricsResponse struct {
+	perfmetrics.QueryResult
+	Fingerprint *fingerprintMetricsData `json:"fingerprint,omitempty"`
+}
+
+func getFingerprintMetricsForModel(modelName string, allowedGroups []string, requestedGroup string) (*fingerprintMetricsData, error) {
+	if len(allowedGroups) == 0 || (requestedGroup != "" && !slices.Contains(allowedGroups, requestedGroup)) {
+		return nil, nil
+	}
+	// 新一轮可能耗时数分钟，运行中或失败的任务不能覆盖上一次成功的检测。
+	task, err := (model.SystemTaskFilter{Type: model.SystemTaskTypeFingerprintTest, Status: model.SystemTaskStatusSucceeded}).Latest()
+	if err != nil || task == nil || task.Result == "" {
+		return nil, err
+	}
+	var result fingerprintTaskResult
+	if err := common.UnmarshalJsonStr(task.Result, &result); err != nil {
+		return nil, err
+	}
+	entries := slices.DeleteFunc(result.Entries, func(entry fingerprintTaskEntry) bool {
+		return entry.Model != modelName || !slices.Contains(allowedGroups, entry.Group) ||
+			(requestedGroup != "" && requestedGroup != entry.Group)
+	})
+	if len(entries) == 0 {
+		return nil, nil
+	}
+	return &fingerprintMetricsData{UpdatedAt: task.UpdatedAt, Groups: entries}, nil
 }

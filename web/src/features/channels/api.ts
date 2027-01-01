@@ -359,11 +359,17 @@ export async function testChannel(
     endpoint_type?: string
     stream?: boolean
     key_index?: number
-  }
+    fingerprint?: boolean
+  },
+  signal?: AbortSignal
 ): Promise<ChannelTestResponse> {
   const res = await api.get(
     `/api/channel/test/${id}`,
-    channelActionConfig({ params })
+    channelActionConfig({
+      params,
+      signal,
+      disableDuplicate: params?.fingerprint,
+    })
   )
   return res.data
 }

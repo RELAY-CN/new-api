@@ -16,7 +16,10 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { useQuery } from '@tanstack/react-query'
+
 import { api } from '@/lib/api'
+import { requireServerSuccess } from '@/lib/server-error-message'
 
 import type { PerformanceMetricsData, PerfSummaryAllData } from './types'
 
@@ -54,4 +57,12 @@ export async function getPerfMetrics(
     },
   })
   return res.data
+}
+
+export function useModelPerfMetrics(modelName: string) {
+  return useQuery({
+    queryKey: ['perf-metrics', modelName],
+    queryFn: async () => requireServerSuccess(await getPerfMetrics(modelName)),
+    staleTime: 60 * 1000,
+  })
 }

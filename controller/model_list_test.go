@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -227,32 +228,62 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 			assert.ElementsMatch(t, []string{"default", "internal"}, member["shared"].EnableGroup)
 			assert.Equal(t, []string{"internal"}, member["private-only"].EnableGroup)
 
-			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}))
+			require.NoError(t, db.AutoMigrate(&model.PerfMetric{}, &model.SystemTask{}))
 			ts := time.Now().Add(-time.Hour).Unix()
 			require.NoError(t, db.Create(&[]model.PerfMetric{
 				{ModelName: "shared", Group: "default", BucketTs: ts, RequestCount: 1, SuccessCount: 1},
 				{ModelName: "shared", Group: "internal", BucketTs: ts, RequestCount: 1},
 				{ModelName: "private-only", Group: "internal", BucketTs: ts, RequestCount: 1},
 			}).Error)
+			zero := 0.0
+			fingerprintResult, err := common.Marshal(fingerprintTaskResult{Entries: []fingerprintTaskEntry{
+				{Model: "shared", Group: "default", FingerprintResult: service.FingerprintResult{Candidate: "candidate-public", Probability: 0.82, ReasoningAccuracy: &zero}},
+				{Model: "shared", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-internal", Probability: 0.76}},
+				{Model: "private-only", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-private", Probability: 0.94}},
+			}})
+			require.NoError(t, err)
+			require.NoError(t, db.Create(&model.SystemTask{
+				TaskID: "fingerprint-run",
+				Type:   model.SystemTaskTypeFingerprintTest,
+				Status: model.SystemTaskStatusSucceeded,
+				Result: string(fingerprintResult),
+			}).Error)
+			// 新一轮还在执行时，广场应继续展示上次成功的结果。
+			require.NoError(t, db.Create(&model.SystemTask{
+				TaskID: "fingerprint-next", Type: model.SystemTaskTypeFingerprintTest, Status: model.SystemTaskStatusRunning,
+			}).Error)
 			const detailPath = "/api/perf-metrics?model=shared"
 			const summaryPath = "/api/perf-metrics/summary?recent_model=private-only"
-			detail := modelSquareData[perfmetrics.QueryResult](t, GetPerfMetrics, detailPath, "")
+			detail := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath, "")
 			require.Len(t, detail.Groups, 1)
 			assert.Equal(t, "default", detail.Groups[0].Group)
-			denied := modelSquareData[perfmetrics.QueryResult](t, GetPerfMetrics, detailPath+"&group=internal", "")
+			require.NotNil(t, detail.Fingerprint)
+			require.Len(t, detail.Fingerprint.Groups, 1)
+			assert.Equal(t, "default", detail.Fingerprint.Groups[0].Group)
+			assert.Equal(t, "candidate-public", detail.Fingerprint.Groups[0].Candidate)
+			assert.Equal(t, &zero, detail.Fingerprint.Groups[0].ReasoningAccuracy)
+			denied := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath+"&group=internal", "")
 			assert.Empty(t, denied.Groups)
+			assert.Nil(t, denied.Fingerprint)
 			summary := modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "")
 			require.Len(t, summary.Models, 1)
 			assert.Equal(t, "shared", summary.Models[0].ModelName)
 			assert.Equal(t, 100.0, summary.Models[0].SuccessRate)
 			assert.NotContains(t, summary.RecentSuccessSeries, "private-only")
-			allowed := modelSquareData[perfmetrics.QueryResult](t, GetPerfMetrics, detailPath+"&group=internal", "internal")
+			allowed := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath+"&group=internal", "internal")
 			require.Len(t, allowed.Groups, 1)
 			assert.Equal(t, "internal", allowed.Groups[0].Group)
+			require.NotNil(t, allowed.Fingerprint)
+			require.Len(t, allowed.Fingerprint.Groups, 1)
+			assert.Equal(t, "internal", allowed.Fingerprint.Groups[0].Group)
+			assert.Equal(t, "candidate-internal", allowed.Fingerprint.Groups[0].Candidate)
+			assert.Nil(t, allowed.Fingerprint.Groups[0].ReasoningAccuracy)
 
 			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{}`))
 			assert.Empty(t, modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))
-			assert.Empty(t, modelSquareData[perfmetrics.QueryResult](t, GetPerfMetrics, detailPath, "").Groups)
+			noGroups := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath, "")
+			assert.Empty(t, noGroups.Groups)
+			assert.Nil(t, noGroups.Fingerprint)
 			assert.Empty(t, modelSquareData[perfmetrics.SummaryAllResult](t, GetPerfMetricsSummary, summaryPath, "").Models)
 			dashboard := modelSquareData[perfmetrics.SummaryAllResult](t, GetDashboardPerfMetricsSummary, "/api/data/perf-metrics/summary", "")
 			assert.Len(t, dashboard.Models, 2)

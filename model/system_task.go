@@ -21,6 +21,7 @@ const (
 
 	SystemTaskTypeLogCleanup       = "log_cleanup"
 	SystemTaskTypeChannelTest      = "channel_test"
+	SystemTaskTypeFingerprintTest  = "fingerprint_test"
 	SystemTaskTypeModelUpdate      = "model_update"
 	SystemTaskTypeModelCatalogSync = "model_catalog_sync"
 	SystemTaskTypeMidjourneyPoll   = "midjourney_poll"
@@ -255,8 +256,13 @@ func DeleteSystemTaskHistory(filter SystemTaskFilter) (int64, error) {
 // (any status) so the scheduler can decide whether enough time has elapsed
 // since the last run. Returns (nil, nil) when no row exists.
 func GetLatestSystemTask(taskType string) (*SystemTask, error) {
+	return SystemTaskFilter{Type: taskType}.Latest()
+}
+
+// Latest 返回符合筛选条件的最后一次任务。没有匹配记录时返回 nil。
+func (filter SystemTaskFilter) Latest() (*SystemTask, error) {
 	var task SystemTask
-	err := DB.Where("type = ?", taskType).Order("id desc").First(&task).Error
+	err := filter.query().Order("id desc").First(&task).Error
 	if err != nil {
 		if errors.Is(err, gorm.ErrRecordNotFound) {
 			return nil, nil
