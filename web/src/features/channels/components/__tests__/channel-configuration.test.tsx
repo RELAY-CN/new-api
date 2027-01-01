@@ -206,6 +206,12 @@ beforeEach(() => {
     }
     throw new Error(`Unexpected GET ${url}`)
   })
+  vi.spyOn(api, 'post').mockImplementation(async (url) => {
+    if (url === '/api/channel/fetch_models') {
+      return { data: { success: true, data: ['upstream-model'] } }
+    }
+    throw new Error(`Unexpected POST ${url}`)
+  })
 })
 
 afterEach(() => {
@@ -1271,11 +1277,15 @@ test.each(['create', 'edit'] as const)(
         expect.anything()
       )
     } else {
-      expect(api.get).toHaveBeenCalledWith(
-        '/api/channel/fetch_models/42',
+      expect(post).toHaveBeenCalledWith(
+        '/api/channel/fetch_models',
+        expect.objectContaining({
+          channel_id: 42,
+          type: 45,
+          base_url: 'https://saved.example',
+        }),
         expect.anything()
       )
-      expect(post).not.toHaveBeenCalled()
     }
   }
 )
@@ -2075,9 +2085,11 @@ test('an invalid edit switches categories and replaces configured styling with t
   ).not.toBeInTheDocument()
 })
 
-test('ordinary edits discover models with saved settings and keep removed draft models available for reselection', async () => {
+test('ordinary edits discover models with draft settings and keep removed draft models available for reselection', async () => {
   const user = userEvent.setup()
-  const post = vi.spyOn(api, 'post')
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: ['upstream-model'] },
+  })
   const put = vi.spyOn(api, 'put')
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
@@ -2087,12 +2099,26 @@ test('ordinary edits discover models with saved settings and keep removed draft 
   fireEvent.change(screen.getByLabelText('API Key *'), {
     target: { value: 'new-key' },
   })
+  const otherTab = screen.getByRole('tab', { name: /Other Settings/ })
+  await user.click(otherTab)
+  await user.click(screen.getByRole('combobox', { name: 'HTTP Protocol' }))
+  await user.click(screen.getByRole('option', { name: 'HTTP/1.1' }))
+  await user.click(screen.getByRole('tab', { name: /Connection & Models/ }))
   await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
   await user.click(
     await screen.findByRole('checkbox', { name: 'upstream-model' })
   )
-  expect(api.get).toHaveBeenCalledWith(
-    '/api/channel/fetch_models/42',
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({
+      channel_id: 42,
+      type: editingChannel.type,
+      base_url: 'https://draft.example',
+      key: 'new-key',
+      http_protocol: 'http1',
+      http2_connection_shards: 1,
+      tls_insecure_skip_verify: false,
+    }),
     expect.anything()
   )
   expect(screen.getByRole('button', { name: 'custom-model' })).toBeVisible()
@@ -2118,8 +2144,33 @@ test('ordinary edits discover models with saved settings and keep removed draft 
   expect(screen.getByRole('button', { name: 'manual-draft' })).toBeVisible()
   expect(screen.getByRole('checkbox', { name: 'manual-draft' })).toBeChecked()
   expect(screen.getAllByRole('dialog')).toHaveLength(1)
-  expect(post).not.toHaveBeenCalled()
+  expect(post).toHaveBeenCalledTimes(1)
   expect(put).not.toHaveBeenCalled()
+})
+
+test('ordinary edits keep the saved API key when the draft key is blank', async () => {
+  const user = userEvent.setup()
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: ['upstream-model'] },
+  })
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  fireEvent.change(screen.getByDisplayValue('https://saved.example'), {
+    target: { value: 'https://draft.example' },
+  })
+
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  await screen.findByRole('checkbox', { name: 'upstream-model' })
+
+  const request = post.mock.calls[0]?.[1]
+  expect(request).toEqual(
+    expect.objectContaining({
+      channel_id: 42,
+      type: editingChannel.type,
+      base_url: 'https://draft.example',
+    })
+  )
+  expect((request as { key?: string } | undefined)?.key).toBeUndefined()
 })
 
 test('model configuration replaces the selected-count badge at the right of the model field header', async () => {
@@ -2169,6 +2220,7 @@ test('model configuration uses only the current form models and persists changes
     name: 'manual-model',
   })
   vi.mocked(api.get).mockClear()
+  post.mockClear()
 
   const trigger = screen.getByRole('button', { name: 'Configure Models' })
   await user.click(trigger)
@@ -2359,7 +2411,7 @@ test('advanced custom edits preview draft connection settings with the saved key
       type: 58,
       channel_id: 42,
       base_url: 'https://draft.example',
-      key: undefined,
+      key: 'unsaved-key',
     }),
     expect.anything()
   )
@@ -2750,6 +2802,7 @@ test('switching edited channels discards a pending model list from the previous 
   }>()
   const otherChannel = { ...editingChannel, id: 43, name: 'Second channel' }
   const originalGet = vi.mocked(api.get).getMockImplementation()
+  const originalPost = vi.spyOn(api, 'post').getMockImplementation()
   vi.mocked(api.get).mockImplementation(async (url, config) => {
     if (url === '/api/channel/fetch_models/42') return reply.promise
     if (url === '/api/channel/43') {
@@ -2759,6 +2812,16 @@ test('switching edited channels discards a pending model list from the previous 
       return { data: { success: true, data: ['second-model'] } }
     }
     return originalGet?.(url, config)
+  })
+  vi.mocked(api.post).mockImplementation(async (url, data, config) => {
+    if (url === '/api/channel/fetch_models') {
+      const channelId = (data as { channel_id?: number }).channel_id
+      if (channelId === 42) return reply.promise
+      if (channelId === 43) {
+        return { data: { success: true, data: ['second-model'] } }
+      }
+    }
+    return originalPost?.(url, data, config)
   })
   const user = userEvent.setup()
   const view = render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -3017,14 +3080,24 @@ test('a synced batch redirect after switching channels does not restore models h
     models: 'second-model,other-model',
   }
   const originalGet = vi.mocked(api.get).getMockImplementation()
+  const originalPost = vi.spyOn(api, 'post').getMockImplementation()
   vi.mocked(api.get).mockImplementation(async (url, config) => {
     if (url === '/api/channel/43') {
       return { data: { success: true, data: otherChannel } }
     }
-    if (url === '/api/channel/fetch_models/43') {
-      return { data: { success: true, data: ['other-model'] } }
-    }
     return originalGet?.(url, config)
+  })
+  vi.mocked(api.post).mockImplementation(async (url, data, config) => {
+    if (url === '/api/channel/fetch_models') {
+      const channelId = (data as { channel_id?: number }).channel_id
+      if (channelId === 42) {
+        return { data: { success: true, data: ['upstream-model'] } }
+      }
+      if (channelId === 43) {
+        return { data: { success: true, data: ['other-model'] } }
+      }
+    }
+    return originalPost?.(url, data, config)
   })
   const put = vi
     .spyOn(api, 'put')
@@ -3236,13 +3309,13 @@ test('redirecting a recognized upstream name opens an empty alias draft without 
   useWideScreen()
   const baseGet = vi.mocked(api.get).getMockImplementation()
   vi.spyOn(api, 'get').mockImplementation(async (url, ...rest) => {
-    if (url === '/api/channel/fetch_models/42') {
-      return { data: { success: true, data: ['gpt-4o-all'] } }
-    }
     if (url === '/api/channel/models') {
       return { data: { success: true, data: [{ id: 'gpt-4o' }] } }
     }
     return baseGet?.(url, ...rest)
+  })
+  vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: { success: true, data: ['gpt-4o-all'] },
   })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -3274,13 +3347,13 @@ test('the redirect panel batch action starts empty and only applies explicitly s
   editingChannel.models = 'custom-model,gpt-4o-all,o3-all'
   const baseGet = vi.mocked(api.get).getMockImplementation()
   vi.spyOn(api, 'get').mockImplementation(async (url, ...rest) => {
-    if (url === '/api/channel/fetch_models/42') {
-      return { data: { success: true, data: ['gpt-4o-all', 'o3-all'] } }
-    }
     if (url === '/api/channel/models') {
       return { data: { success: true, data: [{ id: 'gpt-4o' }] } }
     }
     return baseGet?.(url, ...rest)
+  })
+  vi.spyOn(api, 'post').mockResolvedValueOnce({
+    data: { success: true, data: ['gpt-4o-all', 'o3-all'] },
   })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
@@ -3994,6 +4067,9 @@ test('a provider plugin channel fetches its models through the plugin', async ()
 
 test('a login plugin channel fetches models once it is saved', async () => {
   pluginOptions = [...plugins, loginPlugin]
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: ['upstream-model'] },
+  })
   const user = userEvent.setup()
   const view = render(<ConfigurationHarness />)
   await user.click(
@@ -4017,8 +4093,13 @@ test('a login plugin channel fetches models once it is saved', async () => {
   expect(
     await screen.findByRole('checkbox', { name: 'upstream-model' })
   ).toBeVisible()
-  expect(api.get).toHaveBeenCalledWith(
-    '/api/channel/fetch_models/42',
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({
+      channel_id: 42,
+      type: 61,
+      task_plugin_key: 'acct',
+    }),
     expect.anything()
   )
 })
@@ -4032,6 +4113,7 @@ test('a plugin channel edits the settings its plugin declares, shows its key for
       icon: 'text:CX',
       baseUrl: 'https://cloud-x.example',
       models: ['custom-model'],
+      provider: true,
       keyHint: 'AccessKey|SecretKey|Region',
       channelConfig: {
         type: 'object',
@@ -4055,6 +4137,9 @@ test('a plugin channel edits the settings its plugin declares, shows its key for
   const put = vi
     .spyOn(api, 'put')
     .mockResolvedValue({ data: { success: true } })
+  const post = vi.spyOn(api, 'post').mockResolvedValue({
+    data: { success: true, data: ['plugin-model'] },
+  })
   const user = userEvent.setup()
   render(<ConfigurationHarness currentRow={editingChannel} />)
   const settings = await screen.findByRole('group', { name: 'Plugin settings' })
@@ -4076,6 +4161,18 @@ test('a plugin channel edits the settings its plugin declares, shows its key for
 
   await user.clear(address)
   await user.type(address, 'https://eu-upload.example')
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  expect(await screen.findByRole('checkbox', { name: 'plugin-model' })).toBeVisible()
+  expect(post).toHaveBeenCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({
+      channel_id: 42,
+      type: 61,
+      task_plugin_key: 'cloud-x',
+      plugin_config: { upload_url: 'https://eu-upload.example' },
+    }),
+    expect.anything()
+  )
   await user.click(screen.getByRole('button', { name: 'Update Channel' }))
   await waitFor(() => expect(put).toHaveBeenCalled())
   const payload = put.mock.calls[0]?.[1] as { settings: string }

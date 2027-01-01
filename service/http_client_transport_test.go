@@ -7,6 +7,7 @@ import (
 	"crypto/x509"
 	"encoding/pem"
 	"fmt"
+	"hash/maphash"
 	"io"
 	"net"
 	"net/http"
@@ -56,9 +57,17 @@ func initDefaultHTTPClientFixture(t *testing.T) *http.Client {
 }
 
 func TestShardedRoundTripperPerOriginRotation(t *testing.T) {
-	s := &shardedRoundTripper{n: 4}
-	originA := "https://a.example:443"
-	originB := "https://b.example:443"
+	s := &shardedRoundTripper{n: 4, seed: maphash.MakeSeed()}
+	originA := httptest.NewRequest(http.MethodGet, "https://a.example:443/path", nil)
+	originB := httptest.NewRequest(http.MethodGet, "https://b.example:443/path", nil)
+	originAIndex := shardOriginCounterIndex(s.seed, originA)
+	for range 1024 {
+		if shardOriginCounterIndex(s.seed, originB) != originAIndex {
+			break
+		}
+		originB.URL.Host += "x"
+	}
+	require.NotEqual(t, originAIndex, shardOriginCounterIndex(s.seed, originB))
 
 	gotA := make([]uint32, 0, 8)
 	for range 8 {
@@ -70,7 +79,7 @@ func TestShardedRoundTripperPerOriginRotation(t *testing.T) {
 	for range 4 {
 		gotB = append(gotB, s.pickShard(originB))
 	}
-	assert.Equal(t, []uint32{0, 1, 2, 3}, gotB, "independent origins must have independent counters")
+	assert.Equal(t, []uint32{0, 1, 2, 3}, gotB, "origins in different counter buckets must have independent rotation")
 
 	var wg sync.WaitGroup
 	const workers = 32
@@ -92,9 +101,21 @@ func TestShardedRoundTripperPerOriginRotation(t *testing.T) {
 	assert.Equal(t, uint32(0), badShardCount.Load())
 }
 
-func TestOriginKeyUsesSchemeAndHost(t *testing.T) {
-	req := httptest.NewRequest(http.MethodGet, "HTTPS://Example.COM:8443/path", nil)
-	assert.Equal(t, "https://Example.COM:8443", originKey(req))
+func TestShardOriginCounterIndexUsesSchemeAndHost(t *testing.T) {
+	seed := maphash.MakeSeed()
+	upperScheme := httptest.NewRequest(http.MethodGet, "HTTPS://Example.COM:8443/path", nil)
+	lowerScheme := httptest.NewRequest(http.MethodGet, "https://Example.COM:8443/other", nil)
+	assert.Equal(t, shardOriginCounterIndex(seed, upperScheme), shardOriginCounterIndex(seed, lowerScheme))
+
+	otherOrigin := httptest.NewRequest(http.MethodGet, "https://other.example:8443/path", nil)
+	originIndex := shardOriginCounterIndex(seed, upperScheme)
+	for range 1024 {
+		if shardOriginCounterIndex(seed, otherOrigin) != originIndex {
+			break
+		}
+		otherOrigin.URL.Host += "x"
+	}
+	assert.NotEqual(t, originIndex, shardOriginCounterIndex(seed, otherOrigin))
 }
 
 func testTLSClientConfig(t *testing.T, server *httptest.Server) *tls.Config {
@@ -435,7 +456,28 @@ func TestShardedRoundTripperCloseIdleConnectionsFansOut(t *testing.T) {
 }
 
 func TestInvalidateProxyClientClosesAllPolicyVariants(t *testing.T) {
-	initDefaultHTTPClientFixture(t)
+	defaultDirectClient := initDefaultHTTPClientFixture(t)
+	directHTTP1Client, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{HTTPProtocol: dto.HTTPProtocolHTTP1})
+	require.NoError(t, err)
+	directShardedClient, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{HTTP2ConnectionShards: 2})
+	require.NoError(t, err)
+	directInsecureClient, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{TLSInsecureSkipVerify: true})
+	require.NoError(t, err)
+
+	InvalidateProxyClient("")
+
+	afterDefaultDirect, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{})
+	require.NoError(t, err)
+	afterDirectHTTP1, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{HTTPProtocol: dto.HTTPProtocolHTTP1})
+	require.NoError(t, err)
+	afterDirectSharded, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{HTTP2ConnectionShards: 2})
+	require.NoError(t, err)
+	afterDirectInsecure, err := GetHttpClientWithProxySettings("", dto.ChannelSettings{TLSInsecureSkipVerify: true})
+	require.NoError(t, err)
+	assert.Same(t, defaultDirectClient, afterDefaultDirect)
+	assert.NotSame(t, directHTTP1Client, afterDirectHTTP1)
+	assert.NotSame(t, directShardedClient, afterDirectSharded)
+	assert.NotSame(t, directInsecureClient, afterDirectInsecure)
 
 	proxyURL := "http://invalidate-proxy.example:8080"
 	defaultClient, err := GetHttpClientWithProxy(proxyURL)

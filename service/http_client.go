@@ -272,8 +272,13 @@ func (cache *proxyHTTPClientCache) removeProxy(proxyCacheKey string) []*http.Cli
 	defer cache.mutex.Unlock()
 	removed := make([]*http.Client, 0)
 	prefix := proxyCacheKey + "\x00"
+	defaultDirectKey := ""
+	if proxyCacheKey == "" {
+		// 空代理的策略变体可清理，全局默认 client 仍需保持稳定。
+		defaultDirectKey = clientCacheKey("", defaultHTTPTransportPolicy())
+	}
 	for key, client := range cache.clients {
-		if strings.HasPrefix(key, prefix) {
+		if key != defaultDirectKey && strings.HasPrefix(key, prefix) {
 			removed = append(removed, client)
 			delete(cache.clients, key)
 		}
@@ -446,15 +451,19 @@ func getOrCreateDirectClient(policy HTTPTransportPolicy) (*http.Client, error) {
 // InvalidateProxyClient removes every cached policy variant for one proxy and
 // closes their idle connections (including all HTTP/2 shards).
 func InvalidateProxyClient(rawProxyURL string) {
-	parsedURL, legacySuffixStripped, err := common.ParseProxyURLRuntime(rawProxyURL)
-	if err != nil || parsedURL == nil {
-		return
+	proxyCacheKey := ""
+	if trimmedProxyURL := strings.TrimSpace(rawProxyURL); trimmedProxyURL != "" {
+		parsedURL, legacySuffixStripped, err := common.ParseProxyURLRuntime(trimmedProxyURL)
+		if err != nil || parsedURL == nil {
+			return
+		}
+		config := newProxyURLConfig(parsedURL)
+		proxyCacheKey = config.cacheKey
+		if legacySuffixStripped {
+			warnLegacyProxyURLOnce(config)
+		}
 	}
-	config := newProxyURLConfig(parsedURL)
-	if legacySuffixStripped {
-		warnLegacyProxyURLOnce(config)
-	}
-	for _, client := range proxyClients.removeProxy(config.cacheKey) {
+	for _, client := range proxyClients.removeProxy(proxyCacheKey) {
 		client.CloseIdleConnections()
 	}
 }

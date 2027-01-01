@@ -1417,19 +1417,34 @@ export function ChannelMutateDrawer({
     [currentModelsArray, form]
   )
 
-  // Ordinary edits use the saved channel. Advanced Custom retains its existing
-  // preview path, which reuses the saved credential on the server.
-  const previewModels =
-    !isEditing ||
-    (currentType === CHANNEL_TYPE_ADVANCED_CUSTOM && canEditSensitive)
+  const previewModels = !isEditing || canEditSensitive
   const canDiscoverModels = previewModels ? canEditSensitive : canOperateChannel
   // A plugin channel lists models when its plugin has relay routes. A plugin
   // that logs in has no credential before the channel is saved.
   const modelFetchable =
     MODEL_FETCHABLE_TYPES.has(currentType) ||
     (boundTaskPlugin?.provider === true && (isEditing || !pluginLogin))
-  const previewKey = isEditing ? undefined : currentKey
+  // 编辑表单里的空密钥表示未替换，预览应继续使用已保存凭据。
+  const previewKey =
+    isEditing && !currentKey.trim() ? undefined : currentKey
   const previewMultiKey = !isEditing && multiKeyMode === 'multi_to_single'
+  const pluginConfigPreview = useMemo(() => {
+    if (currentType !== CHANNEL_TYPE_TASK_PLUGIN) {
+      return { config: undefined, errors: {} }
+    }
+    if (pluginConfigSchema && formValues.plugin_config_draft) {
+      return fromRequestPluginConfigDraft(
+        pluginConfigSchema,
+        formValues.plugin_config_draft
+      )
+    }
+    return { config: formValues.plugin_config, errors: {} }
+  }, [
+    currentType,
+    formValues.plugin_config,
+    formValues.plugin_config_draft,
+    pluginConfigSchema,
+  ])
   const previewRequest = useMemo<ChannelModelDiscoveryRequest>(
     () => ({
       kind: 'preview',
@@ -1449,10 +1464,15 @@ export function ChannelMutateDrawer({
           currentType === CHANNEL_TYPE_TASK_PLUGIN
             ? currentTaskPluginKey
             : undefined,
+        http_protocol: currentHttpProtocol || 'auto',
+        http2_connection_shards: formValues.http2_connection_shards ?? 1,
+        tls_insecure_skip_verify:
+          formValues.tls_insecure_skip_verify === true,
         base_url: currentBaseUrl || '',
         advanced_custom: currentAdvancedCustom,
         header_override: currentHeaderOverride,
         proxy: currentProxy,
+        plugin_config: pluginConfigPreview.config,
       },
     }),
     [
@@ -1463,10 +1483,14 @@ export function ChannelMutateDrawer({
       isEditing,
       channelId,
       currentTaskPluginKey,
+      currentHttpProtocol,
+      formValues.http2_connection_shards,
+      formValues.tls_insecure_skip_verify,
       currentBaseUrl,
       currentAdvancedCustom,
       currentHeaderOverride,
       currentProxy,
+      pluginConfigPreview.config,
     ]
   )
   const savedRequest = useMemo<ChannelModelDiscoveryRequest>(
@@ -1499,6 +1523,12 @@ export function ChannelMutateDrawer({
       toast.error(t("You don't have necessary permission"))
       return
     }
+    if (Object.keys(pluginConfigPreview.errors).length > 0) {
+      setConfigurationSection('connection')
+      setPendingErrorFocus('plugin_config')
+      toast.error(t('Please fix the highlighted fields before saving'))
+      return
+    }
     if (
       !isEditing &&
       type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
@@ -1518,6 +1548,7 @@ export function ChannelMutateDrawer({
     canDiscoverModels,
     modelFetchable,
     form,
+    pluginConfigPreview.errors,
     t,
     fetchDiscoveredModels,
   ])
