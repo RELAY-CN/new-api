@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -242,6 +244,84 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error
 
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
 	return writeStreamEvent(c, resp.Type, data)
+}
+
+// AgentResponseOutput 跟踪一次 Responses 生成中是否只有推理，不能用计费输出代替可交付结果。
+type AgentResponseOutput struct {
+	sawReasoning     bool
+	hasResultOrUsage bool
+}
+
+func (s *AgentResponseOutput) observe(event *dto.ResponsesStreamResponse) {
+	if s.hasResultOrUsage {
+		return
+	}
+	if response := event.Response; response != nil {
+		usage := response.Usage
+		if dto.HasOpenAIUsageTokens(usage) || service.UsageHasOutputTokens(usage) || usage != nil && usage.BillingUsage != nil {
+			s.hasResultOrUsage = true
+			return
+		}
+		for i := range response.Output {
+			if response.Output[i].Type != "reasoning" {
+				s.hasResultOrUsage = true
+				return
+			}
+			s.sawReasoning = true
+		}
+	}
+	switch event.Type {
+	case "response.created", "response.in_progress", "response.queued", "response.completed", "response.done":
+		return
+	case dto.ResponsesOutputTypeItemAdded, dto.ResponsesOutputTypeItemDone:
+		if event.Item != nil && event.Item.Type == "reasoning" {
+			s.sawReasoning = true
+		} else {
+			s.hasResultOrUsage = true
+		}
+	default:
+		// 其他输出（包括拒答、工具调用及扩展事件）可能只出现在中间帧。
+		if strings.HasPrefix(event.Type, "response.reasoning") {
+			s.sawReasoning = true
+		} else if strings.HasPrefix(event.Type, "response.") {
+			s.hasResultOrUsage = true
+		}
+	}
+}
+
+// CheckCompletion 在原始事件计量后调用。仅需替换终帧时返回新数据。
+func (s *AgentResponseOutput) CheckCompletion(c *gin.Context, info *relaycommon.RelayInfo, accumulator *service.ResponsesUsageAccumulator, event *dto.ResponsesStreamResponse, raw []byte) ([]byte, error) {
+	s.observe(event)
+	if s.hasResultOrUsage || !s.sawReasoning || (event.Type != "response.completed" && event.Type != "response.done") {
+		return nil, nil
+	}
+	if event.Response == nil || event.Response.Error != nil || event.Response.IncompleteDetails != nil ||
+		info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) || !isAgentStream(c, info) {
+		return nil, nil
+	}
+
+	// 客户端收到 completed 就结束本轮。沿用原响应、序号和流标识，只替换终态。
+	detail := gin.H{
+		"type":    "server_error",
+		"code":    types.ErrorCodeEmptyResponse,
+		"status":  http.StatusBadGateway,
+		"message": types.ErrorMessage(i18n.T(c, i18n.MsgRelayUpstreamNoOutput), true),
+	}
+	doc := ojson.NewDoc(raw)
+	if err := relaycommon.SetJSONMember(doc, "", "type", "response.failed"); err != nil {
+		return nil, err
+	}
+	if err := relaycommon.SetJSONMember(doc, "response", "status", "failed"); err != nil {
+		return nil, err
+	}
+	if err := relaycommon.SetJSONMember(doc, "response", "error", detail); err != nil {
+		return nil, err
+	}
+	// 客户端错误不能当作上游显式拒绝，否则会漏掉已处理的输入用量。
+	accumulator.Finish()
+	info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "server_error", http.StatusBadGateway)
+	event.Type = "response.failed"
+	return doc.Bytes(), nil
 }
 
 func writeStreamEvent(c *gin.Context, eventType, data string) error {

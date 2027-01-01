@@ -285,6 +285,7 @@ func TestResponsesWSRequestRunnerSharesRedisSuccessLimitWithHTTP(t *testing.T) {
 }
 
 type responsesWSBillingTest struct {
+	agent        string
 	httpUpstream http.HandlerFunc
 	httpDone     chan struct{}
 	user         *model.User
@@ -338,6 +339,11 @@ func waitPerfCounters(t *testing.T, wantRequests int64) (requests, successes int
 }
 
 func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
+	t.Helper()
+	return newResponsesWSBillingTestForAgent(t, "", expression, handle, httpEvents...)
+}
+
+func newResponsesWSBillingTestForAgent(t *testing.T, agent, expression string, handle func(*websocket.Conn, *http.Request), httpEvents ...string) *responsesWSBillingTest {
 	t.Helper()
 	user, token := setupResponsesWSRequestTest(t)
 	previousTimeout := constant.StreamingTimeout
@@ -429,7 +435,12 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	gateway := httptest.NewServer(engine)
 	fixture.gatewayURL = gateway.URL
 	t.Cleanup(gateway.Close)
-	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", http.Header{"Authorization": []string{"Bearer sk-" + token.Key}})
+	headers := http.Header{"Authorization": []string{"Bearer sk-" + token.Key}}
+	if agent != "" {
+		fixture.agent = agent
+		headers.Set("User-Agent", agent)
+	}
+	client, _, err := websocket.DefaultDialer.Dial("ws"+strings.TrimPrefix(gateway.URL, "http")+"/v1/responses", headers)
 	require.NoError(t, err)
 	fixture.client = client
 	t.Cleanup(func() { fixture.closeAndWait(t) })
@@ -1176,6 +1187,9 @@ func (fixture *responsesWSBillingTest) relayHTTP(t *testing.T, format types.Rela
 	req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(requestBody))
 	req.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
 	req.Header.Set("Content-Type", "application/json")
+	if fixture.agent != "" {
+		req.Header.Set("User-Agent", fixture.agent)
+	}
 	recorder := httptest.NewRecorder()
 	engine.ServeHTTP(relayStreamRecorder{recorder}, req)
 	require.NoError(t, service.WaitBillingRefunds(t.Context()))
@@ -1942,6 +1956,85 @@ func TestSubscriptionEmptyFailureSettlement(t *testing.T) {
 	assert.EqualValues(t, 300, sub.AmountUsed)
 	assertResponsesWSAccounting(t, fixture, []int{0})
 	assert.Zero(t, fixture.user.RequestCount)
+}
+
+func TestResponsesAgentReasoningOnly(t *testing.T) {
+	const reasoning = `{"type":"response.output_item.done","item":{"id":"rs_1","type":"reasoning","summary":[],"encrypted_content":"opaque"}}`
+	const completed = `{"type":"response.completed","sequence_number":7,"stream_id":"planner","response":{"id":"resp_1","status":"completed","output":[],"usage":null}}`
+	for _, tc := range []struct {
+		name, agent string
+		events      []string
+		wantFailure bool
+		wantQuota   int
+	}{
+		{"missing usage", "magpie/1", []string{reasoning, completed}, true, 2},
+		{"only reasoning in snapshot", "codex_exec/1", []string{`{"type":"response.done","sequence_number":7,"stream_id":"planner","response":{"id":"resp_1","status":"completed","output":[{"type":"reasoning","encrypted_content":"opaque"}],"usage":{"input_tokens":0,"output_tokens":0}}}`}, true, 2},
+		{"earlier text", "magpie/1", []string{reasoning, `{"type":"response.output_text.delta","delta":"answer"}`, completed}, false, 2},
+		{"earlier tool", "magpie/1", []string{reasoning, `{"type":"response.output_item.done","item":{"type":"function_call","name":"lookup","arguments":"{}"}}`, completed}, false, 2},
+		{"reported usage", "magpie/1", []string{reasoning, `{"type":"response.in_progress","response":{"usage":{"input_tokens":5}}}`, completed}, false, 5},
+		{"ordinary client", "other", []string{reasoning, completed}, false, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := append([]string{`{"type":"response.created","response":{"id":"resp_1","status":"in_progress"}}`}, tc.events...)
+			fixture := newResponsesWSBillingTestForAgent(t, tc.agent, `tier("input", p * 2)`, func(ws *websocket.Conn, _ *http.Request) {
+				if _, _, err := ws.ReadMessage(); !assert.NoError(t, err) {
+					return
+				}
+				for _, event := range events {
+					if !assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(event))) {
+						return
+					}
+				}
+				_, _, _ = ws.ReadMessage()
+			})
+			recorder := fixture.relayTextEvents(t, types.RelayFormatOpenAIResponses, true, "/v1/responses", events)
+			require.Equal(t, http.StatusOK, recorder.Code)
+			body := recorder.Body.String()
+			assert.Equal(t, len(events), strings.Count(body, "event: "))
+			require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","stream_id":"planner","model":"ws-billing","input":"hello"}`)))
+			for _, event := range events[:len(events)-1] {
+				assert.Contains(t, body, "data: "+event+"\n\n")
+				raw, err := common.Marshal(readResponsesWSTestEvent(t, fixture.client))
+				require.NoError(t, err)
+				assert.JSONEq(t, event, string(raw))
+			}
+			terminal := readResponsesWSTestEvent(t, fixture.client)
+			kind, ok := terminal["type"].(string)
+			require.True(t, ok)
+			if tc.wantFailure {
+				assert.Contains(t, body, "event: response.failed\n")
+				require.Equal(t, "response.failed", kind)
+				assert.Equal(t, "planner", terminal["stream_id"])
+				assert.Equal(t, float64(7), terminal["sequence_number"])
+				result, ok := terminal["response"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, "resp_1", result["id"])
+				assert.Equal(t, "failed", result["status"])
+				detail, ok := result["error"].(map[string]any)
+				require.True(t, ok)
+				assert.Equal(t, "empty_response", detail["code"])
+				assert.Equal(t, "server_error", detail["type"])
+				assert.EqualValues(t, http.StatusBadGateway, detail["status"])
+				assert.NotEmpty(t, detail["message"])
+			} else {
+				assert.Contains(t, body, "data: "+events[len(events)-1]+"\n\n")
+			}
+			_, last, found := strings.Cut(body, "event: "+kind+"\ndata: ")
+			require.True(t, found, "%s", body)
+			expected, err := common.Marshal(terminal)
+			require.NoError(t, err)
+			assert.JSONEq(t, string(expected), last)
+			fixture.closeAndWait(t)
+			assertResponsesWSAccounting(t, fixture, []int{tc.wantQuota, tc.wantQuota})
+			requests, successes := waitPerfCounters(t, 2)
+			assert.EqualValues(t, 2, requests)
+			if tc.wantFailure {
+				assert.Zero(t, successes)
+			} else {
+				assert.EqualValues(t, 2, successes)
+			}
+		})
+	}
 }
 
 // TEST_RESPONSES_SQL_DSN / TEST_RESPONSES_LOG_SQL_DSN optionally run these

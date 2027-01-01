@@ -478,6 +478,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var output helper.AgentResponseOutput
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	common.SetContextKey(c, appconstant.ContextKeyResponseStreamStatus, info.StreamStatus)
@@ -607,6 +608,14 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					info.SetFirstResponseTime()
 				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				if failure, err := output.CheckCompletion(c, info, accumulator, &event.ResponsesStreamResponse, incoming.body); err != nil {
+					info.StreamStatus.RecordError(err.Error())
+					state.closeCode = websocket.CloseInternalServerErr
+					ConsumeResponsesQuota(c, info, accumulator.Finish())
+					return nil
+				} else if failure != nil {
+					incoming.body = failure
+				}
 			}
 			if event.IsTerminal() {
 				if event.Response != nil {

@@ -69,6 +69,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
 	thinking := newGatewayThinking(info)
+	var output helper.AgentResponseOutput
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 
@@ -92,6 +93,11 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 		}
 		if raw := common.StringToByteSlice(data); service.IsErrorEvent(streamResponse.Type, raw) {
 			data = string(service.UpstreamErrorEvent(raw, common.UpstreamAddresses(c)...))
+		} else if failure, err := output.CheckCompletion(c, info, accumulator, streamResponse, raw); err != nil {
+			sr.Stop(err)
+			return
+		} else if failure != nil {
+			data = string(failure)
 		}
 		if err := helper.ResponseChunkData(c, *streamResponse, data); err != nil {
 			sr.Stop(err)
