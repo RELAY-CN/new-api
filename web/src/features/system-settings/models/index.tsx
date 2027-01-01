@@ -30,7 +30,6 @@ const defaultModelSettings: ModelSettings = {
   'global.chat_completions_to_responses_policy': '{}',
   'global.anthropic_to_openai_enabled': false,
   'global.gemini_to_openai_enabled': false,
-  'global.downstream_client_policy': '{"enabled":false}',
   'general_setting.ping_interval_enabled': false,
   'general_setting.ping_interval_seconds': 60,
   'gemini.safety_settings': '',

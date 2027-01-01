@@ -6,7 +6,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 )
 
-// ClientRule 按 Originator 和 User-Agent 中的标记匹配客户端。
+// ClientRule 组合匹配 Originator 与 User-Agent 标记。
 type ClientRule struct {
 	Originator string   `json:"originator,omitempty"`
 	UAContains []string `json:"ua_contains,omitempty"`
@@ -17,20 +17,22 @@ type DownstreamClientPolicy struct {
 	Enabled bool         `json:"enabled"`
 	Allow   []ClientRule `json:"allow,omitempty"`
 	Deny    []ClientRule `json:"deny,omitempty"`
+	valid   bool
 }
 
 // UnmarshalJSON 完整替换策略，防止配置热更新时残留已删除的规则。
 func (p *DownstreamClientPolicy) UnmarshalJSON(data []byte) error {
+	// 配置管理器会忽略嵌套对象的解码错误，保留一个无效规则让策略重载后仍保持拒绝。
+	*p = DownstreamClientPolicy{Enabled: true, Allow: []ClientRule{{}}}
 	var next struct {
 		Enabled *bool        `json:"enabled"`
 		Allow   []ClientRule `json:"allow"`
 		Deny    []ClientRule `json:"deny"`
 	}
-	if err := common.UnmarshalStrict(data, &next); err != nil || next.Enabled == nil ||
-		*next.Enabled && len(next.Allow)+len(next.Deny) == 0 {
+	if err := common.UnmarshalStrict(data, &next); err != nil || next.Enabled == nil {
 		return common.NewMessage("Invalid downstream client policy")
 	}
-	for i, rules := range [][]ClientRule{next.Allow, next.Deny} {
+	for _, rules := range [][]ClientRule{next.Allow, next.Deny} {
 		for j := range rules {
 			rule := &rules[j]
 			rule.Originator = strings.ToLower(strings.TrimSpace(rule.Originator))
@@ -40,13 +42,12 @@ func (p *DownstreamClientPolicy) UnmarshalJSON(data []byte) error {
 					return common.NewMessage("Invalid downstream client policy")
 				}
 			}
-			if rule.Originator == "" && len(rule.UAContains) == 0 ||
-				i == 0 && (rule.Originator == "" || len(rule.UAContains) == 0) {
+			if rule.Originator == "" && len(rule.UAContains) == 0 {
 				return common.NewMessage("Invalid downstream client policy")
 			}
 		}
 	}
-	*p = DownstreamClientPolicy{Enabled: *next.Enabled, Allow: next.Allow, Deny: next.Deny}
+	*p = DownstreamClientPolicy{Enabled: *next.Enabled, Allow: next.Allow, Deny: next.Deny, valid: true}
 	return nil
 }
 
@@ -55,6 +56,9 @@ func AllowsDownstreamClient(originator, userAgent string) bool {
 	common.OptionMapRWMutex.RLock()
 	p := globalSettings.DownstreamClientPolicy
 	common.OptionMapRWMutex.RUnlock()
+	if !p.valid {
+		return false
+	}
 	if !p.Enabled {
 		return true
 	}
@@ -72,7 +76,7 @@ func AllowsDownstreamClient(originator, userAgent string) bool {
 		}
 	}
 	for _, rule := range p.Allow {
-		if rule.Originator != originator {
+		if rule.Originator != "" && rule.Originator != originator {
 			continue
 		}
 		matched := true

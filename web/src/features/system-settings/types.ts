@@ -240,7 +240,6 @@ export type ModelSettings = {
   'global.chat_completions_to_responses_policy': string
   'global.anthropic_to_openai_enabled': boolean
   'global.gemini_to_openai_enabled': boolean
-  'global.downstream_client_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
   'gemini.safety_settings': string
@@ -382,6 +381,7 @@ export type ChannelIDReorderResult = {
 }
 
 export type SecuritySettings = {
+  'global.downstream_client_policy': string
   ModelRequestRateLimitEnabled: boolean
   ModelRequestRateLimitCount: number
   ModelRequestRateLimitSuccessCount: number

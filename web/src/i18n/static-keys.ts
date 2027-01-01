@@ -110,6 +110,7 @@ export const STATIC_I18N_KEYS = [
   'Connect to self-hosted models served by vLLM',
   'vLLM server address, without /v1',
   'vLLM API key, or EMPTY if authentication is disabled',
+  'Magpie',
   'OpenCode',
   'OpenCode API Key',
   'Connect to OpenCode model inference services',
@@ -397,6 +398,15 @@ export const STATIC_I18N_KEYS = [
 
   // Models section-registry nav (dynamic titleKey)
   'Grok',
+
+  // Downstream client presets and settings actions
+  'Save client restrictions',
+  'Claude Code',
+  'Codex',
+  'Antigravity',
+  'ZCode',
+  'DeepSeek H',
+  'Pi',
 
   // Model detail tab, system task and channel test messages
   'Fingerprint',

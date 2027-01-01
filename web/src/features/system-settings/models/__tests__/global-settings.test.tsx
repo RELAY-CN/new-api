@@ -16,7 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { render, screen, waitFor } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
 import { useState } from 'react'
 import { expect, it, vi } from 'vitest'
@@ -42,7 +42,6 @@ function Fixture() {
             chat_completions_to_responses_policy: '{}',
             anthropic_to_openai_enabled: false,
             gemini_to_openai_enabled: false,
-            downstream_client_policy: '{"enabled":false}',
           },
           general_setting: {
             ping_interval_enabled: false,
@@ -54,25 +53,15 @@ function Fixture() {
   )
 }
 
-it('validates the client policy before saving the changed compatibility settings', async () => {
+it('saves only the changed compatibility settings', async () => {
   const user = userEvent.setup()
   render(<Fixture />)
   for (const protocol of ['Anthropic', 'Gemini']) {
     await user.click(screen.getByRole('switch', { name: new RegExp(protocol) }))
   }
-  const editor = screen.getByRole('textbox', {
-    name: 'Downstream client policy',
-  })
   const submit = screen.getByRole('button', { name: 'Save Changes' })
-  fireEvent.input(editor, { target: { value: '{' } })
   await user.click(submit)
-  expect(await screen.findByText('Invalid JSON format')).toBeVisible()
-  expect(save).not.toHaveBeenCalled()
-
-  const policy = '{"enabled":true,"deny":[{"ua_contains":["blocked"]}]}'
-  fireEvent.input(editor, { target: { value: policy } })
-  await user.click(submit)
-  await waitFor(() => expect(save).toHaveBeenCalledTimes(3))
+  await waitFor(() => expect(save).toHaveBeenCalledTimes(2))
   expect(save).toHaveBeenCalledWith({
     key: 'global.anthropic_to_openai_enabled',
     value: true,
@@ -80,9 +69,5 @@ it('validates the client policy before saving the changed compatibility settings
   expect(save).toHaveBeenCalledWith({
     key: 'global.gemini_to_openai_enabled',
     value: true,
-  })
-  expect(save).toHaveBeenCalledWith({
-    key: 'global.downstream_client_policy',
-    value: policy,
   })
 })

@@ -77,16 +77,6 @@ const chatToResponsesPolicyAllChannelsExample = JSON.stringify(
   2
 )
 
-const clientPolicyExample = JSON.stringify(
-  {
-    enabled: true,
-    allow: [{ originator: 'codex_cli_rs', ua_contains: ['codex_cli_rs'] }],
-    deny: [{ ua_contains: ['blocked-client'] }],
-  },
-  null,
-  2
-)
-
 const jsonString = z.string().refine((value) => {
   const trimmed = value.trim()
   if (!trimmed) return true
@@ -105,7 +95,6 @@ const schema = z.object({
     chat_completions_to_responses_policy: jsonString,
     anthropic_to_openai_enabled: z.boolean(),
     gemini_to_openai_enabled: z.boolean(),
-    downstream_client_policy: jsonString,
   }),
   general_setting: z.object({
     ping_interval_enabled: z.boolean(),
@@ -122,7 +111,6 @@ type FlatGlobalModelSettings = {
   'global.chat_completions_to_responses_policy': string
   'global.anthropic_to_openai_enabled': boolean
   'global.gemini_to_openai_enabled': boolean
-  'global.downstream_client_policy': string
   'general_setting.ping_interval_enabled': boolean
   'general_setting.ping_interval_seconds': number
 }
@@ -139,10 +127,6 @@ const flattenGlobalValues = (
   'global.chat_completions_to_responses_policy': normalizeJsonText(
     values.global.chat_completions_to_responses_policy,
     '{}'
-  ),
-  'global.downstream_client_policy': normalizeJsonText(
-    values.global.downstream_client_policy,
-    '{"enabled":false}'
   ),
   'global.anthropic_to_openai_enabled':
     values.global.anthropic_to_openai_enabled,
@@ -382,47 +366,6 @@ export function GlobalSettingsCard({ defaultValues }: GlobalSettingsCardProps) {
               )}
             </p>
           </div>
-
-          <Separator />
-
-          <FormField
-            control={form.control}
-            name='global.downstream_client_policy'
-            render={({ field }) => (
-              <FormItem>
-                <FormLabel>{t('Downstream client policy')}</FormLabel>
-                <FormDescription>
-                  {t(
-                    'Filter relay requests by Originator and User-Agent. Clients can change these headers. Clear the field to disable filtering.'
-                  )}{' '}
-                  {t(
-                    'Any matching deny condition blocks the request. If allow is set, one rule must match the exact originator and all ua_contains strings. Matching ignores case.'
-                  )}
-                </FormDescription>
-                <FormControl>
-                  <JsonCodeEditor
-                    value={field.value}
-                    onChange={field.onChange}
-                    name={field.name}
-                    onBlur={field.onBlur}
-                    textareaRef={field.ref}
-                    ariaLabel={t('Downstream client policy')}
-                  />
-                </FormControl>
-                <FormMessage />
-                <div>
-                  <Button
-                    type='button'
-                    variant='outline'
-                    size='sm'
-                    onClick={() => field.onChange(clientPolicyExample)}
-                  >
-                    {t('Fill client policy example')}
-                  </Button>
-                </div>
-              </FormItem>
-            )}
-          />
 
           <Separator />
 
