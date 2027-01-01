@@ -5,6 +5,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -21,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
@@ -196,6 +198,65 @@ func TestBuildTestRequestPreservesAutomaticChatLimits(t *testing.T) {
 			assert.Equal(t, tt.maxCompletionTokens, chat.MaxCompletionTokens)
 			require.NotNil(t, chat.StreamOptions)
 			assert.True(t, chat.StreamOptions.IncludeUsage)
+		})
+	}
+}
+
+func TestChannelConnectionTestModes(t *testing.T) {
+	userID := setupChannelCreateTest(t)
+	service.InitHttpClient()
+	for _, tc := range []struct {
+		query, path, assistant string
+		channelType            int
+	}{
+		{"test_mode=codex", "/v1/responses", "Codex", constant.ChannelTypeOpenAI},
+		{"test_mode=anthropic", "/v1/messages", "Claude", constant.ChannelTypeAnthropic},
+		{"test_mode=codex&endpoint_type=openai", "/v1/chat/completions", "Codex", constant.ChannelTypeOpenAI},
+		{"test_mode=unknown", "", "", constant.ChannelTypeOpenAI},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			var path string
+			var body struct {
+				Instructions string        `json:"instructions"`
+				System       string        `json:"system"`
+				Input        []dto.Message `json:"input"`
+				Messages     []dto.Message `json:"messages"`
+			}
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				path = r.URL.Path
+				assert.NoError(t, common.DecodeJson(r.Body, &body))
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = io.WriteString(w, `{"error":{"message":"test upstream"}}`)
+			}))
+			defer upstream.Close()
+			channel := &model.Channel{Type: tc.channelType, Name: t.Name(), BaseURL: &upstream.URL, Key: t.Name(),
+				Models: "gpt-4o-mini", Status: common.ChannelStatusEnabled, Group: "default"}
+			require.NoError(t, channel.Insert())
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Params = gin.Params{{Key: "id", Value: strconv.Itoa(channel.Id)}}
+			c.Set("id", userID)
+			c.Request = httptest.NewRequest(http.MethodGet, "/?"+tc.query, nil)
+			TestChannel(c)
+			upstream.Close()
+			require.Equal(t, tc.path, path, recorder.Body.String())
+			if tc.path == "" {
+				assert.Contains(t, recorder.Body.String(), "Invalid parameters")
+				return
+			}
+			system, messages := body.System, body.Messages
+			switch path {
+			case "/v1/responses":
+				system, messages = body.Instructions, body.Input
+			case "/v1/chat/completions":
+				require.Len(t, messages, 2)
+				assert.Equal(t, "system", messages[0].Role)
+				system, messages = messages[0].StringContent(), messages[1:]
+			}
+			assert.Contains(t, system, tc.assistant)
+			require.Len(t, messages, 1)
+			assert.Equal(t, "user", messages[0].Role)
+			assert.Regexp(t, `^继续完成 [0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12} 会话$`, messages[0].StringContent())
 		})
 	}
 }

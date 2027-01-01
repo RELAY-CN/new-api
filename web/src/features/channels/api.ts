@@ -40,6 +40,7 @@ import type {
   Channel,
   ChannelBalanceResponse,
   ChannelOpsResponse,
+  ChannelTestMode,
   ChannelTestResponse,
   CopyChannelParams,
   CopyChannelResponse,
@@ -359,6 +360,7 @@ export async function testChannel(
     endpoint_type?: string
     stream?: boolean
     key_index?: number
+    test_mode?: ChannelTestMode
     fingerprint?: boolean
   },
   signal?: AbortSignal

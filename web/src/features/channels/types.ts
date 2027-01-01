@@ -241,6 +241,8 @@ export interface ChannelOpsResponse {
   }
 }
 
+export type ChannelTestMode = 'default' | 'codex' | 'anthropic'
+
 export interface ChannelTestResponse {
   success: boolean
   fingerprint?: FingerprintResult
