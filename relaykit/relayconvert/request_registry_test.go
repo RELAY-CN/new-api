@@ -1048,6 +1048,40 @@ func TestConvertRequestGeminiFunctionSchemas(t *testing.T) {
 	}
 }
 
+func TestConvertRequestResponsesToolHistoryPreservesNumbers(t *testing.T) {
+	const ids = `[9007199254740993,-9007199254740993]`
+	const args = `{"ids":` + ids + `}`
+	const values = `[0.1234567890123456789]`
+	for _, tc := range []struct {
+		name         string
+		args, output any
+	}{
+		{"strings", args, values},
+		{"objects", json.RawMessage(args), json.RawMessage(`{"values":` + values + `}`)},
+	} {
+		req := &dto.OpenAIResponsesRequest{
+			Model:           "test",
+			MaxOutputTokens: lo.ToPtr(uint(256)),
+			Input: mustRawMessage(t, []map[string]any{
+				{"role": "user", "content": "lookup"},
+				{"type": "function_call", "name": "lookup", "call_id": "call_1", "arguments": tc.args},
+				{"type": "function_call_output", "call_id": "call_1", "output": tc.output},
+			}),
+		}
+		for _, target := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini, types.RelayFormatOpenAI} {
+			t.Run(string(target)+"/"+tc.name, func(t *testing.T) {
+				result, err := ConvertRequest(t.Context(), nil, target, req)
+				require.NoError(t, err)
+				wire, err := kitutil.Marshal(result.Value)
+				require.NoError(t, err)
+				// JSONEq 会把大整数转成浮点数，直接核对参数和结果中的原始数字。
+				assert.Contains(t, string(wire), ids)
+				assert.Contains(t, string(wire), values)
+			})
+		}
+	}
+}
+
 func TestConvertRequestResponsesToGeminiUsesDirectConverter(t *testing.T) {
 	info := &convmeta.Values{
 		Options:             &convmeta.Options{Gemini: convmeta.GeminiOptions{FunctionCallThoughtSignatureEnabled: true}},
