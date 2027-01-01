@@ -96,6 +96,52 @@ func TestCountUsesTiktokenForOpenAIModels(t *testing.T) {
 	assert.Equal(t, Estimate("claude-sonnet-5", text), Count("claude-sonnet-5", text))
 }
 
+func FuzzCountMatchesTiktoken(f *testing.F) {
+	for _, text := range []string{
+		"", "HelloHTTPServer's v2.3.4567", "I'm I'LL we've They'RE 'ſ",
+		"中文ABC東京DEFghi かな한글🙂！\r\n// next", "ǅaʰ中ABⅥ²３٤e\u0301\u0308",
+		"  \n  \r\n\t  indent\n\n\u00a0\u3000", "\x00\xff\xfe\xc3x", "<|endoftext|>",
+	} {
+		f.Add(text)
+	}
+	cl, o := codec.NewCl100kBase(), codec.NewO200kBase()
+	f.Fuzz(func(t *testing.T, text string) {
+		// 超长连续片段按 Count 自身的分块约定计数，另有边界测试。
+		if len(text) > maxRunBytes {
+			t.Skip()
+		}
+		for _, tc := range []struct {
+			model string
+			codec *codec.Codec
+		}{{"gpt-4", cl}, {"gpt-4o-mini", o}} {
+			want, err := tc.codec.Count(text)
+			require.NoError(t, err)
+			assert.Equal(t, want, Count(tc.model, text), "%s: %q", tc.model, text)
+		}
+	})
+}
+
+func BenchmarkCount(b *testing.B) {
+	// 正文短于缓存门槛，重复测量也会实际分词。
+	code := strings.Repeat("func LookupWidget(ctx context.Context, id int64) (*Item, error) {\n\treturn store.Find(ctx, id) // 读取已保存的记录，返回错误信息\n}\n", 360)
+	require.Less(b, len(code), countBlockBytes)
+	for _, tc := range []struct{ name, model, text string }{
+		{"short", "gpt-4o-mini", "Explain this code. 解释这段代码。"},
+		{"o200k", "gpt-4o-mini", code},
+		{"cl100k", "gpt-4", code},
+		{"long-run", "gpt-4o-mini", strings.Repeat("没有标点的连续中文段落", 1024)},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			require.Positive(b, Count(tc.model, tc.text)) // 单独预热词表，避免把初始化计入单次请求。
+			b.SetBytes(int64(len(tc.text)))
+			b.ReportAllocs()
+			for b.Loop() {
+				Count(tc.model, tc.text)
+			}
+		})
+	}
+}
+
 // Long runs without separators are cut before encoding so BPE stays linear;
 // ordinary text is counted exactly and cut runs stay within 0.5%.
 func TestCountCutsOnlyLongRuns(t *testing.T) {
