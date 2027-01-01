@@ -366,17 +366,11 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 		}
 
 		content, _ := message.ParseContent()
-		for _, media := range content {
+		for i := range content {
+			media := &content[i]
 			switch media.Type {
 			case "text":
 				texts = append(texts, media.GetText())
-			case "image":
-				if source := media.ToFileSource(); source != nil {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeImage,
-						Source:   source,
-					})
-				}
 			case "tool_use":
 				if media.Name != "" {
 					texts = append(texts, media.Name)
@@ -385,15 +379,20 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 					b, _ := kitutil.Marshal(media.Input)
 					texts = append(texts, string(b))
 				}
-			case "tool_result":
-				// Count tool output as the text the model reads; JSON-encoding it
-				// would escape newlines and quotes and count image base64 as text.
-				if media.IsStringContent() {
-					texts = append(texts, media.GetStringContent())
-					break
+			case "image", "document", "tool_result":
+				// 工具结果与普通消息共用附件计数，纯文本文档按原文估算，避免按文件重复计入。
+				parts := content[i : i+1]
+				if media.Type == "tool_result" {
+					if media.IsStringContent() {
+						texts = append(texts, media.GetStringContent())
+						continue
+					}
+					parts = media.ParseMediaContent()
 				}
-				for _, part := range media.ParseMediaContent() {
-					if source := part.ToFileSource(); source != nil {
+				for _, part := range parts {
+					if part.Type == "document" && part.Source != nil && part.Source.Type == "text" {
+						texts = append(texts, kitutil.Interface2String(part.Source.Data))
+					} else if source := part.ToFileSource(); source != nil {
 						fileType := types.FileTypeFile
 						if part.Type == "image" {
 							fileType = types.FileTypeImage
@@ -401,7 +400,7 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 						fileMeta = append(fileMeta, &types.FileMeta{FileType: fileType, Source: source})
 					} else if part.Type == "text" {
 						texts = append(texts, part.GetText())
-					} else {
+					} else if media.Type == "tool_result" {
 						b, _ := kitutil.Marshal(part)
 						texts = append(texts, string(b))
 					}

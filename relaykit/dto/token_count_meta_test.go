@@ -99,6 +99,28 @@ func TestTokenCountMetaCountsAgentLoopContent(t *testing.T) {
 	}
 }
 
+func TestClaudeDocumentTokenCountMeta(t *testing.T) {
+	const documents = `[
+		{"type":"document","source":{"type":"text","media_type":"text/plain","data":"notes\nfor review"}},
+		{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjcK"}}
+	]`
+	for _, tc := range []struct{ name, content string }{
+		{"message", documents},
+		{"tool_result", `[{"type":"tool_result","tool_use_id":"call_1","content":` + documents + `}]`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request ClaudeRequest
+			require.NoError(t, kitutil.UnmarshalJsonStr(`{"messages":[{"role":"user","content":`+tc.content+`}]}`, &request))
+			meta := request.GetTokenCountMeta()
+			assert.Equal(t, "user\nnotes\nfor review", meta.CombineText)
+			require.Len(t, meta.Files, 1)
+			assert.Equal(t, types.FileTypeFile, meta.Files[0].FileType)
+			require.NotNil(t, meta.Files[0].Source)
+			assert.Equal(t, "JVBERi0xLjcK", meta.Files[0].Source.GetRawData())
+		})
+	}
+}
+
 // Embedding input can mix bare strings with chat-style parts; text parts count
 // as text and image and video parts as files, like chat message content.
 func TestEmbeddingTokenCountMetaCountsChatStyleParts(t *testing.T) {
