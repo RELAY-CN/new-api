@@ -14,10 +14,12 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -548,6 +550,39 @@ func TestStreamScannerHandler_StreamStatus_HandlerDone(t *testing.T) {
 	require.NotNil(t, info.StreamStatus)
 	assert.Equal(t, relaycommon.StreamEndReasonDone, info.StreamStatus.EndReason)
 	assert.False(t, info.StreamStatus.HasErrors())
+}
+
+func TestResponsesInvalidRequestAfterPing(t *testing.T) {
+	const message = "Invalid request. Please check your input parameters. [trace_id=test code=30000]"
+	for _, tc := range []struct{ name, param, want string }{
+		{"parameter path", "input[2].call_id", "input[2].call_id"},
+		{"empty parameter", "", ""},
+		{"sensitive parameter", "api_key:private-test-value", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/responses", nil)
+			SetEventStreamHeaders(c)
+			require.NoError(t, PingData(c))
+
+			body := fmt.Sprintf(`{"error":{"type":"invalid_request_error","code":"invalid_request_unclassified","param":%q,"message":%q}}`, tc.param, message)
+			apiErr := service.RelayErrorHandler(c.Request.Context(), &http.Response{
+				StatusCode: http.StatusBadRequest,
+				Body:       io.NopCloser(strings.NewReader(body)),
+			}, false)
+			StreamErrorData(c, types.RelayFormatOpenAIResponses, apiErr)
+
+			_, data, found := strings.Cut(recorder.Body.String(), "event: response.failed\ndata: ")
+			require.True(t, found)
+			detail := ojson.Get(data, "response.error")
+			assert.Equal(t, "invalid_request_error", detail.Get("type").Str)
+			assert.Equal(t, "invalid_request_unclassified", detail.Get("code").Str)
+			assert.Equal(t, tc.want != "", detail.Get("param").Exists())
+			assert.Equal(t, tc.want, detail.Get("param").Str)
+			assert.Equal(t, "[上游] "+message, detail.Get("message").Str)
+		})
+	}
 }
 
 func TestResponsesKeepAliveBeforeUpstreamHeaders(t *testing.T) {
