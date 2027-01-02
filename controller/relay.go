@@ -175,7 +175,8 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 	}()
 
 	var pingInterval time.Duration
-	if relayInfo.IsStream && (relayFormat == types.RelayFormatClaude || relayFormat == types.RelayFormatOpenAIResponses) {
+	if relayInfo.IsStream && (relayFormat == types.RelayFormatClaude || relayFormat == types.RelayFormatOpenAIResponses ||
+		relayInfo.RelayMode == relayconstant.RelayModeChatCompletions) {
 		pingInterval = helper.StreamPingInterval(c, relayInfo)
 	}
 	var stopKeepAlive func()

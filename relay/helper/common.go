@@ -208,7 +208,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Set("event_stream_headers_set", true)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Cache-Control", "no-cache, no-transform")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
@@ -277,17 +277,18 @@ func StringData(c *gin.Context, str string) error {
 	return FlushWriter(c)
 }
 
-func responsesAgent(c *gin.Context) bool {
-	if c == nil || c.Request == nil || c.Request.URL == nil || c.Request.URL.Path != "/v1/responses" {
+func isAgentStreamClient(c *gin.Context) bool {
+	if c == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
 	ua := strings.ToLower(c.Request.UserAgent())
-	return strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
+	return ua == "magpie" || strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
+		strings.HasPrefix(ua, "claude-cli/") || strings.HasPrefix(ua, "claude-code/") ||
 		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex")
 }
 
 func streamPing(c *gin.Context) string {
-	if responsesAgent(c) {
+	if isAgentStreamClient(c) && (c.Request.URL.Path == "/v1/responses" || c.Request.URL.Path == "/v1/messages") {
 		// Codex 只按带 data 的事件刷新空闲计时。ping 不占用上游的响应 ID 和序号。
 		return "event: ping\ndata: {\"type\":\"ping\"}\n\n"
 	}

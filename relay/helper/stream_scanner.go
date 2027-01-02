@@ -163,17 +163,26 @@ func StreamPingInterval(c *gin.Context, info *relaycommon.RelayInfo) time.Durati
 		return 0
 	}
 	settings := operation_setting.GetGeneralSetting()
+	var interval time.Duration
 	if settings.PingIntervalEnabled {
-		if settings.PingIntervalSeconds > 0 {
-			return time.Duration(settings.PingIntervalSeconds) * time.Second
+		interval = time.Duration(settings.PingIntervalSeconds) * time.Second
+		if interval <= 0 {
+			interval = DefaultPingInterval
 		}
+	}
+	if !info.IsStream || c == nil || c.Request == nil || c.Request.URL == nil || (interval > 0 && interval <= DefaultPingInterval) {
+		return interval
+	}
+	// 经过 Cloudflare 的请求可能已丢失原客户端标识，仍需定期刷出 SSE 注释。
+	if !isAgentStreamClient(c) && c.GetHeader("CF-Ray") == "" {
+		return interval
+	}
+	if (info.RelayFormat == types.RelayFormatOpenAIResponses && c.Request.URL.Path == "/v1/responses") ||
+		(info.RelayFormat == types.RelayFormatClaude && c.Request.URL.Path == "/v1/messages") ||
+		(info.RelayFormat == types.RelayFormatOpenAI && c.Request.URL.Path == "/v1/chat/completions") {
 		return DefaultPingInterval
 	}
-	// 即使未开启通用注释心跳，长时间推理也需要维持客户端的事件流。
-	if info.IsStream && info.RelayFormat == types.RelayFormatOpenAIResponses && responsesAgent(c) {
-		return DefaultPingInterval
-	}
-	return 0
+	return interval
 }
 
 func StreamScannerHandler(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, dataHandler func(data string, sr *StreamResult), opts ...StreamScannerOption) {

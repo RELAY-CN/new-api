@@ -38,6 +38,63 @@ func (w *headerCommitWriter) WriteHeader(code int) {
 	w.ResponseRecorder.WriteHeader(code)
 }
 
+func TestProxyHeartbeatAcrossSilentHTTPStream(t *testing.T) {
+	settings := operation_setting.GetGeneralSetting()
+	enabled, timeout := settings.PingIntervalEnabled, constant.StreamingTimeout
+	settings.PingIntervalEnabled, constant.StreamingTimeout = false, 300
+	t.Cleanup(func() { settings.PingIntervalEnabled, constant.StreamingTimeout = enabled, timeout })
+	const event = "event: ping\ndata: {\"type\":\"ping\"}\n\n"
+	for _, tc := range []struct {
+		path, agent string
+		format      types.RelayFormat
+		ping        string
+	}{
+		{"/v1/responses", "codex_cli_rs/0.166.0", types.RelayFormatOpenAIResponses, event},
+		{"/v1/responses", "magpie", types.RelayFormatOpenAIResponses, event},
+		{"/v1/messages", "claude-code/2.1", types.RelayFormatClaude, event},
+		{"/v1/messages", "claude-cli/2.1", types.RelayFormatClaude, event},
+		{"/v1/chat/completions", "magpie/1", types.RelayFormatOpenAI, ": PING\n\n"},
+		{"/v1/responses", "", types.RelayFormatOpenAIResponses, ": PING\n\n"},
+	} {
+		t.Run(tc.path+"/"+tc.agent, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				recorder := httptest.NewRecorder()
+				c, _ := gin.CreateTestContext(recorder)
+				c.Request = httptest.NewRequest(http.MethodPost, tc.path, nil)
+				c.Request.Header.Set("User-Agent", tc.agent)
+				if tc.agent == "" {
+					c.Request.Header.Set("CF-Ray", "example")
+				}
+				info := &relaycommon.RelayInfo{IsStream: true, RelayFormat: tc.format}
+				interval := StreamPingInterval(c, info)
+				require.Equal(t, 10*time.Second, interval)
+				stop := StartStreamKeepAlive(c, interval)
+				defer stop()
+				synctest.Wait()
+				time.Sleep(131 * time.Second)
+				synctest.Wait()
+				require.True(t, recorder.Flushed)
+				assert.Contains(t, recorder.Result().Header.Get("Cache-Control"), "no-transform")
+				assert.Equal(t, "no", recorder.Result().Header.Get("X-Accel-Buffering"))
+				require.Equal(t, strings.Repeat(tc.ping, 13), recorder.Body.String())
+				reader, writer := io.Pipe()
+				go StreamScannerHandler(c, &http.Response{Body: reader}, info, func(data string, _ *StreamResult) {
+					assert.NoError(t, StringData(c, data))
+				})
+				_, err := io.WriteString(writer, "data: first\n\n")
+				require.NoError(t, err)
+				synctest.Wait()
+				time.Sleep(130 * time.Second)
+				synctest.Wait()
+				require.NoError(t, writer.Close())
+				synctest.Wait()
+				assert.Equal(t, strings.Repeat(tc.ping, 13)+"data: first\n\n"+strings.Repeat(tc.ping, 13), recorder.Body.String())
+				assert.Equal(t, 1, info.ReceivedResponseCount)
+			})
+		})
+	}
+}
+
 func TestStreamScannerHandler_RequestKeepAliveHandoff(t *testing.T) {
 	settings := operation_setting.GetGeneralSetting()
 	previousEnabled, previousInterval := settings.PingIntervalEnabled, settings.PingIntervalSeconds
