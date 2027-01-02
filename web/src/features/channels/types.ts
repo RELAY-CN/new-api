@@ -243,9 +243,35 @@ export interface ChannelOpsResponse {
 
 export type ChannelTestMode = 'default' | 'codex' | 'anthropic'
 
+export const fingerprintOptionsSchema = z.object({
+  websocket: z.boolean().default(false),
+  stream: z.boolean().default(true),
+  parallel: z.boolean().default(true),
+  strict: z.boolean().default(false),
+  tokenizer: z.boolean().default(false),
+  image: z.boolean().default(false),
+})
+
+export type FingerprintOptions = z.infer<typeof fingerprintOptionsSchema>
+export const defaultFingerprintOptions = fingerprintOptionsSchema.parse({})
+
+export type FingerprintReport = FingerprintResult & {
+  analysis?: {
+    decision: string
+    used_outputs: number
+    results: {
+      model: string
+      display_name: string
+      probability?: number | null
+    }[]
+  }
+  samples?: (number[] | null)[]
+  quiz_answers?: number[]
+}
+
 export interface ChannelTestResponse {
   success: boolean
-  fingerprint?: FingerprintResult
+  fingerprint?: FingerprintReport
   message?: string
   error_code?: string
   time?: number

@@ -33,8 +33,10 @@ import {
   waitFor,
 } from '@testing-library/react'
 import userEvent from '@testing-library/user-event'
+import i18next from 'i18next'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { SYSTEM_SETTINGS_VIEW } from '@/components/layout/config/system-settings.config'
 import { api } from '@/lib/api'
 import { Route as ModelsRoute } from '@/routes/_authenticated/system-settings/models/$section'
 import { Route as OperationsRoute } from '@/routes/_authenticated/system-settings/operations/$section'
@@ -58,7 +60,7 @@ function optionsResponse() {
     success: true,
     data: Object.entries(settings).map(([key, value]) => ({
       key,
-      value: String(value),
+      value: Array.isArray(value) ? JSON.stringify(value) : String(value),
     })),
   }
 }
@@ -151,6 +153,21 @@ beforeEach(() => {
   })
   vi.spyOn(api, 'get').mockImplementation(async (url) => {
     if (url === '/api/option/') return { data: optionsResponse() }
+    if (url === '/api/channel') {
+      return {
+        data: {
+          success: true,
+          data: {
+            items: [
+              { id: 7, name: 'East', models: 'alpha,beta', status: 1 },
+              { id: 8, name: 'West', models: 'beta,gamma', status: 1 },
+              { id: 9, name: 'Stopped', models: 'beta', status: 2 },
+            ],
+            total: 3,
+          },
+        },
+      }
+    }
     if (url === '/api/option/request_policy') {
       return {
         data: {
@@ -295,22 +312,111 @@ describe('request policy settings', () => {
     expect(api.put).not.toHaveBeenCalled()
   })
 
-  it('enabling scheduled fingerprint tests saves the dedicated option', async () => {
+  it('groups health and fingerprint checks under scheduled tasks and keeps the existing health link', async () => {
+    const nav = SYSTEM_SETTINGS_VIEW.getNavGroups(i18next.t, {})[0].items
+    const tasks = nav.find((item) => item.title === 'Scheduled tasks')
+    expect(tasks).toMatchObject({
+      items: [
+        {
+          title: 'Channel health',
+          url: '/system-settings/request-policies/health',
+        },
+        {
+          title: 'Dubias fingerprint detection',
+          url: '/system-settings/request-policies/fingerprint',
+        },
+      ],
+    })
     await renderPolicies('/system-settings/request-policies/health')
+    expect(
+      await screen.findByRole('switch', { name: 'Scheduled channel tests' })
+    ).toBeChecked()
+    expect(
+      screen.queryByRole('switch', { name: 'Scheduled fingerprint tests' })
+    ).toBeNull()
+  })
+
+  it.each(['health', 'fingerprint'])(
+    'limits %s to the selected channel and its own models',
+    async (section) => {
+      const user = userEvent.setup()
+      await renderPolicies(`/system-settings/request-policies/${section}`)
+      const channels = await screen.findByRole('combobox', {
+        name: 'Test channels',
+      })
+      await user.click(channels)
+      expect(screen.queryByRole('option', { name: /Stopped/ })).toBeNull()
+      await user.keyboard('East')
+      expect(channels).toHaveValue('East')
+      expect(screen.queryByRole('option', { name: /West/ })).toBeNull()
+      expect(await screen.findByRole('option', { name: /East/ })).toBeVisible()
+      await user.keyboard('{ArrowDown}{Enter}')
+      const models = await screen.findByRole('combobox', {
+        name: /Models for East/,
+      })
+      await user.click(models)
+      expect(screen.queryByRole('option', { name: 'gamma' })).toBeNull()
+      await user.click(await screen.findByRole('option', { name: 'beta' }))
+      await user.keyboard('{Escape}')
+      await user.click(screen.getByRole('button', { name: 'Save Changes' }))
+      const key =
+        section === 'health'
+          ? 'monitor_setting.channel_test_targets'
+          : 'monitor_setting.fingerprint_test_targets'
+      await waitFor(() =>
+        expect(api.patch).toHaveBeenCalledExactlyOnceWith(
+          '/api/option/request_policy',
+          {
+            options: { [key]: '[{"channel_id":7,"models":["beta"]}]' },
+          }
+        )
+      )
+    }
+  )
+
+  it('saves fingerprint settings independently from health and shows the safe empty scope', async () => {
+    await renderPolicies('/system-settings/request-policies/fingerprint')
     const fingerprintSwitch = await screen.findByRole('switch', {
       name: 'Scheduled fingerprint tests',
     })
     expect(fingerprintSwitch).not.toBeChecked()
+    expect(
+      screen.queryByRole('switch', { name: 'Scheduled channel tests' })
+    ).toBeNull()
     await userEvent.click(fingerprintSwitch)
-    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
-    await waitFor(() =>
-      expect(api.patch).toHaveBeenCalledExactlyOnceWith(
-        '/api/option/request_policy',
-        {
-          options: { 'monitor_setting.auto_test_fingerprint_enabled': 'true' },
-        }
+    expect(
+      await screen.findByText(
+        'No channels selected. Scheduled checks will not run.'
       )
+    ).toBeVisible()
+    expect(
+      screen.getByRole('switch', { name: 'Parallel requests' })
+    ).toBeChecked()
+    await userEvent.click(screen.getByRole('switch', { name: 'Strict mode' }))
+    fireEvent.change(
+      screen.getByRole('spinbutton', { name: 'Test interval (minutes)' }),
+      { target: { value: '17' } }
     )
+    await userEvent.click(screen.getByRole('button', { name: 'Save Changes' }))
+    await waitFor(() => expect(api.patch).toHaveBeenCalledTimes(1))
+    const body = vi.mocked(api.patch).mock.calls[0][1] as {
+      options: Record<string, string>
+    }
+    expect(body.options).toEqual({
+      'monitor_setting.auto_test_fingerprint_enabled': 'true',
+      'monitor_setting.auto_test_fingerprint_minutes': '17',
+      'monitor_setting.fingerprint_options': expect.any(String),
+    })
+    expect(
+      JSON.parse(body.options['monitor_setting.fingerprint_options'])
+    ).toEqual({
+      websocket: false,
+      stream: true,
+      parallel: true,
+      strict: true,
+      image: false,
+      tokenizer: false,
+    })
   })
 
   it('the affinity cache section opens with the keyboard and keeps the existing values', async () => {

@@ -21,7 +21,7 @@ export function RelatedPolicyLink(props: { section: 'routing' | 'health' }) {
       to='/system-settings/request-policies/$section'
       params={{ section: props.section }}
     >
-      {t('Request policies')}
+      {props.section === 'health' ? t('Channel health') : t('Request policies')}
     </Link>
   )
 }

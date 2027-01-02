@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import {
   Box,
+  CalendarClock,
   Route,
   CreditCard,
   Layout,
@@ -50,6 +51,10 @@ function getSystemSettingsNavGroups(
   t: TFunction,
   badges: SidebarBadges
 ): NavGroup[] {
+  // 保留原有健康检查书签与路由守卫，仅拆分侧栏分组。
+  const policyItems = getPolicySectionNavItems(t)
+  const isScheduled = (item: (typeof policyItems)[number]) =>
+    item.url.endsWith('/health') || item.url.endsWith('/fingerprint')
   return [
     {
       id: 'system-administration',
@@ -81,7 +86,12 @@ function getSystemSettingsNavGroups(
         {
           title: t('Request policies'),
           icon: Route,
-          items: getPolicySectionNavItems(t),
+          items: policyItems.filter((item) => !isScheduled(item)),
+        },
+        {
+          title: t('Scheduled tasks'),
+          icon: CalendarClock,
+          items: policyItems.filter(isScheduled),
         },
         {
           title: t('Security & Limits'),

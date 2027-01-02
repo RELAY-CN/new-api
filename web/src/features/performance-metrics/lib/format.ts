@@ -16,6 +16,26 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import type { TFunction } from 'i18next'
+
+import { formatNumber } from '@/lib/format'
+
+import type { FingerprintResult } from '../types'
+
+export function formatTokenizerDelta(
+  t: TFunction,
+  tokenizer: FingerprintResult['tokenizer']
+): string {
+  if (!tokenizer) return t('Tokenizer data unavailable')
+  return t(
+    'Tokenizer delta: {{upstream}} upstream, {{local}} estimated locally',
+    {
+      upstream: formatNumber(tokenizer.upstream),
+      local: formatNumber(tokenizer.local),
+    }
+  )
+}
+
 export function formatThroughput(tps: number): string {
   if (!Number.isFinite(tps) || tps <= 0) return '—'
   if (tps >= 1_000) return `${(tps / 1_000).toFixed(1)}K t/s`

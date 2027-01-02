@@ -25,6 +25,7 @@ import type {
 import {
   Check,
   CheckCircle2,
+  ChevronDown,
   Copy,
   Fingerprint,
   Gauge,
@@ -45,6 +46,7 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { CopyButton } from '@/components/copy-button'
 import {
   DataTableBulkActions as BulkActionsToolbar,
   DataTablePagination,
@@ -63,6 +65,11 @@ import { LoadingState } from '@/components/loading-state'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import {
+  Collapsible,
+  CollapsibleContent,
+  CollapsibleTrigger,
+} from '@/components/ui/collapsible'
 import { Combobox } from '@/components/ui/combobox'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -80,7 +87,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { formatUptimePct } from '@/features/performance-metrics/lib/format'
+import {
+  formatTokenizerDelta,
+  formatUptimePct,
+} from '@/features/performance-metrics/lib/format'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
 import { useIsMobile } from '@/hooks/use-mobile'
 import { handleServerError } from '@/lib/handle-server-error'
@@ -100,13 +110,17 @@ import {
   parseChannelSettings,
   savedKeyRows,
 } from '../../lib'
-import type {
-  Channel,
-  ChannelTestMode,
-  GetChannelsResponse,
-  SearchChannelsResponse,
+import { supportsResponsesWebSocket } from '../../lib/responses-websocket'
+import {
+  defaultFingerprintOptions,
+  type Channel,
+  type ChannelTestMode,
+  type FingerprintReport,
+  type GetChannelsResponse,
+  type SearchChannelsResponse,
 } from '../../types'
 import { useChannels } from '../channels-provider'
+import { FingerprintControls } from '../fingerprint-options'
 
 type ChannelTestDialogProps = {
   open: boolean
@@ -353,6 +367,67 @@ export function ChannelTestDialog({
   )
 }
 
+function FingerprintData(props: { report: FingerprintReport }) {
+  const { t } = useTranslation()
+  const report = props.report
+  const candidates = report.analysis?.results?.slice(1, 5)
+  const data = JSON.stringify(report, null, 2)
+  return (
+    <>
+      {report.analysis && (
+        <p className='text-muted-foreground text-sm'>
+          {t('Valid samples: {{count}}/3', {
+            count: report.analysis.used_outputs,
+          })}
+        </p>
+      )}
+      {report.probability == null && (
+        <p className='text-muted-foreground text-sm'>
+          {t(
+            'Partial ranking. No probability is available and this result is not published.'
+          )}
+        </p>
+      )}
+      {report.tokenizer !== undefined && (
+        <p className='text-sm'>{formatTokenizerDelta(t, report.tokenizer)}</p>
+      )}
+      {candidates && candidates.length > 0 && (
+        <div className='flex flex-col gap-2 text-sm'>
+          <h3 className='font-medium'>{t('Other candidates')}</h3>
+          <dl className='grid grid-cols-[minmax(0,1fr)_auto] gap-2 tabular-nums'>
+            {candidates.map((item) => (
+              <div key={item.model ?? item.display_name} className='contents'>
+                <dt className='wrap-anywhere'>
+                  {item.display_name || item.model}
+                </dt>
+                <dd>
+                  {item.probability == null
+                    ? '—'
+                    : formatUptimePct(item.probability * 100)}
+                </dd>
+              </div>
+            ))}
+          </dl>
+        </div>
+      )}
+      <Collapsible className='min-w-0 rounded-lg border'>
+        <div className='flex items-center pr-1'>
+          <CollapsibleTrigger className='flex min-w-0 flex-1 items-center gap-2 px-3 py-2.5 text-sm font-medium'>
+            <ChevronDown className='size-4' aria-hidden />
+            {t('Returned data')}
+          </CollapsibleTrigger>
+          <CopyButton value={data} />
+        </div>
+        <CollapsibleContent className='bg-muted/30 max-h-64 overflow-auto border-t p-3'>
+          <pre className='text-xs wrap-anywhere whitespace-pre-wrap'>
+            {data}
+          </pre>
+        </CollapsibleContent>
+      </Collapsible>
+    </>
+  )
+}
+
 function ChannelTestDialogContent({
   open,
   onOpenChange,
@@ -378,6 +453,13 @@ function ChannelTestDialogContent({
     [currentRow.channel_info, t]
   )
   const [isStreamTest, setIsStreamTest] = useState(false)
+  const [fingerprintOptions, setFingerprintOptions] = useState(
+    defaultFingerprintOptions
+  )
+  const [reports, setReports] = useState(
+    () => new Map<string, FingerprintReport>()
+  )
+  const [previousModel, setPreviousModel] = useState<string>()
   const [searchTerm, setSearchTerm] = useState('')
   const [testResults, setTestResults] = useState<Record<string, TestResult>>({})
   const [rowSelection, setRowSelection] = useState<RowSelectionState>({})
@@ -454,6 +536,8 @@ function ChannelTestDialogContent({
 
   const clearTestResults = useCallback(() => {
     setTestResults({})
+    setReports(new Map())
+    setPreviousModel(undefined)
     setRowSelection({})
     setFailureDetails(null)
   }, [])
@@ -464,6 +548,7 @@ function ChannelTestDialogContent({
     setTestMode('default')
     setKeyChoice('auto')
     setIsStreamTest(false)
+    setFingerprintOptions(defaultFingerprintOptions)
     setSearchTerm('')
     clearTestResults()
     setTestingModels(() => new Set())
@@ -477,6 +562,11 @@ function ChannelTestDialogContent({
   }, [clearTestResults])
 
   const streamDisabled = STREAM_INCOMPATIBLE_ENDPOINTS.has(endpointType)
+  const fingerprintWebSocket =
+    (endpointType === 'auto' || endpointType === 'openai-response') &&
+    parseChannelSettings(currentRow.setting)?.responses_websocket_enabled ===
+      true &&
+    (plugin?.responsesWebsocket ?? supportsResponsesWebSocket(currentRow.type))
   const effectiveStreamTest = !streamDisabled && isStreamTest
   const modeOptions = [
     { value: 'default', label: t('Default mode') },
@@ -503,6 +593,8 @@ function ChannelTestDialogContent({
           {
             model: input.model,
             fingerprint: true,
+            ...fingerprintOptions,
+            websocket: fingerprintWebSocket && fingerprintOptions.websocket,
             ...(endpointType === 'auto' ? {} : { endpoint_type: endpointType }),
             ...(keyChoice === 'auto' ? {} : { key_index: Number(keyChoice) }),
           },
@@ -512,12 +604,23 @@ function ChannelTestDialogContent({
       if (!response.fingerprint) {
         throw new Error(t('No fingerprint analysis available.'))
       }
-      return response.fingerprint
+      return fingerprintOptions.tokenizer && !response.fingerprint.tokenizer
+        ? { ...response.fingerprint, tokenizer: null }
+        : response.fingerprint
+    },
+    onSuccess: (report, input) => {
+      if (!input.controller.signal.aborted && report.probability != null) {
+        setReports((current) => new Map(current).set(input.model, report))
+        void queryClient.invalidateQueries({
+          queryKey: ['perf-metrics', input.model],
+        })
+      }
     },
     meta: { errorToast: false },
     retry: false,
   })
   const runFingerprint = fingerprint.mutate
+  const report = previousModel ? reports.get(previousModel) : fingerprint.data
 
   const handleEndpointTypeChange = useCallback(
     (value: string | null) => {
@@ -1010,12 +1113,27 @@ function ChannelTestDialogContent({
         cell: ({ row }) => {
           const model = row.original.model
           const result = testResults[model]
+          const saved = reports.get(model)
           return (
-            <TestResultCell
-              result={result}
-              model={model}
-              onOpenDetails={setFailureDetails}
-            />
+            <>
+              <TestResultCell
+                result={result}
+                model={model}
+                onOpenDetails={setFailureDetails}
+              />
+              {saved && (
+                <Button
+                  variant='link'
+                  size='sm'
+                  className='h-auto max-w-full px-0 text-left wrap-anywhere whitespace-normal'
+                  aria-haspopup='dialog'
+                  onClick={() => setPreviousModel(model)}
+                >
+                  <Fingerprint data-icon='inline-start' />
+                  {t('Detected as {{model}}', { model: saved.candidate })}
+                </Button>
+              )}
+            </>
           )
         },
         enableSorting: false,
@@ -1084,6 +1202,7 @@ function ChannelTestDialogContent({
       defaultTestModel,
       isAnyTesting,
       isBatchTesting,
+      reports,
       runFingerprint,
       streamDisabled,
       t,
@@ -1211,6 +1330,22 @@ function ChannelTestDialogContent({
             </div>
           </div>
 
+          <Collapsible className='rounded-lg border'>
+            <CollapsibleTrigger className='hover:bg-muted/50 flex w-full items-center gap-2 px-3 py-2.5 text-sm font-medium'>
+              <Fingerprint className='size-4' aria-hidden />
+              {t('Fingerprint settings')}
+              <ChevronDown className='ml-auto size-4' aria-hidden />
+            </CollapsibleTrigger>
+            <CollapsibleContent className='border-t px-3 pb-3'>
+              <FingerprintControls
+                value={fingerprintOptions}
+                onChange={setFingerprintOptions}
+                webSocketSupported={fingerprintWebSocket}
+                disabled={isAnyTesting || streamDisabled}
+              />
+            </CollapsibleContent>
+          </Collapsible>
+
           <div className='space-y-3 max-sm:has-[div[role="toolbar"]]:pb-16'>
             <div className='flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between'>
               <div className='min-w-0 space-y-2'>
@@ -1335,16 +1470,17 @@ function ChannelTestDialogContent({
         handleConfirm={handleDeleteFailedModels}
       />
       <Dialog
-        open={!fingerprint.isIdle}
+        open={previousModel !== undefined || !fingerprint.isIdle}
         onOpenChange={(nextOpen) => {
           if (!nextOpen) {
             fingerprint.variables?.controller.abort()
             fingerprint.reset()
+            setPreviousModel(undefined)
           }
         }}
         title={t('Fingerprint details')}
-        description={fingerprint.variables?.model}
-        contentClassName='sm:max-w-md'
+        description={previousModel ?? fingerprint.variables?.model}
+        contentClassName='sm:max-w-xl'
         descriptionClassName='break-all'
       >
         {fingerprint.isPending && <LoadingState message={t('Testing...')} />}
@@ -1354,31 +1490,28 @@ function ChannelTestDialogContent({
             description={getServerErrorMessage(fingerprint.error)}
           />
         )}
-        {fingerprint.data && (
+        {report && (
           <div className='flex flex-col gap-3'>
             <p className='text-base font-medium break-words'>
               {t('Detected as {{model}}', {
-                model: fingerprint.data.candidate,
+                model: report.candidate,
               })}
             </p>
             <dl className='grid grid-cols-[1fr_auto] gap-2 text-sm tabular-nums'>
               <dt>{t('Reference-bank probability')}</dt>
-              <dd>{formatUptimePct(fingerprint.data.probability * 100)}</dd>
+              <dd>
+                {report.probability == null
+                  ? t('Unavailable')
+                  : formatUptimePct(report.probability * 100)}
+              </dd>
               <dt>{t('Reasoning accuracy')}</dt>
               <dd>
-                {fingerprint.data.reasoning_accuracy == null
+                {report.reasoning_accuracy == null
                   ? t('Unavailable')
-                  : formatUptimePct(fingerprint.data.reasoning_accuracy * 100)}
+                  : formatUptimePct(report.reasoning_accuracy * 100)}
               </dd>
             </dl>
-            <p className='text-muted-foreground text-xs'>
-              {t(
-                'Fingerprint confidence is calibrated within the reference model bank.'
-              )}
-            </p>
-            <p className='text-muted-foreground text-xs'>
-              {t('Percentage of correct answers on five reasoning questions.')}
-            </p>
+            <FingerprintData report={report} />
           </div>
         )}
       </Dialog>

@@ -239,6 +239,19 @@ test('runs a fingerprint check directly without marking a model as connectivity-
         candidate: 'GPT-4.1',
         probability: 0.84,
         reasoning_accuracy: 0.6,
+        samples: [[109, 42, 301]],
+        analysis: {
+          used_outputs: 3,
+          results: [
+            { model: 'gpt-4.1', display_name: 'GPT-4.1', probability: 0.84 },
+            {
+              model: 'other',
+              display_name: 'Second candidate',
+              probability: 0.12,
+            },
+          ],
+        },
+        quiz_answers: [5, 2, 30, 1, 1],
       },
     },
   })
@@ -256,16 +269,99 @@ test('runs a fingerprint check directly without marking a model as connectivity-
   )
   expect(get).toHaveBeenCalledExactlyOnceWith(
     '/api/channel/test/9',
-    expect.objectContaining({ params: { model: 'model-a', fingerprint: true } })
+    expect.objectContaining({
+      params: {
+        model: 'model-a',
+        fingerprint: true,
+        stream: true,
+        parallel: true,
+        strict: false,
+        tokenizer: false,
+        image: false,
+        websocket: false,
+      },
+    })
   )
+  const details = within(
+    await screen.findByRole('dialog', { name: 'Fingerprint details' })
+  )
+  expect(details.getByText('Detected as GPT-4.1')).toBeVisible()
+  expect(details.getByText('84.00%')).toBeVisible()
+  expect(details.getByText('60.00%')).toBeVisible()
+  expect(details.getByText('Second candidate')).toBeVisible()
+  await user.click(details.getByRole('button', { name: 'Returned data' }))
+  const data = details.getByText(/109,\s*42,\s*301/)
+  expect(data).toBeVisible()
+  expect(JSON.parse(data.textContent ?? '')).toMatchObject({
+    samples: [[109, 42, 301]],
+    candidate: 'GPT-4.1',
+    quiz_answers: [5, 2, 30, 1, 1],
+  })
+  await user.keyboard('{Escape}')
+  expect(await screen.findByText('Not tested')).toBeVisible()
+  await user.click(await screen.findByRole('button', { name: /GPT-4.1/ }))
   expect(
     await screen.findByRole('dialog', { name: 'Fingerprint details' })
   ).toBeVisible()
-  expect(screen.getByText('Detected as GPT-4.1')).toBeVisible()
-  expect(screen.getByText('84.00%')).toBeVisible()
-  expect(screen.getByText('60.00%')).toBeVisible()
-  await user.keyboard('{Escape}')
-  expect(await screen.findByText('Not tested')).toBeVisible()
+  expect(screen.getByText('Second candidate')).toBeVisible()
+  expect(get).toHaveBeenCalledTimes(1)
+})
+
+test('fingerprint controls are independent of connection settings and require channel support for WebSocket', async () => {
+  const user = userEvent.setup()
+  const get = vi.mocked(api.get).mockResolvedValue({
+    data: {
+      success: true,
+      fingerprint: {
+        candidate: 'Partial candidate',
+        analysis: { decision: 'partial', used_outputs: 2 },
+      },
+    },
+  })
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <ChannelsProvider>
+        <OpenDialog
+          channel={channel(1, '{"responses_websocket_enabled":true}')}
+        />
+      </ChannelsProvider>
+    </QueryClientProvider>
+  )
+  await user.click(
+    await screen.findByRole('button', { name: 'Fingerprint settings' })
+  )
+  for (const label of ['Prefer streaming', 'Parallel requests']) {
+    expect(screen.getByRole('switch', { name: label })).toBeChecked()
+  }
+  for (const label of [
+    'Use Responses WebSocket',
+    'Strict mode',
+    'Tokenizer probe',
+    'Image mode',
+  ]) {
+    const toggle = screen.getByRole('switch', { name: label })
+    expect(toggle).not.toBeChecked()
+    await user.click(toggle)
+  }
+  await user.click(screen.getByRole('switch', { name: 'Parallel requests' }))
+  await user.click(screen.getByRole('button', { name: 'Test fingerprint' }))
+  expect(get).toHaveBeenCalledWith(
+    '/api/channel/test/9',
+    expect.objectContaining({
+      params: {
+        model: 'model-a',
+        fingerprint: true,
+        websocket: true,
+        stream: true,
+        parallel: false,
+        strict: true,
+        image: true,
+        tokenizer: true,
+      },
+    })
+  )
+  expect(await screen.findByText('Detected as Partial candidate')).toBeVisible()
+  expect(screen.queryByText(/NaN/)).toBeNull()
 })
 
 test('a failed fingerprint check never puts the model in the delete-failed list', async () => {
@@ -280,6 +376,12 @@ test('a failed fingerprint check never puts the model in the delete-failed list'
       </ChannelsProvider>
     </QueryClientProvider>
   )
+  await user.click(
+    await screen.findByRole('button', { name: 'Fingerprint settings' })
+  )
+  expect(
+    screen.getByRole('switch', { name: 'Use Responses WebSocket' })
+  ).toHaveAttribute('aria-disabled', 'true')
   await user.click(
     await screen.findByRole('button', { name: 'Test fingerprint' })
   )
@@ -333,6 +435,12 @@ test('fingerprint sampling uses the selected endpoint and key and cancels when c
     endpoint_type: 'openai-response',
     key_index: 0,
     fingerprint: true,
+    websocket: false,
+    stream: true,
+    parallel: true,
+    strict: false,
+    tokenizer: false,
+    image: false,
   })
   expect(config?.signal?.aborted).toBe(false)
   await user.keyboard('{Escape}')
