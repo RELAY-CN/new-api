@@ -116,6 +116,24 @@ GOWORK=off go build ./...
 
 `image_test.go` 里的期望值是上游实测值。改动图片规则时，用同样的方法重新测量：同一个请求带图和不带图各发一次，两次 input token 的差就是这张图的消耗。
 
+### 可选的 Rust 精确分词
+
+默认构建使用纯 Go。`tokenkit_rust` 将 `Count` 中的 `cl100k_base` 和 `o200k_base` 预分词、BPE 合并交给 Rust。模型选择、长文本切分和缓存仍由 Go 处理。需要 `CGO_ENABLED=1`、本机 C 编译器和同一目标平台的 `rustc`（Windows 使用 GNU 工具链）。
+
+在 `tokenkit` 目录执行：
+
+```bash
+export GOWORK=off CGO_ENABLED=1
+go generate -tags=tokenkit_rust .
+go test -tags=tokenkit_rust -count=1 ./...
+go test -run='^$' -bench='^BenchmarkCount$' -benchmem .
+go test -tags=tokenkit_rust -run='^$' -bench='^BenchmarkCount$' -benchmem .
+```
+
+生成步骤从当前 `tiktoken-go` 和 Go Unicode 表构建 `rust/build/libtokenkit.a`。修改 Rust 源码、升级词表或切换工具链后重新生成，使用 `go build -a` 强制重新链接静态库。`-benchmem` 只统计 Go 堆分配。
+
+构建网关时，在已构建 `web/dist` 的仓库根目录运行 `CGO_ENABLED=1 go build -tags=tokenkit_rust .`。现有 Dockerfile 使用纯 Go 构建。
+
 ## 版本与兼容性
 
 TokenKit 当前使用 `v0.x` 版本，公开 API 可能在小版本中调整。估算权重和图片规则会随上游模型更新重新校准，同样的输入在不同版本之间可能得到不同的结果。

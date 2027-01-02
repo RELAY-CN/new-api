@@ -3,18 +3,9 @@ package tokenkit
 import (
 	"crypto/sha256"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
-
-	"github.com/tiktoken-go/tokenizer"
-	"github.com/tiktoken-go/tokenizer/codec"
-)
-
-var (
-	o200kBase  = sync.OnceValue(func() tokenizer.Codec { return codec.NewO200kBase() })
-	cl100kBase = sync.OnceValue(func() tokenizer.Codec { return codec.NewCl100kBase() })
 )
 
 // maxRunBytes bounds a run of letters, whitespace, or symbols passed to the
@@ -35,9 +26,9 @@ type blockCount struct {
 
 var blockCounts [8192]atomic.Pointer[blockCount]
 
-func countBlock(encoder tokenizer.Codec, cl100k bool, text string) int {
+func countBlock(cl100k bool, text string) int {
 	if len(text) < countBlockBytes {
-		n, _ := encoder.Count(text)
+		n, _ := countEncoded(cl100k, text)
 		return n
 	}
 	// 避免把整段 string 复制成同样大小的临时 []byte。
@@ -54,7 +45,7 @@ func countBlock(encoder tokenizer.Codec, cl100k bool, text string) int {
 	if cached := slot.Load(); cached != nil && cached.hash == key && cached.cl100k == cl100k {
 		return cached.count
 	}
-	n, err := encoder.Count(text)
+	n, err := countEncoded(cl100k, text)
 	if err == nil {
 		slot.Store(&blockCount{key, cl100k, n})
 	}
@@ -72,12 +63,6 @@ func Count(model, text string) int {
 		return Estimate(model, text)
 	}
 	cl100k := usesCl100k(model)
-	var encoder tokenizer.Codec
-	if cl100k {
-		encoder = cl100kBase()
-	} else {
-		encoder = o200kBase()
-	}
 
 	total, start := 0, 0
 	runClass, runStart := runNone, 0
@@ -85,7 +70,7 @@ func Count(model, text string) int {
 		class := runClassOf(r)
 		// 两种编码都把单空格和后面的英文单词合成一段，切在空格前不会拆开一个 token。
 		if i-start >= countBlockBytes && r == ' ' && runClass != runSpace && i+1 < len(text) && runClassOf(rune(text[i+1])) == runLetter && text[i+1] < utf8.RuneSelf {
-			total += countBlock(encoder, cl100k, text[start:i])
+			total += countBlock(cl100k, text[start:i])
 			start = i
 		}
 		if class != runClass {
@@ -93,12 +78,12 @@ func Count(model, text string) int {
 			continue
 		}
 		if class != runNumber && i-runStart >= maxRunBytes {
-			n, _ := encoder.Count(text[start:i])
+			n, _ := countEncoded(cl100k, text[start:i])
 			total += n
 			start, runStart = i, i
 		}
 	}
-	return total + countBlock(encoder, cl100k, text[start:])
+	return total + countBlock(cl100k, text[start:])
 }
 
 type runClass int
