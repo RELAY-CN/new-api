@@ -16,6 +16,7 @@ import (
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relaymode "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/tokenkit"
@@ -27,7 +28,7 @@ import (
 func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
 	t.Parallel()
 
-	withUsage, isStop := streamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
+	withUsage, isStop := relayconvert.StreamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{{
 			Content: dto.GeminiChatContent{
 				Role:  "model",
@@ -52,7 +53,7 @@ func TestStreamResponseGeminiChat2OpenAIAttachesUsageMetadata(t *testing.T) {
 	require.Equal(t, 3868, withUsage.Usage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
 	require.False(t, withUsage.Usage.BillingUsage.Estimated)
 
-	withoutUsage, _ := streamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
+	withoutUsage, _ := relayconvert.StreamResponseGeminiChat2OpenAI(&dto.GeminiChatResponse{
 		Candidates: []dto.GeminiChatCandidate{{
 			Content: dto.GeminiChatContent{
 				Role:  "model",
@@ -146,6 +147,70 @@ func TestGeminiChatStreamHandlerClaudeFirstFrameUsesUpstreamUsage(t *testing.T) 
 	require.Equal(t, dto.BillingUsageSemanticGemini, deltaUsage.BillingUsage.Semantic)
 	require.NotNil(t, deltaUsage.BillingUsage.GeminiUsageMetadata)
 	require.Equal(t, 3868, deltaUsage.BillingUsage.GeminiUsageMetadata.PromptTokenCount)
+}
+
+func TestGeminiChatStreamAssemblesFunctionArguments(t *testing.T) {
+	previousTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 60
+	t.Cleanup(func() { constant.StreamingTimeout = previousTimeout })
+	const first = `data: {"candidates":[{"content":{"parts":[{"functionCall":{"id":"c1","name":"read","partialArgs":[{"jsonPath":"$.path","stringValue":"main","willContinue":true}],"willContinue":true}}]}}],"usageMetadata":{"promptTokenCount":12}}` + "\n\n"
+	const last = `data: {"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.path","stringValue":".go"}]}}]},"finishReason":"STOP"}],"usageMetadata":{"candidatesTokenCount":5,"totalTokenCount":17}}` + "\n\n"
+	const text = `data: {"candidates":[{"content":{"parts":[{"text":"checking"}]}}]}` + "\n\n"
+	const done = "data: [DONE]\n\n"
+	for _, tc := range []struct {
+		name      string
+		format    types.RelayFormat
+		body      string
+		truncated bool
+	}{
+		{"chat", types.RelayFormatOpenAI, first + last + done, false},
+		{"claude", types.RelayFormatClaude, first + last + done, false},
+		{"truncated before output", types.RelayFormatOpenAI, first + done, true},
+		{"chat truncated after text", types.RelayFormatOpenAI, text + first + done, true},
+		{"claude truncated after text", types.RelayFormatClaude, text + first + done, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(recorder)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+			info := &relaycommon.RelayInfo{
+				IsStream: true, DisablePing: true, RelayFormat: tc.format, ShouldIncludeUsage: true,
+				ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: "gemini-test"},
+			}
+			usage, apiErr := GeminiChatStreamHandler(c, info, &http.Response{Body: io.NopCloser(strings.NewReader(tc.body))})
+			body := recorder.Body.String()
+			if tc.truncated && !strings.HasPrefix(tc.body, text) {
+				require.NotNil(t, apiErr, body)
+				assert.Contains(t, apiErr.Error(), "incomplete function call")
+				assert.Empty(t, body)
+				return
+			}
+			require.Nil(t, apiErr)
+			require.NotNil(t, usage)
+			assert.Equal(t, 12, usage.PromptTokens)
+			if tc.truncated {
+				assert.True(t, info.StreamStatus.ResponseFailed())
+				assert.Contains(t, body, "checking")
+				assert.Equal(t, 1, strings.Count(body, `"error":{`), body)
+				assert.NotContains(t, body, `"id":"c1"`)
+				assert.NotContains(t, body, `"finish_reason":"tool_calls"`)
+				assert.NotContains(t, body, `"type":"message_stop"`)
+				return
+			}
+			assert.Equal(t, 5, usage.CompletionTokens)
+			assert.Equal(t, 1, strings.Count(body, `"id":"c1"`), body)
+			assert.Equal(t, 1, strings.Count(body, `"name":"read"`), body)
+			if tc.format == types.RelayFormatClaude {
+				assert.Contains(t, body, `"partial_json":"{\"path\":\"main.go\"}"`)
+				assert.Contains(t, body, `"stop_reason":"tool_use"`)
+				assert.Equal(t, 1, strings.Count(body, `"type":"message_stop"`))
+			} else {
+				assert.Contains(t, body, `"arguments":"{\"path\":\"main.go\"}"`)
+				assert.Equal(t, 1, strings.Count(body, `"finish_reason":"tool_calls"`))
+				assert.Equal(t, 1, strings.Count(body, "data: [DONE]"))
+			}
+		})
+	}
 }
 
 func TestGeminiChatHandlerCompletionTokensExcludeToolUsePromptTokens(t *testing.T) {
