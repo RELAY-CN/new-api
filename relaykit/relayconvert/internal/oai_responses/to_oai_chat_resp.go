@@ -16,6 +16,8 @@ const (
 	responsesEventDone                      = "response.done"
 	responsesEventIncomplete                = "response.incomplete"
 	responsesEventOutputTextDelta           = "response.output_text.delta"
+	responsesEventRefusalDelta              = "response.refusal.delta"
+	responsesEventRefusalDone               = "response.refusal.done"
 	responsesEventOutputTextAnnotationAdded = "response.output_text.annotation.added"
 	responsesEventOutputItemAdded           = "response.output_item.added"
 	responsesEventOutputItemDone            = "response.output_item.done"
@@ -60,7 +62,8 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 		return nil, nil, errors.New("response is nil")
 	}
 
-	text := ExtractAssistantTextFromResponses(resp)
+	var refusal strings.Builder
+	text := extractOutputText(resp, false, &refusal)
 	reasoning := ExtractReasoningTextFromResponses(resp)
 
 	usage := UsageFromResponsesUsage(resp.Usage)
@@ -110,6 +113,9 @@ func ResponsesResponseToChatCompletionsResponse(resp *dto.OpenAIResponsesRespons
 	msg := dto.Message{
 		Role:    "assistant",
 		Content: text,
+	}
+	if refusal.Len() > 0 {
+		msg.Refusal = kitutil.GetPointer(refusal.String())
 	}
 	if annotations, err := responsesAnnotationsToChat(resp); err != nil {
 		return nil, nil, err
@@ -243,17 +249,17 @@ func usageFromResponsesUsage(src *dto.Usage, createBillingSnapshot bool) *dto.Us
 
 // ExtractAssistantTextFromResponses excludes reasoning, which can have its own deltas.
 func ExtractAssistantTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
-	return extractOutputText(resp, false)
+	return extractOutputText(resp, false, nil)
 }
 
 // ExtractOutputTextFromResponses keeps the full fallback for callers that
 // estimate usage when the upstream omits it.
 func ExtractOutputTextFromResponses(resp *dto.OpenAIResponsesResponse) string {
 	// 用量估算仍需统计只有推理、尚未生成可见回答的响应。
-	return extractOutputText(resp, true)
+	return extractOutputText(resp, true, nil)
 }
 
-func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool) string {
+func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool, refusal *strings.Builder) string {
 	if resp == nil || len(resp.Output) == 0 {
 		return ""
 	}
@@ -270,13 +276,21 @@ func extractOutputText(resp *dto.OpenAIResponsesResponse, includeReasoning bool)
 		}
 		var outputText strings.Builder
 		for _, c := range out.Content {
-			if c.Type == "output_text" && c.Text != "" {
+			switch c.Type {
+			case "output_text":
 				outputText.WriteString(c.Text)
+			case dto.ContentTypeRefusal:
+				// Chat 单独返回拒答，估算用量时按原顺序合并到回答中。
+				if refusal != nil {
+					refusal.WriteString(c.Refusal)
+				} else {
+					outputText.WriteString(c.Refusal)
+				}
 			}
 		}
 		appendSeparatedText(&sb, outputText.String())
 	}
-	if sb.Len() > 0 {
+	if sb.Len() > 0 || refusal != nil && refusal.Len() > 0 {
 		return sb.String()
 	}
 	for _, out := range resp.Output {
@@ -346,20 +360,81 @@ func appendSeparatedText(builder *strings.Builder, text string) {
 		return
 	}
 	if builder.Len() > 0 {
-		current := builder.String()
-		trailingNewlines := 0
-		for index := len(current) - 1; index >= 0 && trailingNewlines < 2 && current[index] == '\n'; index-- {
-			trailingNewlines++
-		}
-		leadingNewlines := 0
-		for leadingNewlines < len(text) && leadingNewlines < 2 && text[leadingNewlines] == '\n' {
-			leadingNewlines++
-		}
-		for missing := 2 - trailingNewlines - leadingNewlines; missing > 0; missing-- {
-			builder.WriteByte('\n')
-		}
+		builder.WriteString(responsesParagraphSeparator(trailingNewlines(builder.String()), text))
 	}
 	builder.WriteString(text)
+}
+
+func trailingNewlines(text string) int {
+	if strings.HasSuffix(text, "\n\n") {
+		return 2
+	}
+	if strings.HasSuffix(text, "\n") {
+		return 1
+	}
+	return 0
+}
+
+func responsesParagraphSeparator(trailing int, text string) string {
+	missing := 2 - trailing
+	for i := 0; i < len(text) && missing > 0 && text[i] == '\n'; i++ {
+		missing--
+	}
+	return "\n\n"[:missing]
+}
+
+type responsesReasoningPart struct {
+	index *int
+	start int
+	done  bool
+}
+
+func (p *responsesReasoningPart) advance(index *int) bool {
+	// 缺少段索引的兼容上游仍使用 done 标记段边界。
+	newPart := p.done
+	if p.index != nil && index != nil {
+		newPart = *p.index != *index
+	}
+	if index != nil || newPart {
+		p.index = index
+	}
+	p.done = false
+	return newPart
+}
+
+func (p *responsesReasoningPart) delta(event *dto.ResponsesStreamResponse, current string) string {
+	index := cmp.Or(event.SummaryIndex, event.ContentIndex)
+	delta := event.Delta
+	done := event.Type == responsesEventReasoningSummaryDone || event.Type == responsesEventReasoningTextDone
+	if done {
+		if event.Text == nil || *event.Text == "" {
+			p.done = current != ""
+			return ""
+		}
+		delta = *event.Text
+		if p.index == nil || index == nil || *p.index == *index {
+			// 快照只覆盖当前段，已输出的前缀和段间换行不能重复发送。
+			p.done = true
+			tail, ok := strings.CutPrefix(delta, current[p.start:])
+			if !ok {
+				return ""
+			}
+			if index != nil {
+				p.index = index
+			}
+			return tail
+		}
+	}
+	if delta == "" {
+		return ""
+	}
+	if p.advance(index) && current != "" {
+		separator := responsesParagraphSeparator(trailingNewlines(current), delta)
+		p.start = len(current) + len(separator)
+		delta = separator + delta
+	}
+	p.done = done
+	return delta
 }
 
 func ensureIncompleteResponse(resp *dto.OpenAIResponsesResponse) *dto.OpenAIResponsesResponse {

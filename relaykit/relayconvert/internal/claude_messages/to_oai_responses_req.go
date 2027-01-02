@@ -11,8 +11,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/convdiag"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oaicache"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
+	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
 func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest dto.ClaudeRequest, info convmeta.Meta) (*dto.OpenAIResponsesRequest, error) {
@@ -20,12 +22,17 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 		return nil, errors.New("model is required")
 	}
 
-	input, err := claudeMessagesToResponsesInput(claudeRequest.Messages)
+	breakpoints := openAIBreakpoints(info, types.RelayFormatOpenAIResponses)
+	instructions, err := claudeSystemToResponsesInstructions(&claudeRequest, breakpoints)
 	if err != nil {
 		return nil, err
 	}
-	instructions, err := claudeSystemToResponsesInstructions(&claudeRequest)
+	var prefix oaicache.Prefix
+	input, err := claudeMessagesToResponsesInput(claudeRequest.Messages, breakpoints, &prefix)
 	if err != nil {
+		return nil, err
+	}
+	if err := prefix.Check(ctx, info, types.RelayFormatClaude, types.RelayFormatOpenAIResponses); err != nil {
 		return nil, err
 	}
 	tools, err := claudeToolsToResponsesTools(claudeRequest.Tools)
@@ -37,11 +44,17 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 		return nil, err
 	}
 
+	text, err := claudeResponsesTextFormat(claudeRequest)
+	if err != nil {
+		return nil, reasoning.AsClientError(err)
+	}
+
 	// Claude context_management is an object containing protocol-specific edit
 	// strategies. Responses expects an array of compaction entries, so copying
 	// the raw Claude value would produce an invalid upstream request.
 	responsesRequest := &dto.OpenAIResponsesRequest{
 		Model:             claudeRequest.Model,
+		Text:              text,
 		Input:             input,
 		Instructions:      instructions,
 		Metadata:          append(json.RawMessage(nil), claudeRequest.Metadata...),
@@ -62,7 +75,7 @@ func ClaudeMessagesRequestToOpenAIResponses(ctx context.Context, claudeRequest d
 			responsesRequest.Model += thinkingSuffix
 		}
 	}
-	if promptCacheKey := claudeSessionPromptCacheKey(claudeRequest.Metadata); promptCacheKey != "" {
+	if promptCacheKey := claudeRequest.ResponsesPromptCacheKey(); promptCacheKey != "" {
 		promptCacheKeyRaw, err := kitutil.Marshal(promptCacheKey)
 		if err != nil {
 			return nil, fmt.Errorf("marshal prompt_cache_key: %w", err)
@@ -112,7 +125,7 @@ func claudeRequestReasoningIntent(ctx context.Context, claudeRequest *dto.Claude
 	return reasoningIntent, reasoning.EffectiveEffort(reasoningIntent), nil
 }
 
-func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMessage, error) {
+func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest, breakpoints breakpointTarget) (json.RawMessage, error) {
 	if request == nil || request.System == nil {
 		return nil, nil
 	}
@@ -129,10 +142,25 @@ func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMe
 	if err != nil {
 		return nil, fmt.Errorf("invalid Claude system content: %w", err)
 	}
+	clean := systemBlocks[:0]
 	for _, block := range systemBlocks {
 		if block.Type == "text" || block.Type == "input_text" || block.Type == "" {
-			instructions.WriteString(withoutBillingHeader(block.GetText()))
+			text := withoutBillingHeader(block.GetText())
+			if text == "" {
+				continue
+			}
+			if block.Type == "" {
+				block.Type = "text"
+			}
+			block.SetText(text)
+			instructions.WriteString(text)
 		}
+		clean = append(clean, block)
+	}
+	// instructions 无法携带缓存标记。通过 developer 消息保留边界与其后的提示。
+	if breakpoints.hasMarker(clean) {
+		request.Messages = append([]dto.ClaudeMessage{{Role: "developer", Content: clean}}, request.Messages...)
+		return nil, nil
 	}
 	if instructions.Len() == 0 {
 		return nil, nil
@@ -140,7 +168,7 @@ func claudeSystemToResponsesInstructions(request *dto.ClaudeRequest) (json.RawMe
 	return kitutil.Marshal(instructions.String())
 }
 
-func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage) (json.RawMessage, error) {
+func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage, breakpoints breakpointTarget, prefix *oaicache.Prefix) (json.RawMessage, error) {
 	input := make([]map[string]any, 0, len(messages))
 	for messageIndex := range messages {
 		message := messages[messageIndex]
@@ -175,30 +203,14 @@ func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage) (json.RawMessa
 		for blockIndex := range blocks {
 			block := blocks[blockIndex]
 			switch block.Type {
-			case "text", "input_text":
-				partType := "input_text"
-				if role == "assistant" {
-					partType = "output_text"
+			case "text", "input_text", "image", "document":
+				part := claudeResponsesPart(block, role)
+				if part == nil {
+					prefix.OmitContent(breakpoints.marker(block))
+					continue
 				}
-				contentParts = append(contentParts, map[string]any{
-					"type": partType,
-					"text": block.GetText(),
-				})
-			case "image":
-				if source := claudeSourceURL(block.Source); source != "" {
-					contentParts = append(contentParts, map[string]any{
-						"type":      "input_image",
-						"image_url": source,
-						"detail":    relaymedia.DefaultResponsesImageDetail,
-					})
-				}
-			case "document":
-				if source := claudeSourceURL(block.Source); source != "" {
-					contentParts = append(contentParts, map[string]any{
-						"type":      "input_file",
-						"file_data": source,
-					})
-				}
+				breakpoints.markResponsesPart(prefix, part, role, prefix.Keep(breakpoints.marker(block)))
+				contentParts = append(contentParts, part)
 			case "tool_use":
 				flushContent()
 				arguments, err := kitutil.Marshal(block.Input)
@@ -216,9 +228,22 @@ func claudeMessagesToResponsesInput(messages []dto.ClaudeMessage) (json.RawMessa
 				})
 			case "tool_result":
 				flushContent()
-				output, err := claudeToolResultToResponsesOutput(block.Content)
+				output, err := claudeToolResultToResponsesOutput(block.Content, breakpoints, prefix)
 				if err != nil {
 					return nil, fmt.Errorf("messages[%d].content[%d].content: %w", messageIndex, blockIndex, err)
+				}
+				if marker := breakpoints.toolResultMarker(block, prefix); len(marker) > 0 {
+					var last map[string]any
+					switch v := output.(type) {
+					case string:
+						last = map[string]any{"type": "input_text", "text": v}
+						output = []map[string]any{last}
+					case []map[string]any:
+						if len(v) > 0 {
+							last = v[len(v)-1]
+						}
+					}
+					breakpoints.markResponsesPart(prefix, last, "tool", marker)
 				}
 				input = append(input, map[string]any{
 					"type":    "function_call_output",
@@ -293,7 +318,46 @@ func claudeToolChoiceToResponses(value any) (json.RawMessage, json.RawMessage, e
 	return toolChoice, parallelToolCalls, nil
 }
 
-func claudeToolResultToResponsesOutput(content any) (any, error) {
+// A missing source in a tool result changes the same prefix as a missing
+// image or document in an ordinary message.
+func claudeResponsesPart(block dto.ClaudeMediaMessage, role string) map[string]any {
+	switch block.Type {
+	case "text", "input_text":
+		partType := "input_text"
+		if role == "assistant" {
+			partType = "output_text"
+		}
+		return map[string]any{"type": partType, "text": block.GetText()}
+	case "image":
+		if source := claudeSourceURL(block.Source); source != "" {
+			return map[string]any{"type": "input_image", "image_url": source, "detail": relaymedia.DefaultResponsesImageDetail}
+		}
+	case "document":
+		// Responses 区分文件地址和内嵌数据，Claude 的纯文本文档直接作为正文传递。
+		if block.Source == nil {
+			return nil
+		}
+		if url := strings.TrimSpace(block.Source.Url); url != "" {
+			return map[string]any{"type": "input_file", "file_url": url}
+		}
+		if document, ok := claudeInlineDocument(block.Source); ok {
+			if document.Type == dto.ContentTypeText {
+				if document.Text == "" {
+					return nil
+				}
+				return map[string]any{"type": "input_text", "text": document.Text}
+			}
+			file := document.GetFile()
+			return map[string]any{"type": "input_file", "filename": file.FileName, "file_data": file.FileData}
+		}
+		if data := claudeSourceURL(block.Source); data != "" {
+			return map[string]any{"type": "input_file", "file_data": data}
+		}
+	}
+	return nil
+}
+
+func claudeToolResultToResponsesOutput(content any, breakpoints breakpointTarget, prefix *oaicache.Prefix) (any, error) {
 	if content == nil {
 		return "", nil
 	}
@@ -306,21 +370,11 @@ func claudeToolResultToResponsesOutput(content any) (any, error) {
 	}
 	parts := make([]map[string]any, 0, len(blocks))
 	for _, block := range blocks {
-		switch block.Type {
-		case "text", "input_text":
-			parts = append(parts, map[string]any{"type": "input_text", "text": block.GetText()})
-		case "image":
-			if source := claudeSourceURL(block.Source); source != "" {
-				parts = append(parts, map[string]any{
-					"type":      "input_image",
-					"image_url": source,
-					"detail":    relaymedia.DefaultResponsesImageDetail,
-				})
-			}
-		case "document":
-			if source := claudeSourceURL(block.Source); source != "" {
-				parts = append(parts, map[string]any{"type": "input_file", "file_data": source})
-			}
+		if part := claudeResponsesPart(block, "user"); part != nil {
+			breakpoints.markResponsesPart(prefix, part, "tool", prefix.Keep(breakpoints.marker(block)))
+			parts = append(parts, part)
+		} else {
+			prefix.OmitContent(breakpoints.marker(block))
 		}
 	}
 	if len(parts) == 0 {
@@ -344,4 +398,34 @@ func claudeSourceURL(source *dto.ClaudeMessageSource) string {
 		return data
 	}
 	return fmt.Sprintf("data:%s;base64,%s", source.MediaType, data)
+}
+
+// Claude 的 schema 没有名称，Responses 要求命名并显式开启严格约束。
+func claudeResponsesTextFormat(req dto.ClaudeRequest) (json.RawMessage, error) {
+	raw := req.OutputFormat
+	if len(req.OutputConfig) > 0 {
+		// FromClaude 负责校验配置。format 缺失或为 null 时沿用旧字段。
+		if current := kitutil.ObjectMember(req.OutputConfig, "format"); current != nil {
+			raw = current
+		}
+	}
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var format struct {
+		Type   string          `json:"type"`
+		Schema json.RawMessage `json:"schema"`
+	}
+	if err := kitutil.Unmarshal(raw, &format); err != nil {
+		return nil, fmt.Errorf("Claude output format: %w", err)
+	}
+	if format.Type != "json_schema" {
+		return nil, nil
+	}
+	if kitutil.GetJsonType(format.Schema) != "object" {
+		return nil, errors.New("Claude json_schema output requires a schema object")
+	}
+	return kitutil.Marshal(map[string]any{"format": map[string]any{
+		"type": format.Type, "name": "response", "strict": true, "schema": format.Schema,
+	}})
 }

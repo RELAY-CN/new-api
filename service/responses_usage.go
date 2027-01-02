@@ -308,7 +308,8 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		return
 	}
 	switch event.Type {
-	case "response.output_text.delta":
+	case "response.output_text.delta", "response.refusal.delta":
+		// 缓冲重建的回答包含拒答，统一替换才能避免与分片重复计量。
 		a.outputText.WriteString(event.Delta)
 	case "response.reasoning_summary_text.delta", "response.reasoning_text.delta":
 		if a.buffered != nil {
@@ -316,7 +317,7 @@ func (a *ResponsesUsageAccumulator) Observe(event *dto.ResponsesStreamResponse, 
 		} else {
 			a.outputText.WriteString(event.Delta)
 		}
-	case "response.function_call_arguments.delta", "response.refusal.delta":
+	case "response.function_call_arguments.delta":
 		if a.buffered != nil {
 			a.buffered.other.WriteString(event.Delta)
 		} else {

@@ -13,6 +13,7 @@ import (
 	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/match"
 	kitreasoning "github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -22,6 +23,8 @@ import (
 var negativeIndexRegexp = regexp.MustCompile(`\.(-\d+)`)
 
 const (
+	paramOverrideClaudeCacheKey        = "claude_prompt_cache_key"
+	paramOverrideClaudeDefaultKey      = "__claude_responses_default_key"
 	paramOverrideContextRequestHeaders = "request_headers"
 	paramOverrideContextHeaderOverride = "header_override"
 	paramOverrideContextAuditRecorder  = "__param_override_audit_recorder"
@@ -651,19 +654,21 @@ func checkConditions(doc *ojson.Doc, contextJSON string, conditions []ConditionO
 	if len(conditions) == 0 {
 		return true, nil // 没有条件，直接通过
 	}
-	results := make([]bool, len(conditions))
+	isAND := strings.ToUpper(logic) == "AND"
 	for i := range conditions {
 		result, err := checkSingleCondition(doc, contextJSON, &conditions[i])
 		if err != nil {
 			return false, err
 		}
-		results[i] = result
+		if isAND && !result {
+			return false, nil
+		}
+		if !isAND && result {
+			return true, nil
+		}
 	}
 
-	if strings.ToUpper(logic) == "AND" {
-		return lo.EveryBy(results, func(item bool) bool { return item }), nil
-	}
-	return lo.SomeBy(results, func(item bool) bool { return item }), nil
+	return isAND, nil
 }
 
 func checkSingleCondition(doc *ojson.Doc, contextJSON string, condition *ConditionOperation) (bool, error) {
@@ -1531,6 +1536,12 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 	}
 
 	switch kind {
+	case "context":
+		// Do not make arbitrary request context available to sync_fields.
+		if key != paramOverrideClaudeCacheKey {
+			return syncTarget{}, fmt.Errorf("unsupported sync_fields context source: %s", key)
+		}
+		return syncTarget{kind: kind, key: key}, nil
 	case "json", "body":
 		return syncTarget{
 			kind: "json",
@@ -1548,6 +1559,9 @@ func parseSyncTarget(spec string) (syncTarget, error) {
 
 func readSyncTargetValue(doc *ojson.Doc, context map[string]any, target syncTarget) (any, bool, error) {
 	switch target.kind {
+	case "context":
+		v, _ := context[target.key].(string)
+		return v, v != "", nil
 	case "json":
 		path := processNegativeIndex(doc, target.key)
 		value := doc.Get(path)
@@ -1594,6 +1608,10 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 		return err
 	}
 
+	if toTarget.kind == "context" || (fromTarget.kind == "context" && (toTarget.kind != "json" || toTarget.key != "prompt_cache_key")) {
+		return fmt.Errorf("the Claude cache key can only fill json:prompt_cache_key")
+	}
+
 	fromValue, fromExists, err := readSyncTargetValue(doc, context, fromTarget)
 	if err != nil {
 		return err
@@ -1602,12 +1620,16 @@ func syncFieldsBetweenTargets(doc *ojson.Doc, context map[string]any, fromSpec s
 	if err != nil {
 		return err
 	}
+	// 仅替换转换器自动派生的会话键，保留渠道已设置的出站值。
+	if fromTarget.kind == "context" && toExists && toValue == context[paramOverrideClaudeDefaultKey] {
+		toExists = false
+	}
 
 	// If one side exists and the other side is missing, sync the missing side.
 	if fromExists && !toExists {
 		return writeSyncTargetValue(doc, context, toTarget, fromValue)
 	}
-	if toExists && !fromExists {
+	if toExists && !fromExists && fromTarget.kind != "context" {
 		return writeSyncTargetValue(doc, context, fromTarget, toValue)
 	}
 	return nil
@@ -2212,7 +2234,20 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 		}
 	}
 
-	ctx[paramOverrideContextRequestHeaders] = buildRequestHeadersContext(info.RequestHeaders)
+	headers := buildRequestHeadersContext(info.RequestHeaders)
+	ctx[paramOverrideContextRequestHeaders] = headers
+	if req, ok := info.Request.(*dto.ClaudeRequest); ok && req != nil {
+		switch format := info.GetFinalRequestRelayFormat(); format {
+		case types.RelayFormatOpenAI, types.RelayFormatOpenAIResponses:
+			session, _ := headers["x-claude-code-session-id"].(string)
+			if key := claudePromptCacheKey(req, info.UserId, session); key != "" {
+				ctx[paramOverrideClaudeCacheKey] = key
+				if format == types.RelayFormatOpenAIResponses {
+					ctx[paramOverrideClaudeDefaultKey] = req.ResponsesPromptCacheKey()
+				}
+			}
+		}
+	}
 
 	headerOverrideSource := GetEffectiveHeaderOverride(info)
 	ctx[paramOverrideContextHeaderOverride] = sanitizeHeaderOverrideMap(headerOverrideSource)
@@ -2245,4 +2280,37 @@ func BuildParamOverrideContext(info *RelayInfo) map[string]any {
 
 	ctx["is_channel_test"] = info.IsChannelTest
 	return ctx
+}
+
+// claudePromptCacheKey supplies the read-only sync_fields source for Messages
+// converted to Chat or Responses. An explicit key is an opaque routing hint
+// chosen by the caller, just as on native Chat and Responses requests.
+// Only fallback identifiers are scoped to the gateway user and hashed.
+func claudePromptCacheKey(req *dto.ClaudeRequest, userID int, session string) string {
+	if req.PromptCacheKey != nil && strings.TrimSpace(*req.PromptCacheKey) != "" {
+		return *req.PromptCacheKey
+	}
+	kind, value := "session", session
+	if value == "" {
+		var meta dto.ClaudeMetadata
+		if len(req.Metadata) == 0 || common.Unmarshal(req.Metadata, &meta) != nil {
+			return ""
+		}
+		value = strings.TrimSpace(meta.UserId)
+		if strings.HasPrefix(value, "{") {
+			var nested struct {
+				Session string `json:"session_id"`
+			}
+			if common.UnmarshalJsonStr(value, &nested) != nil {
+				return ""
+			}
+			value = strings.TrimSpace(nested.Session)
+		} else {
+			kind = "user"
+		}
+	}
+	if value == "" {
+		return ""
+	}
+	return fmt.Sprintf("%x", common.Sha256Raw([]byte(fmt.Sprintf("claude:%d:%s:%s", userID, kind, value))))
 }

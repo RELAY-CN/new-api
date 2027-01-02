@@ -443,8 +443,9 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 		if pinned.Route.Type == jsplugin.RouteTypeSubmit && pinned.Route.UpstreamError == jsplugin.RouteUpstreamErrorStructured {
 			return nil, &dto.TaskError{
 				Code: "fail_to_fetch_task", StatusCode: resp.StatusCode,
-				Error:    fmt.Errorf("task submission returned HTTP %d", resp.StatusCode),
-				Upstream: structuredTaskUpstreamError(resp),
+				Error:         fmt.Errorf("task submission returned HTTP %d", resp.StatusCode),
+				UpstreamError: true,
+				Upstream:      structuredTaskUpstreamError(resp),
 			}
 		}
 		responseBody, _ := io.ReadAll(resp.Body)

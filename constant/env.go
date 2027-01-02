@@ -1,5 +1,8 @@
 package constant
 
+// DefaultStreamingTimeout 是普通上游流的默认空闲秒数。
+const DefaultStreamingTimeout = 300
+
 var StreamingTimeout int
 var DifyDebug bool
 var MaxFileDownloadMB int

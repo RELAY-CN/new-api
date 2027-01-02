@@ -401,20 +401,36 @@ func TestGapsFetchModelsPreviewOfAPluginChannel(t *testing.T) {
 
 	t.Run("the form's values reach the preview channel", func(t *testing.T) {
 		empty, proxy, headerOverride := "", " http://127.0.0.1:3128 ", `{"X-Preview":"on"}`
-		channel := &model.Channel{Type: constant.ChannelTypeTaskPlugin, Key: "sk", BaseURL: &empty}
-		require.NoError(t, applyTaskPluginModelPreview(channel, fetchModelsRequest{TaskPluginKey: "gaps-preview", Proxy: &proxy, HeaderOverride: &headerOverride}))
+		pluginKey := "gaps-preview"
+		channel, err := buildModelPreviewChannel(fetchModelsRequest{
+			Type:           constant.ChannelTypeTaskPlugin,
+			BaseURL:        &empty,
+			TaskPluginKey:  &pluginKey,
+			Proxy:          &proxy,
+			HeaderOverride: &headerOverride,
+		})
+		require.NoError(t, err)
 		assert.Equal(t, "http://vendor.invalid", channel.GetBaseURL())
 		assert.Equal(t, dto.ChannelSettings{TaskPluginKey: "gaps-preview", Proxy: "http://127.0.0.1:3128"}, channel.GetSetting())
 		require.NotNil(t, channel.HeaderOverride)
 		assert.Equal(t, headerOverride, *channel.HeaderOverride)
 
 		explicit := "https://explicit.example"
-		channel = &model.Channel{Type: constant.ChannelTypeTaskPlugin, Key: "sk", BaseURL: &explicit}
-		require.NoError(t, applyTaskPluginModelPreview(channel, fetchModelsRequest{TaskPluginKey: "gaps-preview"}))
+		channel, err = buildModelPreviewChannel(fetchModelsRequest{
+			Type:          constant.ChannelTypeTaskPlugin,
+			BaseURL:       &explicit,
+			TaskPluginKey: &pluginKey,
+		})
+		require.NoError(t, err)
 		assert.Equal(t, explicit, channel.GetBaseURL(), "a typed-in base URL wins")
 
 		badOverride := `["X-Preview"]`
-		require.ErrorContains(t, applyTaskPluginModelPreview(channel, fetchModelsRequest{TaskPluginKey: "gaps-preview", HeaderOverride: &badOverride}), "header_override must be a JSON object")
+		_, err = buildModelPreviewChannel(fetchModelsRequest{
+			Type:           constant.ChannelTypeTaskPlugin,
+			TaskPluginKey:  &pluginKey,
+			HeaderOverride: &badOverride,
+		})
+		require.ErrorContains(t, err, "header_override must be a JSON object")
 	})
 
 	t.Run("an unsaved channel fetches through the form's proxy", func(t *testing.T) {

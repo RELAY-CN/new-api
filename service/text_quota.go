@@ -510,24 +510,20 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		extraContent = append(extraContent, common.NewMessage("Audio input cost {{quota}}", map[string]any{"quota": logger.FormatQuota(common.QuotaFromDecimal(q))}))
 	}
 
-	var settlementFailure map[string]any
-	if err := SettleBilling(ctx, relayInfo, summary.Quota); err != nil {
-		logger.LogError(ctx, common.LogText("error settling billing: %s", err.Error()))
-		if relayInfo.SVGAuthor != nil {
-			settlementFailure = map[string]any{"attempted_quota": summary.Quota, "attempted_svg_quota": authorQuota, "error": err.Error()}
-			var rejected *fundingSettlementError
-			if errors.As(err, &rejected) {
-				summary.Quota = rejected.reserved
-				authorQuota = min(relayInfo.SVGAuthor.ReservedQuota, summary.Quota)
+	billable := summary.hasBillableUsage()
+	charged, settlementAdmin := settleUsageQuota(ctx, relayInfo, originUsage, summary.Quota, billable)
+	if author := relayInfo.SVGAuthor; author != nil {
+		if failure, ok := settlementAdmin["settlement_failure"].(map[string]any); ok {
+			failure["attempted_svg_quota"] = authorQuota
+			if failure["commit_unknown"] == false {
+				authorQuota = author.ReservedQuota
 			}
 		}
+		authorQuota = min(authorQuota, charged)
 	}
-	if !summary.hasBillableUsage() && authorQuota == 0 {
+	if !billable && charged == 0 {
 		extraContent = append(extraContent, common.NewMessage("Upstream returned no usage, so nothing was charged (possibly an upstream timeout)"))
 		logger.LogError(ctx, common.LogText("total tokens is 0, cannot consume quota, userId %d, channelId %d, tokenId %d, model %s， pre-consumed quota %d", relayInfo.UserId, relayInfo.ChannelId, relayInfo.TokenId, summary.ModelName, relayInfo.FinalPreConsumedQuota))
-	} else {
-		model.UpdateUserUsedQuotaAndRequestCount(relayInfo.UserId, summary.Quota)
-		model.UpdateChannelUsedQuota(relayInfo.ChannelId, summary.Quota)
 	}
 
 	logModel := summary.ModelName
@@ -554,9 +550,6 @@ func PostTextConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, us
 		other = GenerateTextOtherInfo(ctx, relayInfo, summary.ModelRatio, summary.GroupRatio, summary.CompletionRatio, summary.CacheTokens, summary.CacheRatio, summary.ModelPrice, relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio)
 	}
 	appendUsageBillingPathForLog(other, common.GetContextKeyBool(ctx, constant.ContextKeyLocalCountTokens), originUsage)
-	if settlementFailure != nil {
-		other.SetAdmin("settlement_failure", settlementFailure)
-	}
 	if author := relayInfo.SVGAuthor; author != nil {
 		other.SetPublic("svg_author", map[string]any{"billing_model": author.Pricing.OriginModelName, "usage": author.Usage, "quota": authorQuota})
 	}

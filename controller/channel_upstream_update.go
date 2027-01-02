@@ -336,20 +336,23 @@ func sanitizeAdvancedCustomRequestError(err error, key string, requestURL string
 	return errors.New(message)
 }
 
-func getFetchModelsResponseBody(method string, requestURL string, channel *model.Channel, headers http.Header) ([]byte, error) {
-	response, err := sendFetchModelsRequest(method, requestURL, channel, headers)
+func getFetchModelsResponseBody(requestURL string, channel *model.Channel, headers http.Header, maxBytes int64) ([]byte, error) {
+	response, err := sendFetchModelsRequest(http.MethodGet, requestURL, channel, headers)
 	if err != nil {
 		return nil, err
 	}
 	defer response.Body.Close()
-	return readFetchModelsResponse(response)
-}
-
-func readFetchModelsResponse(response *http.Response) ([]byte, error) {
 	if response.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("status code: %d", response.StatusCode)
 	}
-	return io.ReadAll(response.Body)
+	if maxBytes == 0 {
+		return io.ReadAll(response.Body)
+	}
+	body, err := io.ReadAll(io.LimitReader(response.Body, maxBytes+1))
+	if int64(len(body)) > maxBytes {
+		return nil, errors.New("model catalog exceeds the size limit")
+	}
+	return body, err
 }
 
 // sendFetchModelsRequest sends a model list request through the channel's
@@ -587,7 +590,10 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	if channel.Type == constant.ChannelTypeAnthropic {
+		return fetchAnthropicModelIDs(url, channel, headers, key)
+	}
+	body, err := getFetchModelsResponseBody(url, channel, headers, 0)
 	if err != nil {
 		return nil, sanitizeAdvancedCustomRequestError(err, key, url)
 	}
@@ -603,6 +609,59 @@ func fetchChannelUpstreamModelIDs(channel *model.Channel) ([]string, error) {
 		return item.ID
 	})
 	return normalizeModelNames(ids), nil
+}
+
+func fetchAnthropicModelIDs(requestURL string, channel *model.Channel, headers http.Header, key string) ([]string, error) {
+	const maxPages = 100
+	remaining := int64(16 << 20)
+	endpoint, err := url.Parse(requestURL)
+	if err != nil {
+		return nil, sanitizeFetchModelsError(err, key)
+	}
+	var modelIDs []string
+	seenCursors := make(map[string]struct{})
+	// 检测更新会用完整目录判断模型下架，续页失败时不能返回前几页的结果。
+	for range maxPages {
+		body, err := getFetchModelsResponseBody(endpoint.String(), channel, headers, remaining)
+		if err != nil {
+			return nil, sanitizeAdvancedCustomRequestError(err, key, endpoint.String())
+		}
+
+		var page struct {
+			Data []struct {
+				ID string `json:"id"`
+			} `json:"data"`
+			HasMore bool   `json:"has_more"`
+			LastID  string `json:"last_id"`
+		}
+		if err := common.Unmarshal(body, &page); err != nil {
+			return nil, err
+		}
+		if page.Data == nil {
+			return nil, errors.New("Anthropic model list is missing data")
+		}
+		for _, model := range page.Data {
+			modelIDs = append(modelIDs, model.ID)
+		}
+		if !page.HasMore {
+			return normalizeModelNames(modelIDs), nil
+		}
+		remaining -= int64(len(body))
+		if remaining <= 0 {
+			return nil, errors.New("model catalog exceeds the size limit")
+		}
+		if strings.TrimSpace(page.LastID) == "" {
+			return nil, errors.New("Anthropic model pagination is missing last_id")
+		}
+		if _, exists := seenCursors[page.LastID]; exists {
+			return nil, errors.New("Anthropic model pagination repeated last_id")
+		}
+		seenCursors[page.LastID] = struct{}{}
+		query := endpoint.Query()
+		query.Set("after_id", page.LastID)
+		endpoint.RawQuery = query.Encode()
+	}
+	return nil, fmt.Errorf("Anthropic model pagination exceeded %d pages", maxPages)
 }
 
 func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string) ([]string, error) {
@@ -633,7 +692,7 @@ func fetchAdvancedCustomUpstreamModelIDs(channel *model.Channel, baseURL string)
 		return nil, sanitizeFetchModelsError(err, key)
 	}
 
-	body, err := getFetchModelsResponseBody(http.MethodGet, url, channel, headers)
+	body, err := getFetchModelsResponseBody(url, channel, headers, 0)
 	if err != nil {
 		return nil, sanitizeFetchModelsError(err, key)
 	}

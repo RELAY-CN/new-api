@@ -1,6 +1,7 @@
 package service
 
 import (
+	"net/http"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -30,6 +31,9 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	}
 	if GetChannelConstraints(c).SuppressesRetry() {
 		return PolicyDecision{Action: "stop", Reason: "pinned_channel", Source: "channel_constraint"}
+	}
+	if RelayOutputStarted(c) {
+		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}
 	}
 	if types.IsChannelError(err) {
 		if retryTimes <= 0 && RequestPolicy(c).statusRetry != nil {
@@ -65,6 +69,25 @@ func DecideRelayRetry(c *gin.Context, err *types.NewAPIError, retryTimes int) Po
 	return PolicyDecision{Action: "stop", Reason: "status_not_retryable", Source: "global"}
 }
 
+// RelayOutputStarted 判断客户端是否已收到保活以外的输出，重试时需穿过插件包装的写入器。
+func RelayOutputStarted(c *gin.Context) bool {
+	if c == nil || c.Writer == nil || !c.Writer.Written() {
+		return false
+	}
+	var writer http.ResponseWriter = c.Writer
+	for writer != nil {
+		if stream, ok := writer.(interface{ OnlyKeepAliveWritten() bool }); ok {
+			return !stream.OnlyKeepAliveWritten()
+		}
+		unwrapper, ok := writer.(interface{ Unwrap() http.ResponseWriter })
+		if !ok {
+			break
+		}
+		writer = unwrapper.Unwrap()
+	}
+	return true
+}
+
 // DecideStatusRetry 命中时独占本次决策，耗尽后也不能回退到普通重试。
 func DecideStatusRetry(c *gin.Context, code int) (PolicyDecision, bool) {
 	state := RequestPolicy(c)
@@ -75,8 +98,7 @@ func DecideStatusRetry(c *gin.Context, code int) (PolicyDecision, bool) {
 	if !rule.Matches(code) {
 		return PolicyDecision{}, false
 	}
-	// 部分响应已送达客户端时，不可再从头重放。
-	if c != nil && c.Writer != nil && c.Writer.Written() {
+	if RelayOutputStarted(c) {
 		return PolicyDecision{Action: "stop", Reason: "non_retryable_error", Source: "system"}, true
 	}
 	// Attempts 包括首次请求，换组或错误码变化不会重置它。

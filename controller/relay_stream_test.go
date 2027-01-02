@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -12,10 +13,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
@@ -167,6 +170,51 @@ func TestRelayKeepAliveAcrossUpstreamRetries(t *testing.T) {
 	require.NoError(t, err)
 	require.Contains(t, string(body), "data: ok\n\n")
 	require.Equal(t, int32(2), attempts.Load())
+}
+
+func TestStatusRetryAfterStreamKeepAlive(t *testing.T) {
+	db, _ := newAuditTestDatabase(t, "sqlite", "")
+	require.NoError(t, db.AutoMigrate(&model.Option{}, &model.SystemTask{}))
+	previousDB, previousOptions := model.DB, common.OptionMap
+	options := model.CurrentRequestPolicy().Options
+	model.DB, common.OptionMap = db, maps.Clone(options)
+	t.Cleanup(func() {
+		defer func() { model.DB, common.OptionMap = previousDB, previousOptions }()
+		require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+			"StatusRetryEnabled": options["StatusRetryEnabled"],
+			"StatusRetryCodes":   options["StatusRetryCodes"],
+			"StatusRetryMax":     options["StatusRetryMax"],
+		}))
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(map[string]string{
+		"StatusRetryEnabled": "true", "StatusRetryCodes": "429", "StatusRetryMax": "2",
+	}))
+	synctest.Test(t, func(t *testing.T) {
+		recorder := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(recorder)
+		c.Request = httptest.NewRequest(http.MethodPost, "/stream", nil)
+		busy := types.NewOpenAIError(errors.New("busy"), types.ErrorCodeBadResponseStatusCode, http.StatusTooManyRequests)
+		state := service.RequestPolicy(c)
+		channel := &model.Channel{Id: 1}
+		state.BeginAttempt(channel, "default")
+		stop := helper.StartStreamKeepAlive(c, time.Second)
+		defer stop()
+		synctest.Wait()
+		time.Sleep(time.Second)
+		synctest.Wait()
+		require.Equal(t, ": PING\n\n", recorder.Body.String())
+		require.True(t, c.Writer.Written())
+		assert.Equal(t, "retry", service.DecideRelayRetry(c, busy, 0).Action)
+		stop()
+
+		// 非 Claude 请求会在每次上游请求返回时停止保活，下一次重新启动。
+		state.BeginAttempt(channel, "default")
+		stopNext := helper.StartStreamKeepAlive(c, time.Second)
+		defer stopNext()
+		assert.Equal(t, "retry", service.DecideRelayRetry(c, busy, 0).Action)
+		require.NoError(t, helper.StringData(c, "partial"))
+		assert.Equal(t, "non_retryable_error", service.DecideRelayRetry(c, busy, 0).Reason)
+	})
 }
 
 func TestRelayKeepAlivePreservesValidationErrors(t *testing.T) {

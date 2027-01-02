@@ -48,7 +48,8 @@ func responsesInputItems(raw []byte) ([]map[string]any, error) {
 		}, nil
 	case "array":
 		var items []map[string]any
-		if err := kitutil.Unmarshal(raw, &items); err != nil {
+		// 工具参数和结果也可能直接以对象传入，回放时保留原始数字精度。
+		if err := kitutil.UnmarshalUseNumber(raw, &items); err != nil {
 			return nil, fmt.Errorf("invalid input array: %w", err)
 		}
 		return items, nil
@@ -169,58 +170,40 @@ func ReasoningEffort(req *dto.OpenAIResponsesRequest) string {
 	return responsesReasoningEffort(req)
 }
 
-func responsesObjectValue(value any, fallbackKey string) map[string]any {
+func responsesObjectValue(value any, fallbackKey, arrayKey string) map[string]any {
 	switch typed := value.(type) {
 	case nil:
 		return map[string]any{}
 	case map[string]any:
 		return typed
 	case string:
-		var object map[string]any
-		if err := kitutil.Unmarshal([]byte(typed), &object); err == nil {
-			return object
-		}
-		var array []any
-		if err := kitutil.Unmarshal([]byte(typed), &array); err == nil {
-			return map[string]any{fallbackKey: array}
+		raw := kitutil.StringToByteSlice(typed)
+		switch kitutil.GetJsonType(raw) {
+		case "object", "null":
+			var object map[string]any
+			if err := kitutil.UnmarshalUseNumber(raw, &object); err == nil {
+				return object
+			}
+		case "array":
+			var array []any
+			if err := kitutil.UnmarshalUseNumber(raw, &array); err == nil {
+				return map[string]any{arrayKey: array}
+			}
 		}
 		return map[string]any{fallbackKey: typed}
 	case []any:
-		return map[string]any{fallbackKey: typed}
+		return map[string]any{arrayKey: typed}
 	default:
 		return map[string]any{fallbackKey: typed}
 	}
 }
 
 func ObjectValue(value any, fallbackKey string) map[string]any {
-	return responsesObjectValue(value, fallbackKey)
-}
-
-func responsesGeminiResponseMap(value any) map[string]any {
-	switch typed := value.(type) {
-	case nil:
-		return map[string]any{}
-	case map[string]any:
-		return typed
-	case string:
-		var object map[string]any
-		if err := kitutil.Unmarshal([]byte(typed), &object); err == nil {
-			return object
-		}
-		var array []any
-		if err := kitutil.Unmarshal([]byte(typed), &array); err == nil {
-			return map[string]any{"result": array}
-		}
-		return map[string]any{"content": typed}
-	case []any:
-		return map[string]any{"result": typed}
-	default:
-		return map[string]any{"content": typed}
-	}
+	return responsesObjectValue(value, fallbackKey, fallbackKey)
 }
 
 func GeminiResponseMap(value any) map[string]any {
-	return responsesGeminiResponseMap(value)
+	return responsesObjectValue(value, "content", "result")
 }
 
 func responsesParallelToolCalls(raw []byte) *bool {
@@ -252,9 +235,7 @@ func ContentPartToFileSource(part map[string]any) types.FileSource {
 		data, mimeType = responsesPartDataAndMime(part, "input_audio", "data", "url")
 		if mimeType == "" {
 			if payload, ok := part["input_audio"].(map[string]any); ok {
-				if format := strings.TrimSpace(kitutil.Interface2String(payload["format"])); format != "" {
-					mimeType = "audio/" + format
-				}
+				mimeType = dto.InputAudioMimeType(kitutil.Interface2String(payload["format"]))
 			}
 		}
 	case "input_video":

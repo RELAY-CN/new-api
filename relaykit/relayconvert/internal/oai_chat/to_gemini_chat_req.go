@@ -1,16 +1,18 @@
 package oaichat
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"math"
 	"strings"
 
-	"context"
-
+	"github.com/MoeForge/moego/base64"
+	"github.com/MoeForge/moego/regexp"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
 	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
@@ -209,21 +211,9 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 			} else if val, exists := toolCallIDs[message.ToolCallId]; exists {
 				name = val
 			}
-			var contentMap map[string]any
-			contentStr := message.StringContent()
-
-			if err := kitutil.Unmarshal([]byte(contentStr), &contentMap); err != nil {
-				var contentSlice []any
-				if err := kitutil.Unmarshal([]byte(contentStr), &contentSlice); err == nil {
-					contentMap = map[string]any{"result": contentSlice}
-				} else {
-					contentMap = map[string]any{"content": contentStr}
-				}
-			}
-
 			functionResp := &dto.GeminiFunctionResponse{
 				Name:     name,
-				Response: contentMap,
+				Response: oairesponses.GeminiResponseMap(message.StringContent()),
 			}
 			if message.ToolCallId != "" {
 				id, err := kitutil.Marshal(message.ToolCallId)
@@ -249,7 +239,7 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 			for _, call := range message.ParseToolCalls() {
 				args := map[string]any{}
 				if call.Function.Arguments != "" {
-					if kitutil.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
+					if kitutil.UnmarshalUseNumber([]byte(call.Function.Arguments), &args) != nil {
 						return nil, fmt.Errorf("invalid arguments for function %s, args: %s", call.Function.Name, call.Function.Arguments)
 					}
 				}
@@ -274,55 +264,10 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 				if part.Text == "" {
 					continue
 				}
-				text := part.Text
-				hasMarkdownImage := false
-				for {
-					startIdx := strings.Index(text, "![")
-					if startIdx == -1 {
-						break
-					}
-					bracketIdx := strings.Index(text[startIdx:], "](data:")
-					if bracketIdx == -1 {
-						break
-					}
-					bracketIdx += startIdx
-					closeIdx := strings.Index(text[bracketIdx+2:], ")")
-					if closeIdx == -1 {
-						break
-					}
-					closeIdx += bracketIdx + 2
-
-					hasMarkdownImage = true
-					if startIdx > 0 {
-						textBefore := text[:startIdx]
-						if textBefore != "" {
-							parts = append(parts, dto.GeminiPart{
-								Text: textBefore,
-							})
-						}
-					}
-
-					dataURL := text[bracketIdx+2 : closeIdx]
-					format, base64String, err := relaymedia.DecodeBase64FileData(dataURL)
-					if err != nil {
-						return nil, fmt.Errorf("decode markdown base64 image data failed: %s", err.Error())
-					}
-					imgPart := dto.GeminiPart{
-						InlineData: &dto.GeminiInlineData{
-							MimeType: format,
-							Data:     base64String,
-						},
-					}
-					if shouldAttachThoughtSignature {
-						sharedgemini.AttachThoughtSignatureBypass(opts, &imgPart)
-					}
-					parts = append(parts, imgPart)
-					text = text[closeIdx+1:]
-				}
-				if !hasMarkdownImage {
-					parts = append(parts, dto.GeminiPart{
-						Text: part.Text,
-					})
+				var err error
+				parts, err = appendGeminiMarkdownParts(parts, part.Text, opts, shouldAttachThoughtSignature)
+				if err != nil {
+					return nil, err
 				}
 			} else {
 				source := part.ToFileSource()
@@ -371,4 +316,99 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 	}
 
 	return &geminiRequest, nil
+}
+
+// 先跳过转义符和行内代码，再匹配同一行的图片标记。大段图片数据交给 base64 校验。
+var markdownImageToken = regexp.MustCompile(`\\[\\!\x60]|\x60+[^\x60\r\n]*\x60+|!\[(?:[^\[\]\\\r\n]|\\[^\r\n])*\]\(data:`)
+
+func geminiMarkdownImageURL(text string) string {
+	// 遇到下一个左括号就停止，避免缺少右括号的示例吞掉后续图片。
+	end := strings.IndexAny(text, "()\r\n")
+	if end < 0 || text[end] != ')' {
+		return ""
+	}
+	header, payload, _ := strings.Cut(text[:end], ",")
+	const tag = ";base64"
+	if payload == "" || len(header) <= len(tag) || !strings.EqualFold(header[len(header)-len(tag):], tag) {
+		return ""
+	}
+	mimeType, _, _ := strings.Cut(header[len("data:"):], ";")
+	mimeType = strings.ToLower(mimeType)
+	if !strings.HasPrefix(mimeType, "image/") || !sharedgemini.IsSupportedMimeType(mimeType) {
+		return ""
+	}
+	encoding := base64.StdEncoding
+	if len(payload)%4 != 0 {
+		encoding = base64.RawStdEncoding
+	}
+	if _, err := encoding.ValidateString(payload); err != nil {
+		return ""
+	}
+	return text[:end]
+}
+
+func appendGeminiMarkdownParts(parts []dto.GeminiPart, text string, opts *convmeta.Options, attachSignature bool) ([]dto.GeminiPart, error) {
+	if !strings.Contains(text, "](data:") {
+		return append(parts, dto.GeminiPart{Text: text}), nil
+	}
+
+	// 只在确认图片后推进正文起点，普通链接、代码示例和最后一张图后的文字都原样保留。
+	cursor, offset := 0, 0
+	var fence string
+	for line := range strings.Lines(text) {
+		start := offset
+		offset += len(line)
+		trimmed := strings.TrimSpace(line)
+		if fence != "" {
+			if strings.HasPrefix(trimmed, fence) && strings.Trim(trimmed, fence[:1]) == "" {
+				fence = ""
+			}
+			continue
+		}
+		if strings.HasPrefix(trimmed, "```") || strings.HasPrefix(trimmed, "~~~") {
+			fence = trimmed[:len(trimmed)-len(strings.TrimLeft(trimmed, trimmed[:1]))]
+			continue
+		}
+		if !strings.Contains(line, "](data:") {
+			continue
+		}
+		for scan := start; scan < offset; {
+			match := markdownImageToken.FindStringIndex(text[scan:offset])
+			if match == nil {
+				break
+			}
+			imageStart := scan + match[0]
+			scan += match[1]
+			if text[imageStart] != '!' {
+				continue
+			}
+			urlStart := scan - len("data:")
+			dataURL := geminiMarkdownImageURL(text[urlStart:offset])
+			if dataURL == "" {
+				continue
+			}
+			format, data, err := relaymedia.DecodeBase64FileData(dataURL)
+			if err != nil {
+				return nil, fmt.Errorf("decode markdown base64 image data failed: %w", err)
+			}
+			if cursor < imageStart {
+				parts = append(parts, dto.GeminiPart{Text: text[cursor:imageStart]})
+			}
+			format = strings.ToLower(format)
+			if format == "image/jpg" {
+				format = "image/jpeg"
+			}
+			image := dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: format, Data: data}}
+			if attachSignature {
+				sharedgemini.AttachThoughtSignatureBypass(opts, &image)
+			}
+			parts = append(parts, image)
+			scan = urlStart + len(dataURL) + 1
+			cursor = scan
+		}
+	}
+	if cursor < len(text) {
+		parts = append(parts, dto.GeminiPart{Text: text[cursor:]})
+	}
+	return parts, nil
 }

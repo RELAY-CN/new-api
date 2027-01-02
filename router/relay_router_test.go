@@ -81,6 +81,54 @@ func TestOpenAICompatibilityAliases(t *testing.T) {
 	assert.Empty(t, h.upstream.captured())
 }
 
+func TestOpenAICompatibilityToolNumbers(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	settings.AnthropicToOpenAIEnabled, settings.GeminiToOpenAIEnabled = true, true
+	settings.ChatCompletionsToResponsesPolicy.Enabled = false
+	const args = `{"values":[9007199254740993,-9007199254740993,0.1234567890123456789]}`
+	const claudeCall = `{"type":"tool_use","id":"call_1","name":"lookup","input":` + args + `}`
+	const geminiCall = `{"functionCall":{"id":"call_1","name":"lookup","args":` + args + `}}`
+	for _, tc := range []struct {
+		name, path, history, reply string
+		channel                    int
+	}{
+		{
+			name: "Claude", path: "/v1/messages", channel: constant.ChannelTypeAnthropic,
+			history: `{"model":"` + relayTestModel + `-cc","max_tokens":32,"messages":[
+				{"role":"user","content":"lookup"},{"role":"assistant","content":[` + claudeCall + `]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"{\"score\":0.1234567890123456789}"}]}]}`,
+			reply: `{"type":"message","role":"assistant","content":[` + claudeCall + `],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":20}}`,
+		},
+		{
+			name: "Gemini", path: "/v1beta/models/" + relayTestModel + "-gg:generateContent", channel: constant.ChannelTypeGemini,
+			history: `{"contents":[{"role":"user","parts":[{"text":"lookup"}]},{"role":"model","parts":[` + geminiCall + `]},
+				{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"lookup","response":{"score":0.1234567890123456789}}}]}]}`,
+			reply: `{"candidates":[{"content":{"role":"model","parts":[` + geminiCall + `]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":20,"totalTokenCount":30}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+			h.upstream.reset()
+			h.upstream.respond = respondWith(http.StatusOK, "application/json", chatReply)
+			result := h.post(t, tc.path, tc.history)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			requests := h.upstream.captured()
+			require.Len(t, requests, 1)
+			assert.Equal(t, args, ojson.Get(requests[0].Body, "messages.1.tool_calls.0.function.arguments").String())
+			assert.Equal(t, `{"score":0.1234567890123456789}`, ojson.Get(requests[0].Body, "messages.2.content").String())
+
+			h.install(t, h.newChannel(tc.channel, "test"))
+			h.upstream.respond = respondWith(http.StatusOK, "application/json", tc.reply)
+			result = h.post(t, "/v1/chat/completions", relayTestBody)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.Equal(t, args, ojson.Get(result.body, "choices.0.message.tool_calls.0.function.arguments").String())
+		})
+	}
+}
+
 func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 	h := newRelayHarness(t)
 	settings := model_setting.GetGlobalSettings()
@@ -137,11 +185,54 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 			assert.Equal(t, "456", requests[1].Header.Get("X-Client-Trace"))
 		})
 	}
-	h.upstream.reset()
-	result := h.post(t, geminiPath, `{"cachedContent":"cachedContents/1",`+gemini[1:])
-	assert.Equal(t, http.StatusBadRequest, result.status, result.body)
-	assert.Zero(t, result.quota)
-	assert.Empty(t, h.upstream.captured())
+	t.Run("Gemini tool media via Responses", func(t *testing.T) {
+		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+		h.upstream.reset()
+		const body = `{"tools":[{"functionDeclarations":[{"name":"read","parametersJsonSchema":{"type":"object"}}]}],
+			"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"]}},"contents":[
+			{"role":"user","parts":[{"text":"read"}]},
+			{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read"}}]},
+			{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read","response":{"ok":true},"parts":[
+				{"inlineData":{"mimeType":"application/pdf","data":"data:application/pdf;base64,JVBERi0xLjc"}}
+			]}}]}
+		]}`
+		result := h.post(t, geminiPath, body)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "/v1/responses", requests[0].URL)
+		input := ojson.Get(requests[0].Body, "input").Array()
+		require.NotEmpty(t, input)
+		assert.JSONEq(t, `[{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjc="}]`, input[len(input)-1].Get("content").Raw)
+
+		h.upstream.reset()
+		protoBody := strings.NewReplacer(
+			`"functionCall"`, `"function_call"`, `"functionResponse"`, `"function_response"`,
+			`"functionDeclarations"`, `"function_declarations"`, `"parametersJsonSchema"`, `"parameters_json_schema"`,
+			`"toolConfig"`, `"tool_config"`, `"functionCallingConfig"`, `"function_calling_config"`,
+			`"allowedFunctionNames"`, `"allowed_function_names"`,
+		).Replace(body)
+		result = h.post(t, geminiPath, protoBody)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		protoRequests := h.upstream.captured()
+		require.Len(t, protoRequests, 1)
+		assert.JSONEq(t, ojson.Get(requests[0].Body, "input").Raw, ojson.Get(protoRequests[0].Body, "input").Raw)
+		assert.JSONEq(t, `[{"type":"function","name":"read","parameters":{"type":"object"}}]`, ojson.Get(protoRequests[0].Body, "tools").Raw)
+		assert.JSONEq(t, `{"type":"function","name":"read"}`, ojson.Get(protoRequests[0].Body, "tool_choice").Raw)
+
+		h.upstream.reset()
+		result = h.post(t, geminiPath, strings.Replace(body, "JVBERi0xLjc", "a!b=", 1))
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	})
+	for _, field := range []string{"cachedContent", "cached_content"} {
+		h.upstream.reset()
+		result := h.post(t, geminiPath, `{"`+field+`":"cachedContents/1",`+gemini[1:])
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	}
 
 	settings.ChatCompletionsToResponsesPolicy.Enabled = false
 	ch := h.newChannel(constant.ChannelTypeCodex, `{"access_token":"test","account_id":"test"}`)
@@ -150,7 +241,7 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 	h.upstream.respond = respondWith(http.StatusOK, "text/event-stream",
 		`data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n"+
 			`data: {"type":"response.completed","response":`+reply+`}`+"\n\n")
-	result = h.post(t, "/v1/messages", claude)
+	result := h.post(t, "/v1/messages", claude)
 	require.Equal(t, http.StatusOK, result.status, result.body)
 	assert.Equal(t, "hi", ojson.Get(result.body, "content.0.text").String(), result.body)
 	assert.Positive(t, result.quota)

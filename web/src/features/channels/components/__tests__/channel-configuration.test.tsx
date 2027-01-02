@@ -2173,6 +2173,47 @@ test('ordinary edits keep the saved API key when the draft key is blank', async 
   expect((request as { key?: string } | undefined)?.key).toBeUndefined()
 })
 
+test('changing providers previews the new draft and switching back restores the saved channel', async () => {
+  const user = userEvent.setup()
+  render(<ConfigurationHarness currentRow={editingChannel} />)
+  await screen.findByDisplayValue('Existing channel')
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(screen.getByRole('option', { name: /^DeepSeek / }))
+  fireEvent.change(screen.getByLabelText('Base URL'), {
+    target: { value: 'https://draft.example' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  expect(await screen.findByText('API key is required')).toBeVisible()
+  expect(api.post).not.toHaveBeenCalled()
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: 'draft-key' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  await screen.findByRole('checkbox', { name: 'upstream-model' })
+  expect(api.post).toHaveBeenLastCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({
+      channel_id: undefined,
+      type: 43,
+      base_url: 'https://draft.example',
+      key: 'draft-key',
+    }),
+    expect.anything()
+  )
+
+  await user.click(screen.getByRole('button', { name: 'Change provider' }))
+  await user.click(screen.getByRole('option', { name: 'OpenAI Built-in #1' }))
+  fireEvent.change(screen.getByLabelText('API Key *'), {
+    target: { value: '' },
+  })
+  await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
+  expect(api.post).toHaveBeenLastCalledWith(
+    '/api/channel/fetch_models',
+    expect.objectContaining({ channel_id: 42, type: 1, key: undefined }),
+    expect.anything()
+  )
+})
+
 test('model configuration replaces the selected-count badge at the right of the model field header', async () => {
   render(<ConfigurationHarness currentRow={editingChannel} />)
   await screen.findByDisplayValue('Existing channel')
@@ -4001,6 +4042,9 @@ test('a login plugin picked while editing waits for the save before logging in',
   expect(
     screen.queryByRole('button', { name: 'Log in' })
   ).not.toBeInTheDocument()
+  expect(
+    screen.queryByRole('button', { name: 'Fetch from Upstream' })
+  ).not.toBeInTheDocument()
   expect(post).not.toHaveBeenCalled()
 })
 
@@ -4162,7 +4206,9 @@ test('a plugin channel edits the settings its plugin declares, shows its key for
   await user.clear(address)
   await user.type(address, 'https://eu-upload.example')
   await user.click(screen.getByRole('button', { name: 'Fetch from Upstream' }))
-  expect(await screen.findByRole('checkbox', { name: 'plugin-model' })).toBeVisible()
+  expect(
+    await screen.findByRole('checkbox', { name: 'plugin-model' })
+  ).toBeVisible()
   expect(post).toHaveBeenCalledWith(
     '/api/channel/fetch_models',
     expect.objectContaining({

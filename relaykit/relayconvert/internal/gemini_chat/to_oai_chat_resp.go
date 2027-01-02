@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/samber/lo"
 )
 
 func UsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTokens int) *dto.Usage {
@@ -22,7 +23,9 @@ func UsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTo
 	}
 
 	promptTokens := metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount
-	if promptTokens <= 0 && fallbackPromptTokens > 0 {
+	if derived, ok := metadata.DerivedPromptTokenCount(); ok {
+		promptTokens = derived
+	} else if promptTokens <= 0 && fallbackPromptTokens > 0 {
 		promptTokens = fallbackPromptTokens
 	}
 
@@ -116,6 +119,7 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 				lastWasText = text
 			}
 			var toolCalls []dto.ToolCallResponse
+			var thoughts []string
 			for index, part := range candidate.Content.Parts {
 				textParts[index].startByte = -1
 				if part.InlineData != nil {
@@ -135,12 +139,13 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 						content.WriteByte(')')
 					}
 				} else if part.FunctionCall != nil {
-					choice.FinishReason = types.FinishReasonToolCalls
 					if call := geminiResponseToolCall(&part); call != nil {
 						toolCalls = append(toolCalls, *call)
 					}
 				} else if part.Thought {
-					choice.Message.ReasoningContent = &part.Text
+					if part.Text != "" {
+						thoughts = append(thoughts, part.Text)
+					}
 				} else {
 					if part.ExecutableCode != nil {
 						writeSep(false)
@@ -164,10 +169,16 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			if len(toolCalls) > 0 {
 				choice.Message.SetToolCalls(toolCalls)
 			}
+			if len(thoughts) > 0 {
+				choice.Message.ReasoningContent = kitutil.GetPointer(strings.Join(thoughts, "\n"))
+			}
 			choice.Message.SetStringContent(content.String())
 		}
-		if candidate.FinishReason != nil {
-			switch *candidate.FinishReason {
+		reason := candidate.FinishReason
+		if len(choice.Message.ToolCalls) > 0 && (reason == nil || *reason == "" || *reason == "STOP") {
+			choice.FinishReason = types.FinishReasonToolCalls
+		} else if reason != nil {
+			switch *reason {
 			case "STOP":
 				choice.FinishReason = types.FinishReasonStop
 			case "MAX_TOKENS", "CONTINUATION":
@@ -177,10 +188,6 @@ func ResponseGeminiChat2OpenAI(id string, created int64, response *dto.GeminiCha
 			default:
 				choice.FinishReason = types.FinishReasonContentFilter
 			}
-		}
-		// 工具结束原因属于单个 candidate，且不能覆盖截断或安全拦截状态。
-		if len(choice.Message.ToolCalls) > 0 && (candidate.FinishReason == nil || *candidate.FinishReason == "" || *candidate.FinishReason == "STOP") {
-			choice.FinishReason = types.FinishReasonToolCalls
 		}
 		choice.Message.Annotations = groundingAnnotationsToChat(candidate.GroundingMetadata, textParts, choice.Message.StringContent())
 
@@ -226,7 +233,7 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 			appended++
 			lastWasText = text
 		}
-		isThought := false
+		var thoughts []string
 		if candidate.FinishReason != nil && *candidate.FinishReason != "" && *candidate.FinishReason != "FINISH_REASON_UNSPECIFIED" {
 			switch *candidate.FinishReason {
 			case "STOP":
@@ -257,9 +264,10 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 					choice.Delta.ToolCalls = append(choice.Delta.ToolCalls, *call)
 				}
 			} else if part.Thought {
-				isThought = true
-				writeSep(false)
-				content.WriteString(part.Text)
+				// 同帧的思考片段不能占用正文的引用偏移，也不能打断 JSON 分片。
+				if part.Text != "" {
+					thoughts = append(thoughts, part.Text)
+				}
 			} else {
 				if part.ExecutableCode != nil {
 					writeSep(false)
@@ -280,12 +288,11 @@ func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*d
 				}
 			}
 		}
+		if len(thoughts) > 0 {
+			choice.Delta.SetReasoningContent(strings.Join(thoughts, "\n"))
+		}
 		var emittedParts []renderedGeminiPart
-		if isThought {
-			if content.Len() > 0 {
-				choice.Delta.SetReasoningContent(content.String())
-			}
-		} else if content.Len() > 0 {
+		if content.Len() > 0 {
 			choice.Delta.SetContentString(content.String())
 			emittedParts = textParts
 		}
@@ -490,7 +497,9 @@ func (s *GeminiToChatStreamState) preparePartialFunctionCalls(response *dto.Gemi
 		parts := make([]dto.GeminiPart, 0, len(candidate.Content.Parts))
 		for _, part := range candidate.Content.Parts {
 			call := part.FunctionCall
-			if call == nil || (s.partialToolByCandidate[candidate.Index] == nil && call.WillContinue == nil && len(call.PartialArgs) == 0) {
+			pending := s.partialToolByCandidate[candidate.Index] != nil
+			// 显式 false 也能结束一次完整调用，只有分片或待拼接的调用才需要重建 args。
+			if call == nil || (!pending && len(call.PartialArgs) == 0 && !lo.FromPtr(call.WillContinue)) {
 				parts = append(parts, part)
 				continue
 			}
@@ -733,13 +742,17 @@ func (s *GeminiToChatStreamState) terminalChunk(model string, finishReason strin
 	}
 }
 
-func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
-	// Gemini can omit args on a no-argument call. Chat expects an object.
-	args := item.FunctionCall.Arguments
-	if args == nil {
-		args = map[string]any{}
+// Gemini 允许省略无参工具的 args，Chat 的响应和历史回放都要求 JSON 对象。
+func geminiFunctionArguments(call *dto.FunctionCall) (string, error) {
+	if call.Arguments == nil {
+		return "{}", nil
 	}
-	argsBytes, err := kitutil.Marshal(args)
+	raw, err := kitutil.Marshal(call.Arguments)
+	return string(raw), err
+}
+
+func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
+	arguments, err := geminiFunctionArguments(item.FunctionCall)
 	if err != nil {
 		return nil
 	}
@@ -751,7 +764,7 @@ func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
 		ID:   callID,
 		Type: "function",
 		Function: dto.FunctionResponse{
-			Arguments: string(argsBytes),
+			Arguments: arguments,
 			Name:      item.FunctionCall.FunctionName,
 		},
 	}

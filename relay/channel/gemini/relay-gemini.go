@@ -7,6 +7,7 @@ import (
 	"io"
 	"mime"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -375,10 +376,6 @@ func responseGeminiChat2OpenAI(c *gin.Context, response *dto.GeminiChatResponse)
 	return relayconvert.ResponseGeminiChat2OpenAI(helper.GetResponseID(c), common.GetTimestamp(), response)
 }
 
-func streamResponseGeminiChat2OpenAI(geminiResponse *dto.GeminiChatResponse) (*dto.ChatCompletionsStreamResponse, bool) {
-	return relayconvert.StreamResponseGeminiChat2OpenAI(geminiResponse)
-}
-
 func handleStream(c *gin.Context, info *relaycommon.RelayInfo, resp *dto.ChatCompletionsStreamResponse) error {
 	streamData, err := common.Marshal(resp)
 	if err != nil {
@@ -427,6 +424,8 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 		// 更新使用量统计
 		if metadata := geminiResponse.GetUsageMetadata(); dto.HasGeminiUsageMetadataTokens(metadata) {
 			accumulatedUsageMetadata = dto.MergeGeminiUsageMetadataNonZero(accumulatedUsageMetadata, metadata)
+			// 总量与输出可能分帧到达，协议转换和结算共用同一份累计快照。
+			geminiResponse.UsageMetadata = *accumulatedUsageMetadata
 			mappedUsage := buildUsageFromGeminiMetadata(accumulatedUsageMetadata, info.GetEstimatePromptTokens())
 			*usage = mappedUsage
 			hasBillableUsageMetadata = true
@@ -489,132 +488,116 @@ func isGeminiDownstreamStop(c *gin.Context, info *relaycommon.RelayInfo) bool {
 		info.StreamStatus.EndReason == relaycommon.StreamEndReasonClientGone
 }
 
+func sendGeminiChatStart(c *gin.Context, info *relaycommon.RelayInfo, chunk *dto.ChatCompletionsStreamResponse) error {
+	start := helper.GenerateStartEmptyResponse(chunk.Id, chunk.Created, chunk.Model, nil)
+	start.Usage = chunk.Usage
+	// 首帧只带工具标识，参数跟随后续增量。多候选的标识要留在各自的 choice 上。
+	if len(chunk.Choices) == 1 && chunk.IsToolCall() {
+		calls := slices.Clone(chunk.Choices[0].Delta.ToolCalls)
+		for i := range calls {
+			calls[i].Function.Arguments = ""
+		}
+		start.Choices[0].Index = chunk.Choices[0].Index
+		start.Choices[0].Delta.ToolCalls = calls
+		chunk.ClearToolCalls()
+	}
+	return handleStream(c, info, start)
+}
+
 func GeminiChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.Response) (*dto.Usage, *types.NewAPIError) {
 	id := helper.GetResponseID(c)
 	createAt := common.GetTimestamp()
-	finishReason := constant.FinishReasonStop
-	sawToolCall := false
-	finishEmitted := false
-	toolCallIndexByChoice := make(map[int]map[string]int)
-	nextToolCallIndexByChoice := make(map[int]int)
-
-	usage, err := geminiStreamHandler(c, info, resp, func(data string, geminiResponse *dto.GeminiChatResponse) bool {
-		response, isStop := streamResponseGeminiChat2OpenAI(geminiResponse)
-
-		response.Id = id
-		response.Created = createAt
-		response.Model = info.UpstreamModelName
-
-		hasUpstreamFinish := isStop
-		upstreamNonStopReason := ""
-		hasDelta := false
-		for choiceIdx := range response.Choices {
-			choice := &response.Choices[choiceIdx]
-			if choice.FinishReason != nil && *choice.FinishReason != "" {
-				hasUpstreamFinish = true
-				if upstreamNonStopReason == "" {
-					upstreamNonStopReason = *choice.FinishReason
-				}
-				choice.FinishReason = nil
-			}
-			choiceKey := choice.Index
-			if len(choice.Delta.ToolCalls) > 0 {
-				sawToolCall = true
-			}
-			for toolIdx := range choice.Delta.ToolCalls {
-				tool := &choice.Delta.ToolCalls[toolIdx]
-				if tool.ID == "" {
-					continue
-				}
-				m := toolCallIndexByChoice[choiceKey]
-				if m == nil {
-					m = make(map[string]int)
-					toolCallIndexByChoice[choiceKey] = m
-				}
-				if idx, ok := m[tool.ID]; ok {
-					tool.SetIndex(idx)
-					continue
-				}
-				idx := nextToolCallIndexByChoice[choiceKey]
-				nextToolCallIndexByChoice[choiceKey] = idx + 1
-				m[tool.ID] = idx
-				tool.SetIndex(idx)
-			}
-			if choice.Delta.GetContentString() != "" ||
-				choice.Delta.GetReasoningContent() != "" ||
-				len(choice.Delta.ToolCalls) > 0 ||
-				len(choice.Delta.Annotations) > 0 {
-				hasDelta = true
-			}
-		}
-
-		if upstreamNonStopReason != "" {
-			finishReason = upstreamNonStopReason
-		} else if sawToolCall && finishReason == constant.FinishReasonStop {
-			finishReason = constant.FinishReasonToolCalls
-		}
-
-		logger.LogDebug(c, "info.SendResponseCount = %d", info.SendResponseCount)
-		if info.SendResponseCount == 0 && (hasDelta || hasUpstreamFinish) {
-			// send first response
-			emptyResponse := helper.GenerateStartEmptyResponse(id, createAt, info.UpstreamModelName, nil)
-			// Claude message_start is emitted from this first OpenAI chunk.
-			// Carry upstream usage when the current Gemini frame provided it.
-			emptyResponse.Usage = response.Usage
-			if response.IsToolCall() {
-				if len(emptyResponse.Choices) > 0 && len(response.Choices) > 0 {
-					toolCalls := response.Choices[0].Delta.ToolCalls
-					copiedToolCalls := make([]dto.ToolCallResponse, len(toolCalls))
-					for idx := range toolCalls {
-						copiedToolCalls[idx] = toolCalls[idx]
-						copiedToolCalls[idx].Function.Arguments = ""
-					}
-					emptyResponse.Choices[0].Delta.ToolCalls = copiedToolCalls
-				}
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
-				response.ClearToolCalls()
-			} else {
-				err := handleStream(c, info, emptyResponse)
-				if err != nil {
-					logger.LogError(c, err.Error())
-				}
-			}
-		}
-
-		if hasDelta && !finishEmitted {
-			err := handleStream(c, info, response)
-			if err != nil {
-				logger.LogError(c, err.Error())
-			}
-		}
-		if hasUpstreamFinish && !finishEmitted {
-			if info.RelayFormat != types.RelayFormatClaude {
-				_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
-				finishEmitted = true
-			}
-		}
-		return true
+	// Chat 和 Claude 共用同一条有状态转换路径，跨帧的参数必须拼完才能交给客户端。
+	state, err := relayconvert.NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatOpenAI, relayconvert.ResponseStreamOptions{
+		ID: id, Created: createAt, Model: info.UpstreamModelName,
 	})
-
 	if err != nil {
-		return usage, err
+		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
 	}
 
-	if info.RelayFormat != types.RelayFormatClaude && info.SendResponseCount > 0 && !finishEmitted && !isGeminiDownstreamStop(c, info) {
-		_ = handleStream(c, info, helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason))
+	var terminal *dto.ChatCompletionsStreamResponse
+	sendResults := func(results []relayconvert.ResponseResult, hasUsage bool) error {
+		for _, result := range results {
+			chunk, ok := result.Value.(*dto.ChatCompletionsStreamResponse)
+			if !ok || chunk == nil {
+				return fmt.Errorf("expected Chat stream chunk, got %T", result.Value)
+			}
+			// 用量单独在结尾发送。首帧只携带上游实报的用量，避免把本地估算当作事实。
+			if len(chunk.Choices) == 0 {
+				continue
+			}
+			if !hasUsage {
+				chunk.Usage = nil
+			}
+			if chunk.IsFinished() {
+				terminal = chunk
+				continue
+			}
+			if info.SendResponseCount == 0 {
+				if err := sendGeminiChatStart(c, info, chunk); err != nil {
+					return err
+				}
+			}
+			if err := handleStream(c, info, chunk); err != nil {
+				return err
+			}
+		}
+		return nil
 	}
 
-	response := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
-	if info.RelayFormat == types.RelayFormatClaude && info.ClaudeConvertInfo != nil && !info.ClaudeConvertInfo.Done {
-		response = helper.GenerateStopResponse(id, createAt, info.UpstreamModelName, finishReason)
-		response.Usage = usage
+	var streamErr error
+	usage, apiErr := geminiStreamHandler(c, info, resp, func(_ string, chunk *dto.GeminiChatResponse) bool {
+		results, err := service.ConvertStreamResponseChunk(c, info, state, chunk)
+		if err == nil {
+			err = sendResults(results, dto.HasGeminiUsageMetadataTokens(chunk.GetUsageMetadata()))
+		}
+		streamErr = err
+		return err == nil
+	})
+	if isGeminiDownstreamStop(c, info) {
+		return usage, nil
 	}
-	handleErr := handleFinalStream(c, info, response)
-	if handleErr != nil {
-		common.SysLog(common.LogText("send final response failed: %s", handleErr.Error()))
+	if apiErr != nil && streamErr == nil {
+		return usage, apiErr
+	}
+	// 先检查残缺的函数调用，再发送终帧。没有任何上游输出时不补造成功响应。
+	if streamErr == nil {
+		results, err := service.FinalizeStreamResponse(c, info, state)
+		if err == nil && info.SendResponseCount > 0 {
+			err = sendResults(results, false)
+		}
+		streamErr = err
+	}
+	if streamErr != nil {
+		apiErr = types.NewOpenAIError(streamErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
+		if info.SendResponseCount == 0 {
+			return usage, apiErr
+		}
+		// 已经开始输出时，重试会把另一条消息拼进当前流。
+		common.SetContextKey(c, constant.ContextKeyResponseStreamStatus, info.StreamStatus)
+		helper.StreamErrorData(c, info.RelayFormat, apiErr)
+		return usage, nil
+	}
+
+	final := helper.GenerateFinalUsageResponse(id, createAt, info.UpstreamModelName, *usage)
+	if terminal != nil {
+		if info.SendResponseCount == 0 {
+			if err := sendGeminiChatStart(c, info, terminal); err != nil {
+				return usage, types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError)
+			}
+		}
+		if info.RelayFormat == types.RelayFormatClaude {
+			terminal.Usage = usage
+			final = terminal
+		} else {
+			terminal.Usage = nil
+			if err := handleStream(c, info, terminal); err != nil {
+				common.SysLog(common.LogText("send final response failed: %s", err.Error()))
+			}
+		}
+	}
+	if err := handleFinalStream(c, info, final); err != nil {
+		common.SysLog(common.LogText("send final response failed: %s", err.Error()))
 	}
 	return usage, nil
 }
@@ -685,7 +668,7 @@ func GeminiChatHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http.R
 		}
 		responseBody = claudeRespStr
 	case types.RelayFormatGemini:
-		break
+		return usage, writeGeminiNativeResponse(c, resp, responseBody, geminiResponse.GetUsageMetadata())
 	}
 
 	service.IOCopyBytesGracefully(c, resp, responseBody)
@@ -813,18 +796,19 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 		return nil, fmt.Errorf("failed to create HTTP client: %v", err)
 	}
 
+	const maxPages = 100
 	allModels := make([]string, 0)
+	seenTokens := make(map[string]struct{})
 	nextPageToken := ""
-	maxPages := 100 // Safety limit to prevent infinite loops
 
 	for range maxPages {
-		url := fmt.Sprintf("%s/v1beta/models", baseURL)
+		endpoint := baseURL + "/v1beta/models"
 		if nextPageToken != "" {
-			url = fmt.Sprintf("%s?pageToken=%s", url, nextPageToken)
+			endpoint += "?pageToken=" + url.QueryEscape(nextPageToken)
 		}
 
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-		request, err := http.NewRequestWithContext(ctx, "GET", url, nil)
+		request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 		if err != nil {
 			cancel()
 			return nil, fmt.Errorf("failed to create request: %v", err)
@@ -856,6 +840,9 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 		if err = common.Unmarshal(body, &modelsResponse); err != nil {
 			return nil, fmt.Errorf("failed to parse response: %v", err)
 		}
+		if modelsResponse.Models == nil {
+			return nil, errors.New("Gemini model page is missing models")
+		}
 
 		for _, model := range modelsResponse.Models {
 			modelNameValue, ok := model.Name.(string)
@@ -866,11 +853,16 @@ func FetchGeminiModels(baseURL, apiKey string, setting dto.ChannelSettings) ([]s
 			allModels = append(allModels, modelName)
 		}
 
+		// 更新检测依赖完整目录，游标循环或达到页数上限时不能返回局部结果。
 		nextPageToken = modelsResponse.NextPageToken
 		if nextPageToken == "" {
-			break
+			return allModels, nil
 		}
+		if _, seen := seenTokens[nextPageToken]; seen {
+			return nil, errors.New("Gemini model pagination repeated nextPageToken")
+		}
+		seenTokens[nextPageToken] = struct{}{}
 	}
 
-	return allModels, nil
+	return nil, fmt.Errorf("Gemini model pagination exceeded %d pages", maxPages)
 }

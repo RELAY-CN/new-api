@@ -480,15 +480,23 @@ func GetAndValidateGeminiRequest(c *gin.Context) (*dto.GeminiChatRequest, error)
 	if len(request.Contents) == 0 && len(request.Requests) == 0 {
 		return nil, errors.New("contents is required")
 	}
-	if ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
-		return nil, errors.New("maxOutputTokens is invalid")
+	if err := validateGeminiMaxOutputTokens(request); err != nil {
+		return nil, err
 	}
-
-	//if c.Query("alt") == "sse" {
-	//	relayInfo.IsStream = true
-	//}
-
 	return request, nil
+}
+
+// 批量请求中的每个生成配置也要在预扣和转发前应用相同的输出上限。
+func validateGeminiMaxOutputTokens(request *dto.GeminiChatRequest) error {
+	if ExceedsMaxTokensLimit(request.GenerationConfig.MaxOutputTokens) {
+		return errors.New("maxOutputTokens is invalid")
+	}
+	for i := range request.Requests {
+		if err := validateGeminiMaxOutputTokens(&request.Requests[i]); err != nil {
+			return fmt.Errorf("requests[%d]: %w", i, err)
+		}
+	}
+	return nil
 }
 
 func GetAndValidateGeminiEmbeddingRequest(c *gin.Context) (*dto.GeminiEmbeddingRequest, error) {

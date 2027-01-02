@@ -278,6 +278,9 @@ func TestStatusRetryTimingAndCancellation(t *testing.T) {
 		require.NoError(t, err)
 		upstream := types.NewOpenAIError(errors.New("busy"), types.ErrorCodeBadResponseStatusCode, 429)
 		assert.Equal(t, "stop", DecideRelayRetry(c, upstream, 3).Action)
+		RequestPolicy(c).statusRetry = nil
+		upstream.StatusCode = http.StatusBadGateway
+		assert.Equal(t, "stop", DecideRelayRetry(c, upstream, 3).Action, "ordinary retries must not replay delivered output")
 	})
 }
 

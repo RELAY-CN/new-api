@@ -261,7 +261,8 @@ func TestMultiKeyMetadata(t *testing.T) {
 	assert.Equal(t, 9, keys[1].Weight)
 }
 
-func TestMultiKeyEnableRestoresOnlyExhaustedChannels(t *testing.T) {
+func setupChannelManagementTest(t *testing.T) {
+	t.Helper()
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()
 	previousMaster, previousCache, previousRedis, previousSQLite := common.IsMasterNode, common.MemoryCacheEnabled, common.RedisEnabled, common.SQLitePath

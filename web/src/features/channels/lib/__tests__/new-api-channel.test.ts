@@ -187,6 +187,9 @@ describe.each([
 
 describe('OpenCode channel', () => {
   test('can be selected, discovers served models, and uses the OpenCode icon', () => {
+    expect(CHANNEL_TYPE_OPENCODE).toBe(66)
+    expect(CHANNEL_TYPE_OPENCODE).not.toBe(CHANNEL_TYPE_OPENAI_TO_ANTHROPIC)
+    expect(CHANNEL_TYPE_OPENCODE).not.toBe(CHANNEL_TYPE_ANTHROPIC_TO_OPENAI)
     expect(CHANNEL_TYPE_OPTIONS).toContainEqual({
       value: CHANNEL_TYPE_OPENCODE,
       label: 'OpenCode',

@@ -1,6 +1,8 @@
 package service
 
 import (
+	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"math"
@@ -555,6 +557,7 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 		usage                                     *dto.Usage
 		audio, stream, refund, insufficient, tool bool
 		realtime, reserveInsufficient             bool
+		transientFailure, persistentFailure       bool
 		wallet, outboundImages, retryReservation  int
 		groupRatio                                float64
 		want                                      int
@@ -733,7 +736,10 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 					} else {
 						PostTextConsumeQuota(ctx, info, tc.usage, nil)
 					}
-					if !tc.persistentFailure {
+					if tc.settlementFails {
+						// 资金回滚后只能按原始差额重试，不能把预扣额当成新的结算目标。
+						require.ErrorContains(t, info.Billing.Settle(tc.want), "cannot change quota")
+					} else if !tc.persistentFailure {
 						require.NoError(t, info.Billing.Settle(tc.want), "a repeated settlement must not charge again")
 					}
 					var log model.Log
@@ -753,6 +759,8 @@ func runFixedPriceAccountingCases(t *testing.T, db, logDB *gorm.DB) {
 							require.True(t, ok)
 							failure, ok := admin["settlement_failure"].(map[string]any)
 							require.True(t, ok)
+							assert.Equal(t, float64(tc.want), failure["pre_consumed_quota"])
+							assert.Equal(t, false, failure["commit_unknown"])
 							assert.Equal(t, float64(7000), failure["attempted_quota"])
 							assert.Equal(t, float64(2000), failure["attempted_svg_quota"])
 							assert.Contains(t, failure["error"], "funding write rejected")

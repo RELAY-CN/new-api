@@ -24,12 +24,14 @@ import (
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	"github.com/QuantumNous/new-api/pkg/wsmanager"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
+	"github.com/QuantumNous/new-api/relay/channel/codex"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relay/helper"
 	"github.com/QuantumNous/new-api/relay/requestplugin"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/MoeForge/moego/ojson"
 	"github.com/gin-gonic/gin"
@@ -38,6 +40,21 @@ import (
 
 const responsesWSEventTypeResponseCreate = "response.create"
 const responsesWSWriteTimeout = 30 * time.Second
+
+// responsesWSEventStartsOutput reports whether an upstream Responses
+// WebSocket event starts the response's output rather than only announcing
+// its lifecycle. The created/in-progress events arrive before prefill completes
+// and must not be recorded as TTFT-like first response time.
+func responsesWSEventStartsOutput(eventType string) bool {
+	switch eventType {
+	case "", "error",
+		"response.created", "response.in_progress",
+		"response.completed", "response.done", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		return false
+	default:
+		return true
+	}
+}
 
 // ResponsesWSRequestRunner executes the existing authentication and rate-limit
 // middleware around one complete request, without a second HTTP connection.
@@ -254,6 +271,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	modelName := create.Request.Model
 	started := time.Now()
 	var info *relaycommon.RelayInfo
+	var upstreamPayload []byte
 	billingPrepared := false
 	var ingressSteps []relaycommon.RequestPluginStep
 	var ingressRecord []relaycommon.RequestPluginRecord
@@ -372,8 +390,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 		if s.sse != nil {
 			return s.runSSE(c, state, info, create, channel)
 		}
-		var payload []byte
-		payload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
+		upstreamPayload, apiErr = buildResponsesWSCreatePayload(c, info, create.Request, create.Generate, create.StreamID)
 		if apiErr != nil {
 			recordResponsesWSPluginError(c, info, apiErr)
 			return apiErr
@@ -406,7 +423,7 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 			}
 		}
 		defer watchWebSocketTarget(c.Request.Context(), target)()
-		if err := s.writeTarget(websocket.TextMessage, payload); err != nil {
+		if err := s.writeTarget(websocket.TextMessage, upstreamPayload); err != nil {
 			state.closeCode = websocket.CloseInternalServerErr
 			return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
 		}
@@ -453,16 +470,15 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 	}
 
 	accumulator := service.NewResponsesUsageAccumulator(info)
+	var output helper.AgentResponseOutput
 	info.StreamStatus = relaycommon.NewStreamStatus()
 	info.StreamStatus.RequireTerminal()
 	common.SetContextKey(c, appconstant.ContextKeyResponseStreamStatus, info.StreamStatus)
-	timeout := time.Duration(appconstant.StreamingTimeout) * time.Second
-	if timeout <= 0 {
-		timeout = 300 * time.Second
-	}
+	timeout := helper.StreamIdleTimeout(c, info)
 	idle := time.NewTimer(timeout)
 	defer idle.Stop()
 	accepted := false
+	imageToolFallbackTried := false
 	var pendingControl []byte
 	var sentControl []byte
 	// cancelled is set once the response.cancel of a stop went upstream.
@@ -478,7 +494,6 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 				ConsumeResponsesQuota(c, info, accumulator.Finish())
 				return nil
 			}
-			info.SetFirstResponseTime()
 			var event struct {
 				dto.ResponsesStreamResponse
 				StreamID string `json:"stream_id"`
@@ -566,6 +581,21 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 					if rejected.StatusCode < 400 || rejected.StatusCode > 599 {
 						rejected.StatusCode = http.StatusBadRequest
 					}
+					if !imageToolFallbackTried && isResponsesImageGroupPermissionDenial(info, rejected) {
+						retryPayload, changed, fallbackErr := prepareResponsesWSImageToolFallback(c, info, upstreamPayload, create)
+						if fallbackErr != nil {
+							return fallbackErr
+						}
+						if changed {
+							if err := s.writeTarget(websocket.TextMessage, retryPayload); err != nil {
+								state.closeCode = websocket.CloseInternalServerErr
+								return types.NewError(err, types.ErrorCodeBadResponse, types.ErrOptionWithSkipRetry())
+							}
+							upstreamPayload = retryPayload
+							imageToolFallbackTried = true
+							continue
+						}
+					}
 					return rejected
 				}
 				if strings.HasPrefix(event.Type, "response.") {
@@ -578,7 +608,18 @@ func (s *responsesWSSession) runCall(c *gin.Context, state *responsesWSCallState
 						responseID = event.Response.ID
 					}
 				}
+				if info.IsFirstResponsePending() && responsesWSEventStartsOutput(event.Type) {
+					info.SetFirstResponseTime()
+				}
 				accumulator.Observe(&event.ResponsesStreamResponse, incoming.body)
+				if failure, err := output.CheckCompletion(c, info, accumulator, &event.ResponsesStreamResponse, incoming.body); err != nil {
+					info.StreamStatus.RecordError(err.Error())
+					state.closeCode = websocket.CloseInternalServerErr
+					ConsumeResponsesQuota(c, info, accumulator.Finish())
+					return nil
+				} else if failure != nil {
+					incoming.body = failure
+				}
 			}
 			if event.IsTerminal() {
 				if event.Response != nil {
@@ -835,6 +876,37 @@ func buildResponsesWSCreatePayload(c *gin.Context, info *relaycommon.RelayInfo, 
 		return nil, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 	}
 	return event, nil
+}
+
+func prepareResponsesWSImageToolFallback(c *gin.Context, info *relaycommon.RelayInfo, payload []byte, create responsesWSCreateRequest) ([]byte, bool, *types.NewAPIError) {
+	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+		return nil, false, nil
+	}
+	request := ojson.NewDoc(payload)
+	for _, key := range []string{"type", "event_id", "stream_id", "generate", "background", "stream", "stream_options"} {
+		if err := relaycommon.DeleteJSONMember(request, key); err != nil {
+			return nil, false, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+		}
+	}
+	requestBody := request.Bytes()
+	if !ojson.GetBytesNoCopy(requestBody, "@this").IsObject() {
+		return nil, false, nil
+	}
+	normalized, err := codex.WithoutOptionalImageTool(requestBody)
+	if err != nil {
+		return nil, false, newConvertRequestFailedError(c, info, err)
+	}
+	if bytes.Equal(requestBody, normalized) {
+		return nil, false, nil
+	}
+	if apiErr := requestplugin.Egress(c, info, normalized); apiErr != nil {
+		return nil, false, apiErr
+	}
+	retryPayload, err := buildResponsesWSCreateEvent(normalized, create.Generate, create.StreamID)
+	if err != nil {
+		return nil, false, types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
+	}
+	return retryPayload, true, nil
 }
 
 func (s *responsesWSSession) startTargetReader(target *websocket.Conn, upstreamURLs []string) {

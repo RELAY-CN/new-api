@@ -984,19 +984,32 @@ it('cancelling deletion from the rule menu leaves the rule in the draft', async 
   expect(api.patch).not.toHaveBeenCalled()
 })
 
-it('the empty state can fill templates without saving them to the server', async () => {
-  currentOptions['channel_affinity_setting.rules'] = '[]'
-  show()
-  const panel = await screen.findByRole('tabpanel', { name: 'Visual' })
-  expect(within(panel).getByText('No rules yet')).toBeVisible()
-  await userEvent.click(
-    within(panel).getByRole('button', { name: 'Fill Templates' })
-  )
-  expect(screen.getByRole('table')).toHaveTextContent('codex cli trace')
-  expect(screen.getByRole('table')).toHaveTextContent('claude cli trace')
-  expect(screen.queryByText('No rules yet')).not.toBeInTheDocument()
-  expect(api.patch).not.toHaveBeenCalled()
-})
+it.each([false, true])(
+  'fills CLI templates without saving them (existing rules: %s)',
+  async (hasExistingRules) => {
+    if (!hasExistingRules) {
+      currentOptions['channel_affinity_setting.rules'] = '[]'
+    }
+    show()
+    const region = hasExistingRules
+      ? screen
+      : within(await screen.findByRole('tabpanel', { name: 'Visual' }))
+    await userEvent.click(
+      await region.findByRole('button', { name: 'Fill Templates' })
+    )
+    if (hasExistingRules) {
+      const dialog = await screen.findByRole('alertdialog')
+      await userEvent.click(
+        within(dialog).getByRole('button', { name: 'Continue' })
+      )
+      expect(screen.getByRole('table')).toHaveTextContent('Session rule')
+    }
+    expect(screen.getByRole('table')).toHaveTextContent('codex cli session')
+    expect(screen.getByRole('table')).toHaveTextContent('claude cli session')
+    expect(screen.queryByText('No rules yet')).not.toBeInTheDocument()
+    expect(api.patch).not.toHaveBeenCalled()
+  }
+)
 
 it('long rule fields stay in a keyboard-scrollable table and reveal the full name on focus', async () => {
   const rule = JSON.parse(options['channel_affinity_setting.rules'])[0]

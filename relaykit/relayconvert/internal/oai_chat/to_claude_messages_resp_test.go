@@ -106,6 +106,66 @@ func TestResponseOpenAI2ClaudePreservesReasoningBeforeText(t *testing.T) {
 	assert.Equal(t, "final answer", resp.Content[1].GetText())
 }
 
+func TestResponseOpenAI2ClaudeRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name, message, finish, text, stop string
+	}{
+		{"no role", `{"content":null,"refusal":"declined"}`, "stop", "declined", "refusal"},
+		{"truncated", `{"role":"assistant","content":"","refusal":"part"}`, "length", "part", "max_tokens"},
+		{"empty", `{"content":"ok","refusal":""}`, "stop", "ok", "end_turn"},
+		{"empty message", `{"content":null,"refusal":""}`, "stop", "", "end_turn"},
+		{"array only", `{"content":[{"type":"refusal","refusal":"declined"}]}`, "stop", "declined", "refusal"},
+		{"filtered", `{"content":"partial","refusal":null}`, "content_filter", "partial", "refusal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			choice := dto.OpenAITextResponseChoice{FinishReason: tc.finish}
+			require.NoError(t, kitutil.UnmarshalJsonStr(tc.message, &choice.Message))
+			resp := ResponseOpenAI2Claude(&dto.OpenAITextResponse{Choices: []dto.OpenAITextResponseChoice{choice}}, nil)
+			require.Len(t, resp.Content, 1)
+			assert.Equal(t, "text", resp.Content[0].Type)
+			assert.Equal(t, tc.text, resp.Content[0].GetText())
+			assert.Equal(t, tc.stop, resp.StopReason)
+		})
+	}
+}
+
+func TestResponseOpenAI2ClaudeRefusalWithToolAndCitations(t *testing.T) {
+	var response dto.OpenAITextResponse
+	require.NoError(t, kitutil.UnmarshalJsonStr(`{"choices":[{"finish_reason":"tool_calls","message":{
+		"role":"assistant","reasoning_content":"thinking",
+		"content":[{"type":"text","text":"sou"},{"type":"text","text":"rce"},{"type":"refusal","refusal":"declined"}],
+		"refusal":"declined",
+		"annotations":[{"type":"url_citation","url":"https://example.org","start_index":0,"end_index":6}],
+		"tool_calls":[{"id":"a","function":{"name":"lookup","arguments":"{}"}}]
+	}}]}`, &response))
+	resp := ResponseOpenAI2Claude(&response, nil)
+	require.Len(t, resp.Content, 4)
+	assert.Equal(t, "thinking", resp.Content[0].Type)
+	assert.Equal(t, "source", resp.Content[1].GetText())
+	assert.JSONEq(t, `[{"type":"web_search_result_location","url":"https://example.org","cited_text":"source"}]`, string(resp.Content[1].Citations))
+	assert.Equal(t, "declined", resp.Content[2].GetText())
+	assert.Empty(t, resp.Content[2].Citations)
+	assert.Equal(t, "tool_use", resp.Content[3].Type)
+	assert.Equal(t, "refusal", resp.StopReason)
+}
+
+func TestResponseOpenAI2ClaudeRefusalAcrossChoices(t *testing.T) {
+	response := &dto.OpenAITextResponse{Choices: []dto.OpenAITextResponseChoice{
+		{FinishReason: "content_filter"},
+		{Message: dto.Message{Content: "answer"}, FinishReason: "stop"},
+	}}
+	resp := ResponseOpenAI2Claude(response, nil)
+	require.Len(t, resp.Content, 1)
+	assert.Equal(t, "answer", resp.Content[0].GetText())
+	assert.Equal(t, "refusal", resp.StopReason)
+
+	response.Choices[0] = dto.OpenAITextResponseChoice{Message: dto.Message{Refusal: ptr("part")}, FinishReason: "length"}
+	resp = ResponseOpenAI2Claude(response, nil)
+	require.Len(t, resp.Content, 2)
+	assert.Equal(t, "part", resp.Content[0].GetText())
+	assert.Equal(t, "max_tokens", resp.StopReason)
+}
+
 func TestBuildClaudeUsageFromOpenAICacheWriteUsage(t *testing.T) {
 	usage := buildClaudeUsageFromOpenAIUsage(&dto.Usage{
 		PromptTokens:     3619,
@@ -443,6 +503,92 @@ func claudeToolChunk(t *testing.T, info *convmeta.Values, data string) []*dto.Cl
 	return StreamResponseOpenAI2Claude(chunk, info)
 }
 
+func TestClaudeStreamRefusal(t *testing.T) {
+	info := &convmeta.Values{}
+	assert.Empty(t, claudeToolChunk(t, info, `{"delta":{"role":"assistant","refusal":null}}`))
+	first := claudeToolChunk(t, info, `{"delta":{"refusal":"I can't"}}`)
+	require.Len(t, first, 3)
+	assert.Equal(t, "message_start", first[0].Type)
+	assert.Equal(t, "text", first[1].ContentBlock.Type)
+	assert.Equal(t, "I can't", first[2].Delta.GetText())
+	assert.Empty(t, StreamResponseOpenAI2Claude(&dto.ChatCompletionsStreamResponse{Usage: &dto.Usage{PromptTokens: 7}}, info))
+	next := claudeToolChunk(t, info, `{"delta":{"refusal":" help"}}`)
+	require.Len(t, next, 1)
+	assert.Equal(t, 0, next[0].GetIndex())
+	assert.Equal(t, " help", next[0].Delta.GetText())
+	tail := FinalizeStreamResponseOpenAI2Claude(info)
+	require.Len(t, tail, 3)
+	assert.Equal(t, "content_block_stop", tail[0].Type)
+	assert.Equal(t, "refusal", *tail[1].Delta.StopReason)
+	assert.Equal(t, 7, tail[1].Usage.InputTokens)
+	assert.Equal(t, "message_stop", tail[2].Type)
+	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+}
+
+func TestClaudeStreamRefusalFinishReason(t *testing.T) {
+	for _, tc := range []struct{ name, frame, text, stop string }{
+		{"mixed", `{"delta":{"content":"Sorry, ","refusal":"declined"},"finish_reason":"stop"}`, "Sorry, declined", "refusal"},
+		{"empty", `{"delta":{"content":"ok","refusal":""},"finish_reason":"stop"}`, "ok", "end_turn"},
+		{"filtered", `{"delta":{"refusal":null},"finish_reason":"content_filter"}`, "", "refusal"},
+		{"truncated", `{"delta":{"reasoning_content":"think","refusal":"part"},"finish_reason":"length"}`, "part", "max_tokens"},
+		{"before tool", `{"delta":{"refusal":"declined","tool_calls":[{"id":"a","function":{"name":"read","arguments":"{}"}}]},"finish_reason":"tool_calls"}`, "declined", "refusal"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			events := claudeToolChunk(t, &convmeta.Values{}, tc.frame)
+			require.GreaterOrEqual(t, len(events), 3)
+			var text strings.Builder
+			for _, event := range events {
+				if event.Delta != nil && event.Delta.Type == "text_delta" {
+					text.WriteString(event.Delta.GetText())
+				}
+			}
+			assert.Equal(t, tc.text, text.String())
+			assert.Equal(t, tc.stop, *events[len(events)-2].Delta.StopReason)
+			assert.Equal(t, "message_stop", events[len(events)-1].Type)
+		})
+	}
+}
+
+func TestClaudeStreamRefusalDuringParallelTools(t *testing.T) {
+	info := &convmeta.Values{}
+	start := claudeToolChunk(t, info, `{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{}"}},{"index":1,"id":"b","function":{"name":"lookup","arguments":"{\"q\":"}}]}}`)
+	require.Len(t, start, 5)
+	assert.Empty(t, claudeToolChunk(t, info, `{"delta":{"refusal":"not "}}`))
+	end := claudeToolChunk(t, info, `{"delta":{"refusal":"allowed","tool_calls":[{"index":1,"function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}`)
+	require.Len(t, end, 8)
+	assert.Equal(t, 1, end[0].GetIndex())
+	assert.JSONEq(t, `{"q":1}`, *start[4].Delta.PartialJson+*end[0].Delta.PartialJson)
+	assert.Equal(t, "content_block_stop", end[1].Type)
+	assert.Equal(t, "content_block_stop", end[2].Type)
+	assert.Equal(t, "text", end[3].ContentBlock.Type)
+	assert.Equal(t, 2, end[3].GetIndex())
+	assert.Equal(t, "not allowed", end[4].Delta.GetText())
+	assert.Equal(t, "content_block_stop", end[5].Type)
+	assert.Equal(t, "refusal", *end[6].Delta.StopReason)
+	assert.Equal(t, "message_stop", end[7].Type)
+}
+
+func TestClaudeStreamRefusalToolErrors(t *testing.T) {
+	const start = `{"delta":{"tool_calls":[{"id":"a","function":{"name":"read","arguments":"{"}}]}}`
+	info := &convmeta.Values{}
+	claudeToolChunk(t, info, start)
+	end := claudeToolChunk(t, info, `{"delta":{"refusal":"declined"},"finish_reason":"stop"}`)
+	require.Len(t, end, 1)
+	assert.Equal(t, "error", end[0].Type)
+	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+
+	info = &convmeta.Values{}
+	claudeToolChunk(t, info, start)
+	chunk := &dto.ChatCompletionsStreamResponse{Choices: []dto.ChatCompletionsStreamResponseChoice{{
+		Delta: dto.ChatCompletionsStreamResponseChoiceDelta{Refusal: ptr(strings.Repeat("x", sharedopenai.MaxToolCallBufferBytes))},
+	}}}
+	assert.Empty(t, StreamResponseOpenAI2Claude(chunk, info))
+	overflow := claudeToolChunk(t, info, `{"delta":{"refusal":"x"}}`)
+	require.Len(t, overflow, 1)
+	assert.Equal(t, "error", overflow[0].Type)
+	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+}
+
 func TestClaudeStreamLifecycleIndependentOfHostCounter(t *testing.T) {
 	info := &convmeta.Values{}
 	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
@@ -566,6 +712,47 @@ func TestClaudeStreamingToolIdentity(t *testing.T) {
 	require.Len(t, ambiguous, 1)
 	assert.Equal(t, "error", ambiguous[0].Type)
 	assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+}
+
+func TestClaudeStreamingReusedToolIndex(t *testing.T) {
+	const first = `{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{\"file\":1}"}}]}}`
+	for _, tc := range []struct{ name, second, tail string }{
+		{"complete", `{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":"{\"file\":2}"}}]}}`, `{"delta":{},"finish_reason":"tool_calls"}`},
+		{"later arguments", `{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":""}}]}}`, `{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"file\":2}"}}]},"finish_reason":"tool_calls"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			info := &convmeta.Values{}
+			events := claudeToolChunk(t, info, first)
+			events = append(events, claudeToolChunk(t, info, tc.second)...)
+			events = append(events, claudeToolChunk(t, info, tc.tail)...)
+			require.Len(t, events, 9)
+			assert.Equal(t, "message_start", events[0].Type)
+			for i, id := range []string{"a", "b"} {
+				start, delta, stop := events[1+2*i], events[2+2*i], events[5+i]
+				require.Equal(t, "content_block_start", start.Type)
+				assert.Equal(t, id, start.ContentBlock.Id)
+				assert.Equal(t, i, start.GetIndex())
+				require.Equal(t, "content_block_delta", delta.Type)
+				assert.Equal(t, i, delta.GetIndex())
+				assert.JSONEq(t, []string{`{"file":1}`, `{"file":2}`}[i], *delta.Delta.PartialJson)
+				assert.Equal(t, "content_block_stop", stop.Type)
+				assert.Equal(t, i, stop.GetIndex())
+			}
+			assert.Equal(t, "tool_use", *events[7].Delta.StopReason)
+			assert.Equal(t, "message_stop", events[8].Type)
+		})
+	}
+	for _, tc := range []struct{ previous, next string }{
+		{`{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"read","arguments":"{"}}]}}`, `{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"read","arguments":"{}"}}]}}`},
+		{first, `{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"arguments":"{}"}}]}}`},
+	} {
+		info := &convmeta.Values{}
+		claudeToolChunk(t, info, tc.previous)
+		got := claudeToolChunk(t, info, tc.next)
+		require.Len(t, got, 1)
+		assert.Equal(t, "error", got[0].Type)
+		assert.Empty(t, FinalizeStreamResponseOpenAI2Claude(info))
+	}
 }
 
 func TestClaudeStreamingToolSnapshots(t *testing.T) {

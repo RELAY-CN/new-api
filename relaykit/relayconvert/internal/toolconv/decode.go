@@ -65,10 +65,11 @@ func extractOpenAIChatRequest(request any, allowFlatCustom bool) (any, Set, erro
 				Kind:      KindFunction,
 				Execution: ExecutionClient,
 				Function: &Function{
-					Name:        tool.Function.Name,
-					Description: tool.Function.Description,
-					Parameters:  tool.Function.Parameters,
-					Strict:      tool.Function.Strict,
+					Name:         tool.Function.Name,
+					Description:  tool.Function.Description,
+					Parameters:   tool.Function.Parameters,
+					Strict:       tool.Function.Strict,
+					CacheControl: tool.CacheControl,
 				},
 			})
 			continue
@@ -582,31 +583,41 @@ func decodeClaudeDefinition(raw json.RawMessage) (Definition, error) {
 	}, nil
 }
 
+// 只识别协议字段的别名，保留参数 Schema 的属性顺序、数字和用户自定义键名。
+func geminiToolField(fields map[string]json.RawMessage, names ...string) json.RawMessage {
+	for _, name := range names {
+		if value := fields[name]; rawJSONPresent(value) {
+			return value
+		}
+	}
+	return nil
+}
+
 func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
-	var tool map[string]any
+	var tool map[string]json.RawMessage
 	if err := kitutil.Unmarshal(raw, &tool); err != nil {
 		return nil, err
 	}
 	definitions := make([]Definition, 0)
-	if _, ok := tool["functionDeclarations"].([]any); ok {
-		var declarations struct {
-			FunctionDeclarations []json.RawMessage `json:"functionDeclarations"`
+	if declarationsRaw := geminiToolField(tool, "function_declarations", "functionDeclarations"); declarationsRaw != nil {
+		var declarations []json.RawMessage
+		if err := kitutil.Unmarshal(declarationsRaw, &declarations); err != nil {
+			return nil, fmt.Errorf("functionDeclarations: %w", err)
 		}
-		if err := kitutil.Unmarshal(raw, &declarations); err != nil {
-			return nil, err
-		}
-		for _, declaration := range declarations.FunctionDeclarations {
-			var function map[string]any
+		for _, declaration := range declarations {
+			var function map[string]json.RawMessage
 			if err := kitutil.Unmarshal(declaration, &function); err != nil || function == nil {
 				continue
 			}
-			parametersKey := "parameters"
-			parametersJSONSchema, hasParametersJSONSchema := function["parametersJsonSchema"]
-			if function["parameters"] != nil && hasParametersJSONSchema && parametersJSONSchema != nil {
-				return nil, fmt.Errorf("function %q declares both parameters and parametersJsonSchema", strings.TrimSpace(kitutil.Interface2String(function["name"])))
+			name := strings.TrimSpace(kitutil.JsonRawMessageToString(function["name"]))
+			parameters := geminiToolField(function, "parameters")
+			openAPI := parameters != nil
+			jsonSchema := geminiToolField(function, "parameters_json_schema", "parametersJsonSchema")
+			if openAPI && jsonSchema != nil {
+				return nil, fmt.Errorf("function %q declares both parameters and parametersJsonSchema", name)
 			}
-			if function["parameters"] == nil && hasParametersJSONSchema {
-				parametersKey = "parametersJsonSchema"
+			if !openAPI {
+				parameters = jsonSchema
 			}
 			functionRaw, err := rawJSON(map[string]any{"functionDeclarations": []json.RawMessage{declaration}})
 			if err != nil {
@@ -615,13 +626,13 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 			definitions = append(definitions, Definition{
 				Kind:      KindFunction,
 				Execution: ExecutionClient,
-				Name:      strings.TrimSpace(kitutil.Interface2String(function["name"])),
+				Name:      name,
 				Raw:       functionRaw,
 				Function: &Function{
-					Name:          strings.TrimSpace(kitutil.Interface2String(function["name"])),
-					Description:   kitutil.Interface2String(function["description"]),
-					Parameters:    kitutil.ObjectMember(declaration, parametersKey),
-					OpenAPISchema: function["parameters"] != nil,
+					Name:          name,
+					Description:   kitutil.JsonRawMessageToString(function["description"]),
+					Parameters:    parameters,
+					OpenAPISchema: openAPI,
 				},
 			})
 		}
@@ -630,7 +641,7 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 		var kind Kind
 		var nativeType string
 		switch key {
-		case "functionDeclarations":
+		case "functionDeclarations", "function_declarations":
 			continue
 		case "googleSearch":
 			kind, nativeType = KindWebSearch, "googleSearch"
@@ -653,7 +664,7 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 		default:
 			kind, nativeType = KindNative, key
 		}
-		keyRaw, err := rawJSON(map[string]any{key: tool[key]})
+		keyRaw, err := rawJSON(map[string]json.RawMessage{key: tool[key]})
 		if err != nil {
 			return nil, err
 		}
@@ -661,7 +672,7 @@ func decodeGeminiDefinitions(raw json.RawMessage) ([]Definition, error) {
 			Kind:       kind,
 			Execution:  ExecutionServer,
 			NativeType: nativeType,
-			Name:       strings.TrimSpace(kitutil.Interface2String(tool["name"])),
+			Name:       strings.TrimSpace(kitutil.JsonRawMessageToString(tool["name"])),
 			Raw:        keyRaw,
 		}
 		if kind == KindWebSearch {
@@ -1124,7 +1135,8 @@ func extractClaudeHostedHistory(messages []dto.ClaudeMessage) ([]dto.ClaudeMessa
 		historyStart := len(history)
 		for blockIndex, rawBlock := range blocks {
 			var block map[string]any
-			if err := kitutil.Unmarshal(rawBlock, &block); err != nil {
+			// 普通 tool_use 也会随过滤后的内容回放，不能在分离托管工具时舍入参数。
+			if err := kitutil.UnmarshalUseNumber(rawBlock, &block); err != nil {
 				return nil, nil, fmt.Errorf("messages[%d].content[%d]: %w", messageIndex, blockIndex, err)
 			}
 			blockType := strings.TrimSpace(kitutil.Interface2String(block["type"]))

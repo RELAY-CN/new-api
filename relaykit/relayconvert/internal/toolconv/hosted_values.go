@@ -80,7 +80,7 @@ func claudeMCPInputFromResponses(raw json.RawMessage) (any, error) {
 		return nil, fmt.Errorf("Responses MCP arguments must contain a JSON object")
 	}
 	var input map[string]any
-	if err := kitutil.Unmarshal([]byte(encoded), &input); err != nil {
+	if err := kitutil.UnmarshalUseNumber([]byte(encoded), &input); err != nil {
 		return nil, fmt.Errorf("decode Responses MCP arguments object: %w", err)
 	}
 	return input, nil

@@ -6,6 +6,7 @@ import (
 
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
+	"github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -226,6 +227,96 @@ func TestConvertResponseDirectAndMultiHopConverters(t *testing.T) {
 	assert.Equal(t, "lookup", geminiValue.Candidates[0].Content.Parts[1].FunctionCall.FunctionName)
 	assert.Equal(t, map[string]any{"q": "x"}, geminiValue.Candidates[0].Content.Parts[1].FunctionCall.Arguments)
 	assert.Equal(t, 11, toGemini.Usage.TotalTokens)
+}
+
+func TestConvertResponsePreservesToolInputNumbers(t *testing.T) {
+	const arguments = `{"ids":[9007199254740993,-9007199254740993,0.1234567890123456789]}`
+	encoded, err := kitutil.Marshal(arguments)
+	require.NoError(t, err)
+	response := &dto.OpenAIResponsesResponse{
+		Model: "gpt-test", Status: []byte(`"completed"`),
+		Output: []dto.ResponsesOutput{{
+			Type: "function_call", ID: "fc_1", CallId: "call_1", Name: "lookup",
+			Status: "completed", Arguments: encoded,
+		}},
+	}
+	for _, target := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini} {
+		t.Run(string(target), func(t *testing.T) {
+			result, err := ConvertResponse(t.Context(), nil, target, response)
+			require.NoError(t, err)
+			var input any
+			switch out := result.Value.(type) {
+			case *dto.ClaudeResponse:
+				require.Len(t, out.Content, 1)
+				input = out.Content[0].Input
+			case *dto.GeminiChatResponse:
+				require.Len(t, out.Candidates, 1)
+				parts := out.Candidates[0].Content.Parts
+				require.Len(t, parts, 1)
+				require.NotNil(t, parts[0].FunctionCall)
+				input = parts[0].FunctionCall.Arguments
+			}
+			raw, err := kitutil.Marshal(input)
+			require.NoError(t, err)
+			assert.Equal(t, arguments, string(raw))
+		})
+	}
+}
+
+func TestResponsesMCPPreservesToolInputNumbers(t *testing.T) {
+	const args = `{"values":[9007199254740993,0.1234567890123456789]}`
+	call := dto.ResponsesOutput{
+		Type: "mcp_call", ID: "mcp_1", ServerLabel: "catalog", Name: "lookup", Status: "completed",
+		Arguments: mustRawMessage(t, args), Output: mustRawMessage(t, "found"),
+	}
+	response := &dto.OpenAIResponsesResponse{
+		Model: "test", Status: []byte(`"completed"`), Output: []dto.ResponsesOutput{call},
+	}
+	result, err := ConvertResponse(t.Context(), nil, types.RelayFormatClaude, response)
+	require.NoError(t, err)
+	blocks := result.Value.(*dto.ClaudeResponse).Content
+	require.Len(t, blocks, 2)
+	assert.Equal(t, "mcp_tool_use", blocks[0].Type)
+	assert.Equal(t, call.ID, blocks[0].Id)
+	assert.Equal(t, args, string(mustRawMessage(t, blocks[0].Input)))
+	assert.Equal(t, "mcp_tool_result", blocks[1].Type)
+	assert.Equal(t, call.ID, blocks[1].ToolUseId)
+	assert.Equal(t, "found", blocks[1].Content)
+
+	response.Output = append(response.Output, dto.ResponsesOutput{
+		Type: "message", Role: "assistant", Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "answer"}},
+	})
+	result, err = ConvertResponse(t.Context(), nil, types.RelayFormatClaude, response)
+	require.NoError(t, err)
+	withText := result.Value.(*dto.ClaudeResponse).Content
+	require.Len(t, withText, 3)
+	assert.Equal(t, blocks, withText[:2])
+	assert.Equal(t, "answer", withText[2].GetText())
+
+	history, err := ConvertRequest(t.Context(), nil, types.RelayFormatClaude, &dto.OpenAIResponsesRequest{
+		Model: "test", MaxOutputTokens: kitutil.GetPointer(uint(256)),
+		Input: mustRawMessage(t, []any{map[string]any{"role": "user", "content": "lookup"}, call}),
+	})
+	require.NoError(t, err)
+	messages := history.Value.(*dto.ClaudeRequest).Messages
+	require.Len(t, messages, 2)
+	assert.Contains(t, string(mustRawMessage(t, messages[1].Content)), `"input":`+args)
+}
+
+func TestChatToGeminiStreamPreservesSplitToolNumbers(t *testing.T) {
+	state, err := NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatGemini, ResponseStreamOptions{})
+	require.NoError(t, err)
+	first := chatStreamChunk(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{\"ids\":[90071992547"}}]}}]}`)
+	last := chatStreamChunk(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"40993,0.1234567890123456789]}"}}]},"finish_reason":"tool_calls"}]}`)
+	results, err := ConvertStreamResponseChunk(t.Context(), nil, state, first)
+	require.NoError(t, err)
+	assert.Empty(t, results)
+	results, err = ConvertStreamResponseChunk(t.Context(), nil, state, last)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	wire, err := kitutil.Marshal(results[0].Value)
+	require.NoError(t, err)
+	assert.Contains(t, string(wire), `"args":{"ids":[9007199254740993,0.1234567890123456789]}`)
 }
 
 func TestConvertResponsePreservesInterleavedResponsesBlocksForClaude(t *testing.T) {
@@ -1020,4 +1111,103 @@ func TestConvertResponseToResponsesRestoresRecordedCustomTools(t *testing.T) {
 			}, toolEvents)
 		})
 	}
+}
+
+func TestGeminiStreamFunctionArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, last string
+	}{
+		{
+			name: "complete arguments with explicit final flag",
+			last: `{"functionCall":{"name":"read","id":"c1","args":{"path":"main.go","limit":0,"raw":false,"extra":null},"willContinue":false}}`,
+		},
+		{
+			name:  "partial arguments with original proto names",
+			first: `{"function_call":{"name":"read","id":"c1","partial_args":[{"json_path":"$.path","string_value":"main","will_continue":true}],"will_continue":true}}`,
+			last: `{"function_call":{"partial_args":[
+				{"json_path":"$.path","string_value":".go"},{"json_path":"$.limit","number_value":0},
+				{"json_path":"$.raw","bool_value":false},{"json_path":"$.extra","null_value":null}
+			],"will_continue":false}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatOpenAI, ResponseStreamOptions{})
+			require.NoError(t, err)
+			if tc.first != "" {
+				first := geminiStreamChunk(`{"candidates":[{"content":{"parts":[` + tc.first + `]}}]}`)
+				results, err := ConvertStreamResponseChunk(t.Context(), nil, state, first)
+				require.NoError(t, err)
+				assert.Empty(t, results)
+			}
+			last := geminiStreamChunk(`{"candidates":[{"content":{"parts":[` + tc.last + `]},"finishReason":"STOP"}]}`)
+			results, err := ConvertStreamResponseChunk(t.Context(), nil, state, last)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			choices := results[0].Value.(*dto.ChatCompletionsStreamResponse).Choices
+			require.Len(t, choices, 1)
+			require.Len(t, choices[0].Delta.ToolCalls, 1)
+			call := choices[0].Delta.ToolCalls[0]
+			assert.Equal(t, "c1", call.ID)
+			assert.Equal(t, "read", call.Function.Name)
+			assert.JSONEq(t, `{"path":"main.go","limit":0,"raw":false,"extra":null}`, call.Function.Arguments)
+			terminal := results[1].Value.(*dto.ChatCompletionsStreamResponse).Choices
+			require.Len(t, terminal, 1)
+			assert.Equal(t, &types.FinishReasonToolCalls, terminal[0].FinishReason)
+		})
+	}
+}
+
+func TestGeminiToolCallFinishReason(t *testing.T) {
+	for _, tc := range []struct {
+		reason, chat, messages, responses string
+	}{
+		{"MAX_TOKENS", "length", "max_tokens", `"incomplete"`},
+		{"STOP", "tool_calls", "tool_use", `"completed"`},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			response := &dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{{
+				FinishReason: &tc.reason,
+				Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{
+					{FunctionCall: &dto.FunctionCall{FunctionName: "lookup", Arguments: map[string]any{"q": "x"}}},
+				}},
+			}}}
+			info := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "gemini-test"}
+			chat, err := ConvertResponse(nil, info, types.RelayFormatOpenAI, response)
+			require.NoError(t, err)
+			choices := chat.Value.(*dto.OpenAITextResponse).Choices
+			require.Len(t, choices, 1)
+			assert.Equal(t, tc.chat, choices[0].FinishReason)
+			assert.Len(t, choices[0].Message.ParseToolCalls(), 1)
+
+			messages, err := ConvertResponse(nil, info, types.RelayFormatClaude, chat.Value)
+			require.NoError(t, err)
+			message := messages.Value.(*dto.ClaudeResponse)
+			assert.Equal(t, tc.messages, message.StopReason)
+			require.Len(t, message.Content, 1)
+			assert.Equal(t, "lookup", message.Content[0].Name)
+
+			responses, err := ConvertResponse(nil, info, types.RelayFormatOpenAIResponses, response)
+			require.NoError(t, err)
+			result := responses.Value.(*dto.OpenAIResponsesResponse)
+			assert.Equal(t, tc.responses, string(result.Status))
+			require.Len(t, result.Output, 1)
+			assert.Equal(t, "lookup", result.Output[0].Name)
+		})
+	}
+}
+
+func TestGeminiToolCallFinishReasonPerCandidate(t *testing.T) {
+	stop, safety, empty := "STOP", "SAFETY", ""
+	call := dto.GeminiChatContent{Parts: []dto.GeminiPart{{FunctionCall: &dto.FunctionCall{FunctionName: "lookup"}}}}
+	response := ResponseGeminiChat2OpenAI("test", 1, &dto.GeminiChatResponse{Candidates: []dto.GeminiChatCandidate{
+		{Content: call},
+		{Index: 1, FinishReason: &stop, Content: dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: "hello"}}}},
+		{Index: 2, FinishReason: &safety, Content: call},
+		{Index: 3, FinishReason: &empty, Content: call},
+	}})
+	require.Len(t, response.Choices, 4)
+	assert.Equal(t, "tool_calls", response.Choices[0].FinishReason)
+	assert.Equal(t, "stop", response.Choices[1].FinishReason)
+	assert.Equal(t, "content_filter", response.Choices[2].FinishReason)
+	assert.Equal(t, "tool_calls", response.Choices[3].FinishReason)
 }

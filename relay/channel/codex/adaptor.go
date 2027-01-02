@@ -130,6 +130,50 @@ func NormalizeAgentContext(body []byte) ([]byte, error) {
 	return rewriteAgentContext(body, true)
 }
 
+// WithoutOptionalImageTool 仅在分组拒绝生图时移除 Codex 随普通对话附带的工具目录。
+func WithoutOptionalImageTool(body []byte) ([]byte, error) {
+	root := ojson.GetBytesNoCopy(body, "@this")
+	choice := root.Get("tool_choice")
+	if choice.Exists() && choice.Str != "auto" && choice.Str != "none" {
+		return body, nil
+	}
+	tools := root.Get("tools")
+	if !tools.IsArray() || common.IsImageGenerationModel(root.Get("model").Str) {
+		return body, nil
+	}
+	indices := make([]int, 0, 1)
+	items := tools.Array()
+	for i, tool := range items {
+		switch tool.Get("type").Str {
+		case "image_generation":
+			return body, nil
+		case "namespace":
+			if tool.Get("name").Str == "image_gen" {
+				indices = append(indices, i)
+			}
+		}
+	}
+	if len(indices) == 0 || !ojson.ValidBytes(body) || !uniqueMembers(root, 0) {
+		return body, nil
+	}
+	// 按路径删除，避免重新编码长对话中的数值、工具参数和历史调用。
+	if len(items) > len(indices) {
+		for i := len(indices) - 1; i >= 0; i-- {
+			var err error
+			body, err = ojson.DeleteBytes(body, "tools."+strconv.Itoa(indices[i]))
+			if err != nil {
+				return nil, err
+			}
+		}
+		return body, nil
+	}
+	result, err := ojson.DeleteBytes(body, "tools")
+	if err != nil || !choice.Exists() {
+		return result, err
+	}
+	return ojson.DeleteBytes(result, "tool_choice")
+}
+
 func rewriteAgentContext(body []byte, gateway bool) ([]byte, error) {
 	input := ojson.GetBytesNoCopy(body, "input")
 	if !input.IsArray() {

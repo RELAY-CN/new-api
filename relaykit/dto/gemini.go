@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -23,13 +24,17 @@ type GeminiChatRequest struct {
 	ContinuationToken  json.RawMessage            `json:"continuationToken,omitempty"`
 }
 
-// UnmarshalJSON allows GeminiChatRequest to accept both snake_case and camelCase fields.
+// UnmarshalJSON 将 Gemini 请求的两种字段命名统一到同一份配置，供校验、估算和转发使用。
 func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	type Alias GeminiChatRequest
 	var aux struct {
 		Alias
-		SystemInstructionSnake *GeminiChatContent `json:"system_instruction,omitempty"`
-		ContinuationTokenSnake json.RawMessage    `json:"continuation_token,omitempty"`
+		GenerationConfigSnake  *GeminiChatGenerationConfig `json:"generation_config"`
+		SafetySettingsSnake    []GeminiChatSafetySettings  `json:"safety_settings"`
+		CachedContentSnake     string                      `json:"cached_content"`
+		ToolConfigSnake        *ToolConfig                 `json:"tool_config"`
+		SystemInstructionSnake *GeminiChatContent          `json:"system_instruction,omitempty"`
+		ContinuationTokenSnake json.RawMessage             `json:"continuation_token,omitempty"`
 	}
 
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
@@ -37,7 +42,14 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	}
 
 	*r = GeminiChatRequest(aux.Alias)
-
+	if aux.GenerationConfigSnake != nil {
+		r.GenerationConfig = *aux.GenerationConfigSnake
+	}
+	if aux.SafetySettingsSnake != nil {
+		r.SafetySettings = aux.SafetySettingsSnake
+	}
+	r.CachedContent = cmp.Or(aux.CachedContentSnake, r.CachedContent)
+	r.ToolConfig = cmp.Or(aux.ToolConfigSnake, r.ToolConfig)
 	if aux.SystemInstructionSnake != nil {
 		r.SystemInstructions = aux.SystemInstructionSnake
 	}
@@ -54,16 +66,71 @@ type ToolConfig struct {
 	IncludeServerSideToolInvocations *bool                  `json:"includeServerSideToolInvocations,omitempty"`
 }
 
+// UnmarshalJSON 兼容 Gemini 工具配置的原始 proto 字段名。
+func (c *ToolConfig) UnmarshalJSON(data []byte) error {
+	type fields ToolConfig
+	var aux struct {
+		fields
+		FunctionCallingConfigSnake            *FunctionCallingConfig `json:"function_calling_config"`
+		RetrievalConfigSnake                  *RetrievalConfig       `json:"retrieval_config"`
+		IncludeServerSideToolInvocationsSnake *bool                  `json:"include_server_side_tool_invocations"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = ToolConfig(aux.fields)
+	c.FunctionCallingConfig = cmp.Or(aux.FunctionCallingConfigSnake, c.FunctionCallingConfig)
+	c.RetrievalConfig = cmp.Or(aux.RetrievalConfigSnake, c.RetrievalConfig)
+	c.IncludeServerSideToolInvocations = cmp.Or(aux.IncludeServerSideToolInvocationsSnake, c.IncludeServerSideToolInvocations)
+	return nil
+}
+
 type FunctionCallingConfig struct {
 	Mode                        FunctionCallingConfigMode `json:"mode,omitempty"`
 	AllowedFunctionNames        []string                  `json:"allowedFunctionNames,omitempty"`
 	StreamFunctionCallArguments *bool                     `json:"streamFunctionCallArguments,omitempty"`
 }
+
+// UnmarshalJSON 兼容函数名列表和参数流开关的两种字段命名。
+func (c *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
+	type fields FunctionCallingConfig
+	var aux struct {
+		fields
+		AllowedFunctionNamesSnake        []string `json:"allowed_function_names"`
+		StreamFunctionCallArgumentsSnake *bool    `json:"stream_function_call_arguments"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = FunctionCallingConfig(aux.fields)
+	if aux.AllowedFunctionNamesSnake != nil {
+		c.AllowedFunctionNames = aux.AllowedFunctionNamesSnake
+	}
+	c.StreamFunctionCallArguments = cmp.Or(aux.StreamFunctionCallArgumentsSnake, c.StreamFunctionCallArguments)
+	return nil
+}
+
 type FunctionCallingConfigMode string
 
 type RetrievalConfig struct {
 	LatLng       *LatLng `json:"latLng,omitempty"`
 	LanguageCode string  `json:"languageCode,omitempty"`
+}
+
+// UnmarshalJSON 兼容检索工具定位和语言字段的原始 proto 名称。
+func (c *RetrievalConfig) UnmarshalJSON(data []byte) error {
+	type fields RetrievalConfig
+	var aux struct {
+		fields
+		LatLngSnake       *LatLng `json:"lat_lng"`
+		LanguageCodeSnake string  `json:"language_code"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.LatLng = cmp.Or(aux.LatLngSnake, aux.LatLng)
+	c.LanguageCode = cmp.Or(aux.LanguageCodeSnake, aux.LanguageCode)
+	return nil
 }
 
 type LatLng struct {
@@ -302,6 +369,25 @@ type FunctionCall struct {
 	WillContinue *bool              `json:"willContinue,omitempty"`
 }
 
+// UnmarshalJSON 兼容 Gemini 函数调用的两种字段命名，保留 args 中的原始数字。
+func (c *FunctionCall) UnmarshalJSON(data []byte) error {
+	type fields FunctionCall
+	var aux struct {
+		fields
+		PartialArgsSnake  []GeminiPartialArg `json:"partial_args"`
+		WillContinueSnake *bool              `json:"will_continue"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*c = FunctionCall(aux.fields)
+	if aux.PartialArgsSnake != nil {
+		c.PartialArgs = aux.PartialArgsSnake
+	}
+	c.WillContinue = cmp.Or(aux.WillContinueSnake, c.WillContinue)
+	return nil
+}
+
 type GeminiPartialArg struct {
 	JSONPath     string          `json:"jsonPath"`
 	NumberValue  *float64        `json:"numberValue,omitempty"`
@@ -311,6 +397,34 @@ type GeminiPartialArg struct {
 	WillContinue *bool           `json:"willContinue,omitempty"`
 }
 
+// UnmarshalJSON 兼容参数分片的原始 proto 字段名，保留显式零值和空值。
+func (p *GeminiPartialArg) UnmarshalJSON(data []byte) error {
+	type fields GeminiPartialArg
+	var aux struct {
+		fields
+		JSONPathSnake     string          `json:"json_path"`
+		NumberValueSnake  *float64        `json:"number_value"`
+		StringValueSnake  *string         `json:"string_value"`
+		BoolValueSnake    *bool           `json:"bool_value"`
+		NullValueSnake    json.RawMessage `json:"null_value"`
+		WillContinueSnake *bool           `json:"will_continue"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*p = GeminiPartialArg(aux.fields)
+	p.JSONPath = cmp.Or(aux.JSONPathSnake, p.JSONPath)
+	p.NumberValue = cmp.Or(aux.NumberValueSnake, p.NumberValue)
+	p.StringValue = cmp.Or(aux.StringValueSnake, p.StringValue)
+	p.BoolValue = cmp.Or(aux.BoolValueSnake, p.BoolValue)
+	p.WillContinue = cmp.Or(aux.WillContinueSnake, p.WillContinue)
+	// null_value 本身就是分片的值，不能按缺失字段处理。
+	if aux.NullValueSnake != nil {
+		p.NullValue = aux.NullValueSnake
+	}
+	return nil
+}
+
 type GeminiFunctionResponse struct {
 	Name         string          `json:"name"`
 	Response     map[string]any  `json:"response"`
@@ -318,6 +432,21 @@ type GeminiFunctionResponse struct {
 	Scheduling   json.RawMessage `json:"scheduling,omitempty"`
 	Parts        json.RawMessage `json:"parts,omitempty"`
 	ID           json.RawMessage `json:"id,omitempty"`
+}
+
+// UnmarshalJSON 兼容异步工具的延续标记，保留结构化结果中的原始数字。
+func (r *GeminiFunctionResponse) UnmarshalJSON(data []byte) error {
+	type fields GeminiFunctionResponse
+	var aux struct {
+		fields
+		WillContinueSnake json.RawMessage `json:"will_continue"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*r = GeminiFunctionResponse(aux.fields)
+	r.WillContinue = mergeRawJSON(r.WillContinue, aux.WillContinueSnake)
+	return nil
 }
 
 type GeminiPartExecutableCode struct {
@@ -375,14 +504,17 @@ type GeminiPart struct {
 	FileData            *GeminiFileData                `json:"fileData,omitempty"`
 	ExecutableCode      *GeminiPartExecutableCode      `json:"executableCode,omitempty"`
 	CodeExecutionResult *GeminiPartCodeExecutionResult `json:"codeExecutionResult,omitempty"`
+	// 带思考签名的显式空文本也需要原样回放，缺失和 null 仍省略。
+	explicitEmptyText bool
 }
 
-// UnmarshalJSON 接受媒体与服务器工具字段的 camelCase 和 snake_case 写法。
+// UnmarshalJSON 接受媒体、函数和服务器工具字段的 camelCase 和 snake_case 写法。
 func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	// Alias to avoid recursion during unmarshalling
 	type Alias GeminiPart
 	var aux struct {
 		Alias
+		Text                  *string           `json:"text"`
 		InlineDataSnake       *GeminiInlineData `json:"inline_data,omitempty"`
 		FileDataSnake         *GeminiFileData   `json:"file_data,omitempty"`
 		MediaProcessingSnake  json.RawMessage   `json:"media_processing,omitempty"`
@@ -391,6 +523,9 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 		ThoughtSignatureSnake json.RawMessage   `json:"thought_signature,omitempty"`
 		ToolCallSnake         json.RawMessage   `json:"tool_call,omitempty"`
 		ToolResponseSnake     json.RawMessage   `json:"tool_response,omitempty"`
+
+		FunctionCallSnake     *FunctionCall           `json:"function_call"`
+		FunctionResponseSnake *GeminiFunctionResponse `json:"function_response"`
 	}
 
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
@@ -399,8 +534,14 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 
 	// Assign fields from alias
 	*p = GeminiPart(aux.Alias)
+	if aux.Text != nil {
+		p.Text = *aux.Text
+		p.explicitEmptyText = p.Text == ""
+	}
 
 	// 非空 snake_case 优先；缺失或 null 不覆盖已有 camelCase 内容。
+	p.FunctionCall = cmp.Or(aux.FunctionCallSnake, p.FunctionCall)
+	p.FunctionResponse = cmp.Or(aux.FunctionResponseSnake, p.FunctionResponse)
 	if aux.InlineDataSnake != nil {
 		p.InlineData = aux.InlineDataSnake
 	}
@@ -423,6 +564,17 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	p.ToolResponse = mergeRawJSON(p.ToolResponse, aux.ToolResponseSnake)
 
 	return nil
+}
+
+func (p GeminiPart) MarshalJSON() ([]byte, error) {
+	type fields GeminiPart
+	if !p.explicitEmptyText {
+		return kitutil.Marshal(fields(p))
+	}
+	return kitutil.Marshal(struct {
+		fields
+		Text string `json:"text"`
+	}{fields(p), p.Text})
 }
 
 func mergeRawJSON(base, override json.RawMessage) json.RawMessage {
@@ -460,6 +612,23 @@ type GeminiChatTool struct {
 	FileSearch            json.RawMessage `json:"fileSearch,omitempty"`
 	ComputerUse           json.RawMessage `json:"computerUse,omitempty"`
 	Retrieval             json.RawMessage `json:"retrieval,omitempty"`
+}
+
+// UnmarshalJSON 让 GetTools 读取两种命名的函数声明，并保留参数中的数字约束。
+func (t *GeminiChatTool) UnmarshalJSON(data []byte) error {
+	type fields GeminiChatTool
+	var aux struct {
+		fields
+		FunctionDeclarationsSnake any `json:"function_declarations"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*t = GeminiChatTool(aux.fields)
+	if aux.FunctionDeclarationsSnake != nil {
+		t.FunctionDeclarations = aux.FunctionDeclarationsSnake
+	}
+	return nil
 }
 
 type GeminiChatGenerationConfig struct {

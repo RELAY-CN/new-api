@@ -971,12 +971,12 @@ export function ChannelMutateDrawer({
   // Credentials of a plugin with its own login come from that login, so a
   // credential panel replaces the key input.
   const pluginLogin = boundTaskPlugin?.login === true
-  // Login acts on the saved channel, so a plugin picked in this edit waits
-  // for the save.
-  const loginChannelId =
+  // 只有当前供应商与已保存配置一致时，登录和模型预览才能使用原渠道凭据。
+  const savedProviderChannelId =
     isEditing &&
     !form.formState.dirtyFields.type &&
-    !form.formState.dirtyFields.task_plugin_key
+    (currentType !== CHANNEL_TYPE_TASK_PLUGIN ||
+      !form.formState.dirtyFields.task_plugin_key)
       ? channelId
       : null
   const pluginConfigSchema =
@@ -1423,10 +1423,11 @@ export function ChannelMutateDrawer({
   // that logs in has no credential before the channel is saved.
   const modelFetchable =
     MODEL_FETCHABLE_TYPES.has(currentType) ||
-    (boundTaskPlugin?.provider === true && (isEditing || !pluginLogin))
+    (boundTaskPlugin?.provider === true &&
+      (!pluginLogin || savedProviderChannelId !== null))
   // 编辑表单里的空密钥表示未替换，预览应继续使用已保存凭据。
   const previewKey =
-    isEditing && !currentKey.trim() ? undefined : currentKey
+    pluginLogin || (isEditing && !currentKey.trim()) ? undefined : currentKey
   const previewMultiKey = !isEditing && multiKeyMode === 'multi_to_single'
   const pluginConfigPreview = useMemo(() => {
     if (currentType !== CHANNEL_TYPE_TASK_PLUGIN) {
@@ -1459,15 +1460,14 @@ export function ChannelMutateDrawer({
               ),
             }
           : {}),
-        channel_id: isEditing ? channelId || undefined : undefined,
+        channel_id: savedProviderChannelId ?? undefined,
         task_plugin_key:
           currentType === CHANNEL_TYPE_TASK_PLUGIN
             ? currentTaskPluginKey
             : undefined,
         http_protocol: currentHttpProtocol || 'auto',
         http2_connection_shards: formValues.http2_connection_shards ?? 1,
-        tls_insecure_skip_verify:
-          formValues.tls_insecure_skip_verify === true,
+        tls_insecure_skip_verify: formValues.tls_insecure_skip_verify === true,
         base_url: currentBaseUrl || '',
         advanced_custom: currentAdvancedCustom,
         header_override: currentHeaderOverride,
@@ -1480,8 +1480,7 @@ export function ChannelMutateDrawer({
       previewKey,
       previewMultiKey,
       keyRows,
-      isEditing,
-      channelId,
+      savedProviderChannelId,
       currentTaskPluginKey,
       currentHttpProtocol,
       formValues.http2_connection_shards,
@@ -1530,7 +1529,7 @@ export function ChannelMutateDrawer({
       return
     }
     if (
-      !isEditing &&
+      savedProviderChannelId === null &&
       type !== CHANNEL_TYPE_ADVANCED_CUSTOM &&
       !form.getValues('key')?.trim()
     ) {
@@ -1544,7 +1543,7 @@ export function ChannelMutateDrawer({
     }
     await fetchDiscoveredModels()
   }, [
-    isEditing,
+    savedProviderChannelId,
     canDiscoverModels,
     modelFetchable,
     form,
@@ -4848,13 +4847,15 @@ export function ChannelMutateDrawer({
 
               {pluginLogin ? (
                 <PluginCredentialPanel
-                  channelId={loginChannelId}
+                  channelId={savedProviderChannelId}
                   multiKey={isMultiKeyChannel}
                   disabled={!canEditSensitive}
                   onLogin={(keyIndex, add) => {
-                    if (loginChannelId === null || !boundTaskPlugin) return
+                    if (savedProviderChannelId === null || !boundTaskPlugin) {
+                      return
+                    }
                     setLoginRequest({
-                      channelId: loginChannelId,
+                      channelId: savedProviderChannelId,
                       keyIndex,
                       add,
                       plugin: boundTaskPlugin,

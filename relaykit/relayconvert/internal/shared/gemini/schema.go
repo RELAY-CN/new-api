@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"slices"
 	"strconv"
 	"strings"
@@ -87,6 +88,11 @@ func cleanGeminiFunctionParametersWithDepth(params interface{}, depth int) inter
 
 		normalizeGeminiSchemaTypeAndNullable(cleanedMap)
 		sanitizeGeminiEnum(cleanedMap)
+		// const 不能直接发给旧版 Gemini，字符串字面量可用单值枚举表示。
+		if literal, ok := v["const"].(string); ok && cleanedMap["enum"] == nil && (cleanedMap["type"] == nil || cleanedMap["type"] == "STRING") {
+			cleanedMap["type"] = "STRING"
+			cleanedMap["enum"] = []any{literal}
+		}
 
 		if props, ok := cleanedMap["properties"].(map[string]interface{}); ok && props != nil {
 			cleanedProps := make(map[string]interface{})
@@ -96,19 +102,20 @@ func cleanGeminiFunctionParametersWithDepth(params interface{}, depth int) inter
 			cleanedMap["properties"] = cleanedProps
 		}
 
-		if items, ok := cleanedMap["items"].(map[string]interface{}); ok && items != nil {
+		switch items := cleanedMap["items"].(type) {
+		case map[string]any:
 			cleanedMap["items"] = cleanGeminiFunctionParametersWithDepth(items, depth+1)
-		}
-		if itemsArray, ok := cleanedMap["items"].([]interface{}); ok && len(itemsArray) > 0 {
-			cleanedMap["items"] = cleanGeminiFunctionParametersWithDepth(itemsArray[0], depth+1)
+		case []any:
+			if len(items) == 0 {
+				// 旧版 Schema 要求 ARRAY 有元素类型，空元组没有首项可供推断。
+				cleanedMap["items"] = map[string]any{"type": "STRING"}
+			} else {
+				cleanedMap["items"] = cleanGeminiFunctionParametersWithDepth(items[0], depth+1)
+			}
 		}
 
-		if nested, ok := cleanedMap["anyOf"].([]interface{}); ok && nested != nil {
-			cleanedNested := make([]interface{}, len(nested))
-			for i, item := range nested {
-				cleanedNested[i] = cleanGeminiFunctionParametersWithDepth(item, depth+1)
-			}
-			cleanedMap["anyOf"] = cleanedNested
+		if variants, ok := cleanedMap["anyOf"].([]any); ok && len(variants) > 0 {
+			return cleanGeminiAnyOf(cleanedMap, variants, depth)
 		}
 
 		return cleanedMap
@@ -121,6 +128,52 @@ func cleanGeminiFunctionParametersWithDepth(params interface{}, depth int) inter
 	default:
 		return params
 	}
+}
+
+func cleanGeminiAnyOf(schema map[string]any, variants []any, depth int) map[string]any {
+	delete(schema, "anyOf")
+	cleaned := make([]any, 0, len(variants))
+	var literals []any
+	for _, item := range variants {
+		// 旧版 Gemini 用父节点的 nullable 表达 null，不能发送无类型的分支。
+		original, _ := item.(map[string]any)
+		if isNullOnlyType(original["type"]) {
+			schema["nullable"] = true
+			continue
+		}
+		branch := cleanGeminiFunctionParametersWithDepth(item, depth+1)
+		cleaned = append(cleaned, branch)
+		object, _ := branch.(map[string]any)
+		values, _ := object["enum"].([]any)
+		if len(object) == 2 && object["type"] == "STRING" && len(values) == 1 {
+			literals = append(literals, values[0])
+		}
+	}
+	if len(cleaned) == 0 {
+		return schema
+	}
+	if len(cleaned) == 1 && len(variants) > 1 {
+		if single, ok := cleaned[0].(map[string]any); ok {
+			maps.Copy(single, schema)
+			return single
+		}
+	}
+	// 只有全部分支都是单值枚举时才能折叠，保留带 pattern 等额外约束的分支。
+	if len(literals) == len(cleaned) && schema["enum"] == nil && (schema["type"] == nil || schema["type"] == "STRING") {
+		schema["type"] = "STRING"
+		schema["enum"] = literals
+		return schema
+	}
+	schema["anyOf"] = cleaned
+	return schema
+}
+
+func isNullOnlyType(raw any) bool {
+	if names, ok := raw.([]any); ok && len(names) == 1 {
+		raw = names[0]
+	}
+	name, _ := raw.(string)
+	return strings.EqualFold(strings.TrimSpace(name), "null")
 }
 
 func cleanGeminiFunctionParametersShallow(params interface{}) interface{} {
@@ -169,65 +222,46 @@ func sanitizeGeminiEnum(schema map[string]interface{}) {
 	}
 }
 
-func normalizeGeminiSchemaTypeAndNullable(schema map[string]interface{}) {
-	rawType, ok := schema["type"]
-	if !ok || rawType == nil {
-		return
+func normalizeGeminiSchemaTypeAndNullable(schema map[string]any) {
+	names, ok := schema["type"].([]any)
+	if !ok {
+		names = []any{schema["type"]}
 	}
-
-	normalize := func(t string) (string, bool) {
-		switch strings.ToLower(strings.TrimSpace(t)) {
+	var kind string
+	for _, item := range names {
+		name, _ := item.(string)
+		name = strings.ToLower(strings.TrimSpace(name))
+		if name == "null" {
+			schema["nullable"] = true
+		}
+		if kind != "" {
+			continue
+		}
+		switch name {
 		case "object":
-			return "OBJECT", false
+			kind = "OBJECT"
 		case "array":
-			return "ARRAY", false
+			kind = "ARRAY"
 		case "string":
-			return "STRING", false
+			kind = "STRING"
 		case "integer":
-			return "INTEGER", false
+			kind = "INTEGER"
 		case "number":
-			return "NUMBER", false
+			kind = "NUMBER"
 		case "boolean":
-			return "BOOLEAN", false
-		case "null":
-			return "", true
-		default:
-			return t, false
+			kind = "BOOLEAN"
 		}
 	}
-
-	switch typed := rawType.(type) {
-	case string:
-		normalized, isNull := normalize(typed)
-		if isNull {
-			schema["nullable"] = true
-			delete(schema, "type")
-			return
-		}
-		schema["type"] = normalized
-	case []interface{}:
-		nullable := false
-		var chosen string
-		for _, item := range typed {
-			if value, ok := item.(string); ok {
-				normalized, isNull := normalize(value)
-				if isNull {
-					nullable = true
-					continue
-				}
-				if chosen == "" {
-					chosen = normalized
-				}
-			}
-		}
-		if nullable {
-			schema["nullable"] = true
-		}
-		if chosen != "" {
-			schema["type"] = chosen
-		} else {
-			delete(schema, "type")
-		}
+	// Gemini 仅允许 ARRAY 携带 items，部分工具会省略 type 或使用 list 等别名。
+	switch {
+	case schema["items"] != nil:
+		schema["type"] = "ARRAY"
+	case kind != "":
+		schema["type"] = kind
+	case schema["properties"] != nil:
+		schema["type"] = "OBJECT"
+	default:
+		delete(schema, "type")
 	}
 }
 
@@ -300,7 +334,7 @@ func ApplyResponseSchema(ctx context.Context, config *dto.GeminiChatGenerationCo
 }
 
 // schemaMisfits lists what Gemini's typed Schema cannot hold of a JSON Schema
-// as written: keywords outside its fields, type arrays, non-string enum
+// as written: keywords outside its fields, null types, type arrays, non-string enum
 // values, tuple items, boolean schemas, and nesting deeper than
 // CleanFunctionParameters keeps. additionalProperties and $schema are not
 // misfits: agent tools and OpenAI strict schemas carry them on nearly every
@@ -340,6 +374,8 @@ func collectSchemaMisfits(schema any, depth int, found map[string]struct{}) {
 		case "type":
 			if _, isArray := item.([]any); isArray {
 				found["type arrays"] = struct{}{}
+			} else if isNullOnlyType(item) {
+				found["null type"] = struct{}{}
 			}
 		case "enum":
 			values, _ := item.([]any)

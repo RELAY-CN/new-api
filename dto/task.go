@@ -13,8 +13,9 @@ type TaskError struct {
 	StatusCode int    `json:"-"`
 	LocalError bool   `json:"-"`
 	// LocalError 控制重试，不能据此推断对外展示的错误来源。
-	UpstreamError bool  `json:"-"`
-	Error         error `json:"-"`
+	UpstreamError bool               `json:"-"`
+	Error         error              `json:"-"`
+	Upstream      *TaskUpstreamError `json:"-"`
 }
 
 type TaskData interface {

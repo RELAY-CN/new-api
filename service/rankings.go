@@ -199,7 +199,7 @@ func buildRankingsSnapshot(config rankingPeriodConfig, now time.Time) (*Rankings
 		}
 	}
 
-	meta := buildRankingModelMeta()
+	meta := buildRankingModelMeta(currentTotals, previousTotals)
 	totalTokens := sumRankingTokens(currentTotals)
 	previousRankByModel := rankingRankMap(previousTotals)
 	previousTokensByModel := rankingTokenMap(previousTotals)
@@ -234,14 +234,15 @@ func previousRankingTimeRange(config rankingPeriodConfig, currentStart int64) (i
 	return previousStart, previousEnd
 }
 
-func buildRankingModelMeta() map[string]rankingModelMeta {
-	vendorByID := make(map[int]model.PricingVendor)
-	for _, vendor := range model.GetVendors() {
+func buildRankingModelMeta(periods ...[]model.RankingQuotaTotal) map[string]rankingModelMeta {
+	catalog := model.GetPricingSnapshot()
+	vendorByID := make(map[int]model.PricingVendor, len(catalog.Vendors))
+	for _, vendor := range catalog.Vendors {
 		vendorByID[vendor.ID] = vendor
 	}
 
-	meta := make(map[string]rankingModelMeta)
-	for _, pricing := range model.GetPricing() {
+	meta := make(map[string]rankingModelMeta, len(catalog.Pricing))
+	for _, pricing := range catalog.Pricing {
 		item := rankingModelMeta{vendor: rankingUnknownVendor}
 		if vendor, ok := vendorByID[pricing.VendorID]; ok {
 			item.vendor = vendor.Name
@@ -250,6 +251,20 @@ func buildRankingModelMeta() map[string]rankingModelMeta {
 			item.vendor = pricing.OwnerBy
 		}
 		meta[pricing.ModelName] = item
+	}
+
+	// 两期共用同一套归属，避免上一期独有的模型被遗漏，导致供应商增长率失真。
+	var missing []string
+	for _, totals := range periods {
+		for _, row := range totals {
+			if _, exists := meta[row.ModelName]; !exists {
+				missing = append(missing, row.ModelName)
+				meta[row.ModelName] = rankingModelMeta{vendor: rankingUnknownVendor}
+			}
+		}
+	}
+	for name, vendor := range catalog.ResolveModelVendors(missing) {
+		meta[name] = rankingModelMeta{vendor: vendor.Name, vendorIcon: vendor.Icon}
 	}
 	return meta
 }

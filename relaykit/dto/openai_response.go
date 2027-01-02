@@ -33,9 +33,10 @@ type TextResponse struct {
 }
 
 type OpenAITextResponseChoice struct {
-	Index        int `json:"index"`
-	Message      `json:"message"`
-	FinishReason string `json:"finish_reason"`
+	Index          int `json:"index"`
+	Message        `json:"message"`
+	FinishReason   string          `json:"finish_reason"`
+	PromptLogprobs json.RawMessage `json:"prompt_logprobs,omitempty"`
 }
 
 type OpenAITextResponse struct {
@@ -44,8 +45,10 @@ type OpenAITextResponse struct {
 	Object  string                     `json:"object"`
 	Created any                        `json:"created"`
 	Choices []OpenAITextResponseChoice `json:"choices"`
-	Error   any                        `json:"error,omitempty"`
-	Usage   `json:"usage"`
+	// 部分 vLLM 兼容服务在顶层返回提示词概率，按上游位置保留。
+	PromptLogprobs json.RawMessage `json:"prompt_logprobs,omitempty"`
+	Error          any             `json:"error,omitempty"`
+	Usage          `json:"usage"`
 }
 
 // GetOpenAIError 从动态错误类型中提取OpenAIError结构
@@ -87,6 +90,7 @@ type ChatCompletionsStreamResponseChoice struct {
 }
 
 type ChatCompletionsStreamResponseChoiceDelta struct {
+	Refusal          *string            `json:"refusal,omitempty"`
 	Content          *string            `json:"content,omitempty"`
 	ReasoningContent *string            `json:"reasoning_content,omitempty"`
 	Reasoning        *string            `json:"reasoning,omitempty"`
@@ -632,6 +636,7 @@ func ResponsesArgumentsString(arguments json.RawMessage) string {
 type ResponsesOutputContent struct {
 	Type        string `json:"type"`
 	Text        string `json:"text"`
+	Refusal     string `json:"refusal,omitempty"`
 	Annotations []any  `json:"annotations"`
 }
 
@@ -668,6 +673,7 @@ type ResponsesStreamResponse struct {
 	Message         string                   `json:"message,omitempty"`
 	Param           string                   `json:"param,omitempty"`
 	Delta           string                   `json:"delta,omitempty"`
+	Refusal         string                   `json:"refusal,omitempty"`
 	Arguments       *string                  `json:"arguments,omitempty"`
 	Input           *string                  `json:"input,omitempty"`
 	Name            string                   `json:"name,omitempty"`

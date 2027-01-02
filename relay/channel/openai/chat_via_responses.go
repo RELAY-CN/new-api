@@ -390,7 +390,7 @@ func OaiResponsesToChatStreamHandler(c *gin.Context, info *relaycommon.RelayInfo
 		logger.LogError(c, common.LogText("responses stream failed after output was delivered, billing the delivered output: %s", streamErr.Error()))
 		streamErr = streamErr.ForClient()
 		streamErr.SetMessage(common.MessageWithRequestId(streamErr.Error(), c.GetString(common.RequestIdKey)))
-		helper.StreamErrorData(c, info.RelayFormat, streamErr)
+		helper.StreamErrorEvent(c, info.RelayFormat, streamErr)
 		return usage, nil
 	}
 

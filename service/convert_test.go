@@ -1,11 +1,16 @@
 package service
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -109,6 +114,74 @@ func TestStreamResponseConverterFacadesAcceptTypedNilRelayInfo(t *testing.T) {
 	require.NotNil(t, geminiResp)
 	require.Len(t, geminiResp.Candidates, 1)
 	assert.Zero(t, geminiResp.UsageMetadata.PromptTokenCount)
+}
+
+func TestRequestConverterFacadeInlinesGeminiImageWithDebugEnabled(t *testing.T) {
+	previousDebug := common.DebugEnabled
+	common.DebugEnabled = true
+	t.Cleanup(func() { common.DebugEnabled = previousDebug })
+
+	const pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAIAAABLbSncAAAAEklEQVR4nGP4z8CAFWEXHbQSACj/P8Fu7N9hAAAAAElFTkSuQmCC"
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	t.Cleanup(func() { CleanupFileSources(c) })
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+	request := &dto.GeneralOpenAIRequest{
+		Model: "gemini-test",
+		Messages: []dto.Message{
+			{Role: "user", Content: []any{
+				map[string]any{"type": "text", "text": "what color?"},
+				map[string]any{"type": "image_url", "image_url": map[string]any{"url": "data:image/png;base64," + pngBase64}},
+			}},
+		},
+	}
+
+	result, err := ConvertRequest(c, &relaycommon.RelayInfo{}, types.RelayFormatGemini, request)
+	require.NoError(t, err)
+
+	geminiRequest, ok := result.Value.(*dto.GeminiChatRequest)
+	require.True(t, ok)
+	require.Len(t, geminiRequest.Contents, 1)
+	parts := geminiRequest.Contents[0].Parts
+	require.Len(t, parts, 2)
+	require.NotNil(t, parts[1].InlineData)
+	assert.Equal(t, "image/png", parts[1].InlineData.MimeType)
+	assert.Equal(t, pngBase64, parts[1].InlineData.Data)
+
+	sources, exists := c.Get(string(constant.ContextKeyFileSourcesToCleanup))
+	require.True(t, exists, "image source should be registered on the gin context for request-end cleanup")
+	assert.Len(t, sources, 1)
+}
+
+func TestRequestConverterGeminiMarkdownImages(t *testing.T) {
+	const png = "![first](data:image/png;base64,iVBO)"
+	const prefix = "![web](https://example.org/logo.png) ![broken](data:image/png;base64, "
+	const examples = "arr![i]\n[link](data:text/plain,ok) ![sample](data:...) " +
+		"![svg](data:image/svg+xml;base64,PHN2Zz4=) ![bad](data:image/png;base64,YQ=A) " +
+		"\\" + png + " `" + png + "`\n```md\n" + png + "\n```\n"
+	request := &dto.GeneralOpenAIRequest{
+		Model: "gemini-test",
+		Messages: []dto.Message{
+			{Role: "user", Content: examples},
+			{Role: "assistant", Content: prefix + png + " between ![a `b`](data:IMAGE/JPG;BASE64,YQ==)\nDone."},
+			{Role: "user", Content: png + png},
+		},
+	}
+	result, err := ConvertRequest(nil, &relaycommon.RelayInfo{}, types.RelayFormatGemini, request)
+	require.NoError(t, err)
+	contents := result.Value.(*dto.GeminiChatRequest).Contents
+	require.Len(t, contents, 3)
+	assert.Equal(t, []dto.GeminiPart{{Text: examples}}, contents[0].Parts)
+	parts := contents[1].Parts
+	require.Len(t, parts, 5)
+	assert.Equal(t, prefix, parts[0].Text)
+	assert.Equal(t, &dto.GeminiInlineData{MimeType: "image/png", Data: "iVBO"}, parts[1].InlineData)
+	assert.Equal(t, " between ", parts[2].Text)
+	assert.Equal(t, &dto.GeminiInlineData{MimeType: "image/jpeg", Data: "YQ=="}, parts[3].InlineData)
+	assert.Equal(t, "\nDone.", parts[4].Text)
+	require.Len(t, contents[2].Parts, 2)
+	for _, image := range contents[2].Parts {
+		assert.Equal(t, parts[1].InlineData, image.InlineData)
+	}
 }
 
 func ptrValue[T any](value T) *T {

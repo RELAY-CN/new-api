@@ -1,6 +1,8 @@
 package dto
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -48,6 +50,12 @@ type ClaudeMediaMessage struct {
 	Input     any    `json:"input,omitempty"`
 	Content   any    `json:"content,omitempty"`
 	ToolUseId string `json:"tool_use_id,omitempty"`
+}
+
+// UnmarshalJSON 在解析上游响应和重新解析历史内容块时保留工具输入的数字精度。
+func (c *ClaudeMediaMessage) UnmarshalJSON(data []byte) error {
+	type fields ClaudeMediaMessage
+	return kitutil.UnmarshalUseNumber(data, (*fields)(c))
 }
 
 func (c *ClaudeMediaMessage) SetText(s string) {
@@ -188,10 +196,11 @@ func (c *ClaudeMessage) ParseContent() ([]ClaudeMediaMessage, error) {
 }
 
 type Tool struct {
-	Name        string          `json:"name"`
-	Description string          `json:"description,omitempty"`
-	InputSchema json.RawMessage `json:"input_schema"`
-	Strict      *bool           `json:"strict,omitempty"`
+	Name         string          `json:"name"`
+	Description  string          `json:"description,omitempty"`
+	InputSchema  json.RawMessage `json:"input_schema"`
+	Strict       *bool           `json:"strict,omitempty"`
+	CacheControl json.RawMessage `json:"cache_control,omitempty"`
 }
 
 type InputSchema struct {
@@ -251,6 +260,9 @@ type ClaudeRequest struct {
 	Thinking          *Thinking       `json:"thinking,omitempty"`
 	McpServers        json.RawMessage `json:"mcp_servers,omitempty"`
 	Metadata          json.RawMessage `json:"metadata,omitempty"`
+	// Input-only hint for an opt-in OpenAI conversion. Native Messages
+	// requests must never acquire this extension on re-encoding.
+	PromptCacheKey *string `json:"-"`
 	// vLLM Messages extension; forwarded verbatim when present.
 	ChatTemplateKwargs json.RawMessage `json:"chat_template_kwargs,omitempty"`
 	// Speed specifies the Claude inference speed mode.
@@ -261,6 +273,23 @@ type ClaudeRequest struct {
 	ServiceTier string `json:"service_tier,omitempty"`
 }
 
+// ResponsesPromptCacheKey 优先使用客户端指定的键，否则以会话元数据派生默认键。
+func (c *ClaudeRequest) ResponsesPromptCacheKey() string {
+	if c.PromptCacheKey != nil && strings.TrimSpace(*c.PromptCacheKey) != "" {
+		return *c.PromptCacheKey
+	}
+	var metadata ClaudeMetadata
+	if len(c.Metadata) == 0 || kitutil.Unmarshal(c.Metadata, &metadata) != nil {
+		return ""
+	}
+	userID := strings.TrimSpace(metadata.UserId)
+	if userID == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(userID))
+	return hex.EncodeToString(sum[:])
+}
+
 // UnmarshalJSON keeps client tools as raw JSON: Claude keeps schema property
 // order in strict tool input, and decoded maps would sort the properties. A
 // null tools value stays absent, as the former decoded value did.
@@ -268,12 +297,20 @@ func (c *ClaudeRequest) UnmarshalJSON(data []byte) error {
 	type requestFields ClaudeRequest
 	var fields struct {
 		requestFields
-		Tools json.RawMessage `json:"tools,omitempty"`
+		Tools          json.RawMessage `json:"tools,omitempty"`
+		PromptCacheKey json.RawMessage `json:"prompt_cache_key,omitempty"`
 	}
-	if err := kitutil.Unmarshal(data, &fields); err != nil {
+	// messages.content 先解码为 any，等到 ParseContent 再处理已经无法恢复原始数字。
+	if err := kitutil.UnmarshalUseNumber(data, &fields); err != nil {
 		return err
 	}
 	*c = ClaudeRequest(fields.requestFields)
+	if kitutil.GetJsonType(fields.PromptCacheKey) == "string" {
+		var key string
+		if err := kitutil.Unmarshal(fields.PromptCacheKey, &key); err == nil {
+			c.PromptCacheKey = &key
+		}
+	}
 	if len(fields.Tools) > 0 && kitutil.GetJsonType(fields.Tools) != "null" {
 		c.Tools = fields.Tools
 	}
@@ -336,17 +373,11 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 		}
 
 		content, _ := message.ParseContent()
-		for _, media := range content {
+		for i := range content {
+			media := &content[i]
 			switch media.Type {
 			case "text":
 				texts = append(texts, media.GetText())
-			case "image":
-				if source := media.ToFileSource(); source != nil {
-					fileMeta = append(fileMeta, &types.FileMeta{
-						FileType: types.FileTypeImage,
-						Source:   source,
-					})
-				}
 			case "tool_use":
 				if media.Name != "" {
 					texts = append(texts, media.Name)
@@ -355,15 +386,20 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 					b, _ := kitutil.Marshal(media.Input)
 					texts = append(texts, string(b))
 				}
-			case "tool_result":
-				// Count tool output as the text the model reads; JSON-encoding it
-				// would escape newlines and quotes and count image base64 as text.
-				if media.IsStringContent() {
-					texts = append(texts, media.GetStringContent())
-					break
+			case "image", "document", "tool_result":
+				// 工具结果与普通消息共用附件计数，纯文本文档按原文估算，避免按文件重复计入。
+				parts := content[i : i+1]
+				if media.Type == "tool_result" {
+					if media.IsStringContent() {
+						texts = append(texts, media.GetStringContent())
+						continue
+					}
+					parts = media.ParseMediaContent()
 				}
-				for _, part := range media.ParseMediaContent() {
-					if source := part.ToFileSource(); source != nil {
+				for _, part := range parts {
+					if part.Type == "document" && part.Source != nil && part.Source.Type == "text" {
+						texts = append(texts, kitutil.Interface2String(part.Source.Data))
+					} else if source := part.ToFileSource(); source != nil {
 						fileType := types.FileTypeFile
 						if part.Type == "image" {
 							fileType = types.FileTypeImage
@@ -371,7 +407,7 @@ func (c *ClaudeRequest) GetTokenCountMeta() *types.TokenCountMeta {
 						fileMeta = append(fileMeta, &types.FileMeta{FileType: fileType, Source: source})
 					} else if part.Type == "text" {
 						texts = append(texts, part.GetText())
-					} else {
+					} else if media.Type == "tool_result" {
 						b, _ := kitutil.Marshal(part)
 						texts = append(texts, string(b))
 					}

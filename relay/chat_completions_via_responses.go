@@ -168,6 +168,10 @@ func relayResponsesRequest(c *gin.Context, info *relaycommon.RelayInfo, adaptor 
 			}
 		}
 	}
+	jsonData, err = normalizeResponsesMessageTypes(info, jsonData)
+	if err != nil {
+		return nil, newConvertRequestFailedError(c, info, err)
+	}
 	if apiErr := requestplugin.Egress(c, info, jsonData); apiErr != nil {
 		return nil, apiErr
 	}

@@ -51,6 +51,7 @@ type ChannelAffinitySetting struct {
 // https://github.com/openai/codex/commit/ebdd8795e924a8149b616e46ca2ed7848c207a4b
 var codexCliPassThroughHeaders = []string{
 	"Originator",
+	"Version",
 	"Session_id",
 	"Thread_id",
 	"Session-Id",
@@ -71,6 +72,7 @@ var codexCliPassThroughHeaders = []string{
 }
 
 var claudeCliPassThroughHeaders = []string{
+	"X-Claude-Code-Session-Id",
 	"X-Stainless-Arch",
 	"X-Stainless-Lang",
 	"X-Stainless-Os",
@@ -100,20 +102,6 @@ func buildPassHeaderTemplate(headers []string) map[string]any {
 	}
 }
 
-func buildCodexPassHeaderTemplate() map[string]any {
-	requestHeaders := make([]string, 0, len(codexCliPassThroughHeaders))
-	requestHeaders = append(requestHeaders, codexCliPassThroughHeaders...)
-	return map[string]any{
-		"operations": []map[string]any{
-			{
-				"mode":        "pass_headers",
-				"value":       requestHeaders,
-				"keep_origin": true,
-			},
-		},
-	}
-}
-
 var channelAffinitySetting = ChannelAffinitySetting{
 	Enabled:               true,
 	SwitchOnSuccess:       true,
@@ -130,7 +118,7 @@ var channelAffinitySetting = ChannelAffinitySetting{
 			},
 			ValueRegex:            "",
 			TTLSeconds:            0,
-			ParamOverrideTemplate: buildCodexPassHeaderTemplate(),
+			ParamOverrideTemplate: buildPassHeaderTemplate(codexCliPassThroughHeaders),
 			SessionMode:           "inherit",
 			IncludeUsingGroup:     true,
 			IncludeRuleName:       true,
@@ -150,6 +138,40 @@ var channelAffinitySetting = ChannelAffinitySetting{
 			IncludeUsingGroup:     true,
 			IncludeRuleName:       true,
 			UserAgentInclude:      nil,
+		},
+		{
+			// 自定义模型名无法标识客户端，按协议入口、CLI UA 和会话键匹配。
+			Name:             "codex cli session",
+			ModelRegex:       []string{`^.+$`},
+			PathRegex:        []string{`^/v1/responses(/compact)?$`},
+			UserAgentInclude: []string{"codex_cli_rs/", "codex_exec/", "codex desktop/", "codex-tui/"},
+			KeySources: []ChannelAffinityKeySource{
+				{Type: "gjson", Path: "prompt_cache_key"},
+				{Type: "request_header", Key: "Thread-Id"},
+				{Type: "request_header", Key: "Thread_id"},
+				{Type: "gjson", Path: "client_metadata.thread_id"},
+				{Type: "request_header", Key: "Session-Id"},
+				{Type: "request_header", Key: "Session_id"},
+				{Type: "gjson", Path: "client_metadata.session_id"},
+			},
+			ParamOverrideTemplate: buildPassHeaderTemplate(codexCliPassThroughHeaders),
+			SessionMode:           "inherit",
+			IncludeUsingGroup:     true,
+			IncludeRuleName:       true,
+		},
+		{
+			Name:             "claude cli session",
+			ModelRegex:       []string{`^.+$`},
+			PathRegex:        []string{`^/v1/messages$`},
+			UserAgentInclude: []string{"claude-cli/"},
+			KeySources: []ChannelAffinityKeySource{
+				{Type: "gjson", Path: "metadata.user_id"},
+				{Type: "request_header", Key: "X-Claude-Code-Session-Id"},
+			},
+			ParamOverrideTemplate: buildPassHeaderTemplate(claudeCliPassThroughHeaders),
+			SessionMode:           "inherit",
+			IncludeUsingGroup:     true,
+			IncludeRuleName:       true,
 		},
 	},
 }

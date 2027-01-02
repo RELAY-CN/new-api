@@ -92,15 +92,6 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 	}
 
-	if info.OpenAICompatibility && useResponsesForMessages(info) {
-		usage, apiErr := textRequestViaResponses(c, info, adaptor, request)
-		if apiErr != nil {
-			return apiErr
-		}
-		service.PostTextConsumeQuota(c, info, usage, nil)
-		return nil
-	}
-
 	var requestBody io.Reader
 	if !info.OpenAICompatibility && (model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled) {
 		storage, err := common.GetBodyStorage(c)
@@ -112,12 +103,18 @@ func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		}
 		requestBody = common.NewReplayableBodyReader(storage)
 	} else {
-		// Token counting normalizes its own file cache, not the request. Only
-		// change this attempt's copy so a later pass-through retry stays intact.
+		// 所有转换路径共用本次请求副本上的媒体校验，重试透传时仍能读取原始请求。
 		if err := normalizeGeminiInlineData(request); err != nil {
 			return newConvertRequestFailedError(c, info, err)
 		}
-		// 使用 ConvertGeminiRequest 转换请求格式
+		if info.OpenAICompatibility && useResponsesForMessages(info) {
+			usage, apiErr := textRequestViaResponses(c, info, adaptor, request)
+			if apiErr != nil {
+				return apiErr
+			}
+			service.PostTextConsumeQuota(c, info, usage, nil)
+			return nil
+		}
 		convertedRequest, err := adaptor.ConvertGeminiRequest(c, info, request)
 		if err != nil {
 			return newConvertRequestFailedError(c, info, err)

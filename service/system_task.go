@@ -178,6 +178,21 @@ func StartSystemTaskRunner() {
 	})
 }
 
+// StopSystemTaskRunner 停止领取任务并等待已领取任务结算，超时后仍可再次等待。
+func StopSystemTaskRunner(ctx context.Context) error {
+	systemTaskRunner.mu.Lock()
+	systemTaskRunner.stopped = true
+	if systemTaskRunner.cancel != nil {
+		systemTaskRunner.cancel()
+	}
+	done := systemTaskRunner.done
+	systemTaskRunner.mu.Unlock()
+	if done == nil {
+		return nil
+	}
+	return common.WaitForShutdown(ctx, done)
+}
+
 var ErrLogCleanupConflict = common.NewMessage("A log cleanup task is already in progress.")
 
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
@@ -332,7 +347,7 @@ func runSystemTaskScheduler() {
 // runWithLeaseHeartbeat renews the per-type lock on a background ticker while
 // fn runs. The TTL is a crash-detection window, not a task time limit: an
 // arbitrarily long handler stays alive as long as the heartbeat succeeds.
-func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
+func runWithLeaseHeartbeat(parent context.Context, task *model.SystemTask, runnerID string, fn func(ctx context.Context)) {
 	if task.Type == model.SystemTaskTypeLogCleanup && common.UsingMainDatabase(common.DatabaseTypeSQLite) {
 		var payload LogCleanupPayload
 		if task.DecodePayload(&payload) == nil && payload.PurgeAll {
@@ -343,13 +358,13 @@ func runWithLeaseHeartbeat(task *model.SystemTask, runnerID string, fn func(ctx 
 				failSystemTask(task, runnerID, err)
 				return
 			}
-			ctx, cancel := context.WithDeadline(context.Background(), deadline)
+			ctx, cancel := context.WithDeadline(parent, deadline)
 			defer cancel()
 			fn(ctx)
 			return
 		}
 	}
-	ctx, cancel := context.WithCancel(context.Background())
+	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 
 	interval := systemTaskLockTTL / 3

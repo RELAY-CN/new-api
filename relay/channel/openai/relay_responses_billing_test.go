@@ -129,6 +129,9 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 	}{
 		{name: "completed without upstream EOF", event: "response.completed", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "failed without upstream EOF", event: "response.failed", responseStatus: "failed", wantEnd: relaycommon.StreamEndReasonDone, wantError: true},
+		{name: "incomplete without upstream EOF", event: "response.incomplete", responseStatus: "incomplete", wantEnd: relaycommon.StreamEndReasonDone},
+		{name: "cancelled without upstream EOF", event: "response.cancelled", responseStatus: "cancelled", wantEnd: relaycommon.StreamEndReasonDone},
+		{name: "canceled alias without upstream EOF", event: "response.canceled", responseStatus: "cancelled", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "done alias without upstream EOF", event: "response.done", responseStatus: "completed", wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "disconnect during terminal flush", event: "response.completed", responseStatus: "completed", cancel: true, wantEnd: relaycommon.StreamEndReasonDone},
 		{name: "completion then cancellation and cleanup EOF", event: "response.completed", responseStatus: "completed", cancel: true, closeEOF: true, wantEnd: relaycommon.StreamEndReasonDone},
@@ -203,6 +206,8 @@ func TestOaiResponsesStreamHandlerCompletionLifecycle(t *testing.T) {
 				require.NotNil(t, info.ResponsesUsageInfo)
 				require.Contains(t, info.ResponsesUsageInfo.BuiltInTools, dto.BuildInToolImageGeneration)
 				assert.Equal(t, 1, info.ResponsesUsageInfo.BuiltInTools[dto.BuildInToolImageGeneration].CallCount)
+			} else {
+				assert.Equal(t, 1, usage.CompletionTokens)
 			}
 			if tc.failWrite == 0 {
 				assert.Contains(t, writer.Body.String(), payload+"\n\n")

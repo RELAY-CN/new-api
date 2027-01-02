@@ -9,8 +9,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -27,6 +29,7 @@ type streamKeepAliveWriter struct {
 	mutex       sync.Mutex
 	cancel      context.CancelFunc
 	done        chan struct{}
+	lastPing    time.Time
 	pingContext *gin.Context
 }
 
@@ -108,7 +111,7 @@ func StartStreamKeepAlive(c *gin.Context, interval time.Duration) func() {
 		interval = DefaultPingInterval
 	}
 	SetEventStreamHeaders(c)
-	ctx, cancel := context.WithTimeout(c.Request.Context(), 120*time.Minute)
+	ctx, cancel := context.WithCancel(c.Request.Context())
 	pingContext := c.Copy()
 	// 心跳使用原 writer，业务写入才会触发交接。
 	pingContext.Writer = c.Writer
@@ -142,16 +145,18 @@ func (writer *streamKeepAliveWriter) keepAlive(ctx context.Context, interval tim
 			logger.LogDebug(writer.pingContext, "SSE ping goroutine panic recovered: %v", recovered)
 		}
 	}()
+	writer.lastPing = time.Now()
 	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	for {
 		select {
 		case <-ctx.Done():
 			return
-		case <-ticker.C:
+		case tick := <-ticker.C:
 			if ctx.Err() != nil || writer.ping() != nil {
 				return
 			}
+			writer.lastPing = tick
 		}
 	}
 }
@@ -198,14 +203,12 @@ func requestContextDone(c *gin.Context) bool {
 	return c != nil && c.Request != nil && c.Request.Context().Err() != nil
 }
 
+const streamWriterKey = "event_stream_headers_set"
+
 func SetEventStreamHeaders(c *gin.Context) {
-	// 检查是否已经设置过头部
-	if _, exists := c.Get("event_stream_headers_set"); exists {
+	if _, exists := c.Get(streamWriterKey); exists {
 		return
 	}
-
-	// 设置标志，表示头部已经设置过
-	c.Set("event_stream_headers_set", true)
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
 	c.Writer.Header().Set("Cache-Control", "no-cache, no-transform")
@@ -213,6 +216,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
 	c.Writer = &streamResponseWriter{ResponseWriter: c.Writer}
+	c.Set(streamWriterKey, c.Writer)
 }
 
 func ClaudeData(c *gin.Context, resp dto.ClaudeResponse) error {
@@ -246,6 +250,84 @@ func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data st
 		return sink.(func(dto.ResponsesStreamResponse, string) error)(resp, data)
 	}
 	return writeStreamEvent(c, resp.Type, data)
+}
+
+// AgentResponseOutput 跟踪一次 Responses 生成中是否只有推理，不能用计费输出代替可交付结果。
+type AgentResponseOutput struct {
+	sawReasoning     bool
+	hasResultOrUsage bool
+}
+
+func (s *AgentResponseOutput) observe(event *dto.ResponsesStreamResponse) {
+	if s.hasResultOrUsage {
+		return
+	}
+	if response := event.Response; response != nil {
+		usage := response.Usage
+		if dto.HasOpenAIUsageTokens(usage) || service.UsageHasOutputTokens(usage) || usage != nil && usage.BillingUsage != nil {
+			s.hasResultOrUsage = true
+			return
+		}
+		for i := range response.Output {
+			if response.Output[i].Type != "reasoning" {
+				s.hasResultOrUsage = true
+				return
+			}
+			s.sawReasoning = true
+		}
+	}
+	switch event.Type {
+	case "response.created", "response.in_progress", "response.queued", "response.completed", "response.done":
+		return
+	case dto.ResponsesOutputTypeItemAdded, dto.ResponsesOutputTypeItemDone:
+		if event.Item != nil && event.Item.Type == "reasoning" {
+			s.sawReasoning = true
+		} else {
+			s.hasResultOrUsage = true
+		}
+	default:
+		// 其他输出（包括拒答、工具调用及扩展事件）可能只出现在中间帧。
+		if strings.HasPrefix(event.Type, "response.reasoning") {
+			s.sawReasoning = true
+		} else if strings.HasPrefix(event.Type, "response.") {
+			s.hasResultOrUsage = true
+		}
+	}
+}
+
+// CheckCompletion 在原始事件计量后调用。仅需替换终帧时返回新数据。
+func (s *AgentResponseOutput) CheckCompletion(c *gin.Context, info *relaycommon.RelayInfo, accumulator *service.ResponsesUsageAccumulator, event *dto.ResponsesStreamResponse, raw []byte) ([]byte, error) {
+	s.observe(event)
+	if s.hasResultOrUsage || !s.sawReasoning || (event.Type != "response.completed" && event.Type != "response.done") {
+		return nil, nil
+	}
+	if event.Response == nil || event.Response.Error != nil || event.Response.IncompleteDetails != nil ||
+		info.StreamStatus.ResponseOutcome() != string(relaycommon.ResponseOutcomeCompleted) || !isAgentStream(c, info) {
+		return nil, nil
+	}
+
+	// 客户端收到 completed 就结束本轮。沿用原响应、序号和流标识，只替换终态。
+	detail := gin.H{
+		"type":    "server_error",
+		"code":    types.ErrorCodeEmptyResponse,
+		"status":  http.StatusBadGateway,
+		"message": types.ErrorMessage(i18n.T(c, i18n.MsgRelayUpstreamNoOutput), true),
+	}
+	doc := ojson.NewDoc(raw)
+	if err := relaycommon.SetJSONMember(doc, "", "type", "response.failed"); err != nil {
+		return nil, err
+	}
+	if err := relaycommon.SetJSONMember(doc, "response", "status", "failed"); err != nil {
+		return nil, err
+	}
+	if err := relaycommon.SetJSONMember(doc, "response", "error", detail); err != nil {
+		return nil, err
+	}
+	// 客户端错误不能当作上游显式拒绝，否则会漏掉已处理的输入用量。
+	accumulator.Finish()
+	info.StreamStatus.MarkFailed(string(types.ErrorCodeEmptyResponse), "server_error", http.StatusBadGateway)
+	event.Type = "response.failed"
+	return doc.Bytes(), nil
 }
 
 func writeStreamEvent(c *gin.Context, eventType, data string) error {
@@ -284,7 +366,11 @@ func isAgentStreamClient(c *gin.Context) bool {
 	ua := strings.ToLower(c.Request.UserAgent())
 	return ua == "magpie" || strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
 		strings.HasPrefix(ua, "claude-cli/") || strings.HasPrefix(ua, "claude-code/") ||
-		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex")
+		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex") || isGoogleGeminiSDKClient(c)
+}
+
+func isGoogleGeminiSDKClient(c *gin.Context) bool {
+	return c != nil && c.Request != nil && strings.HasPrefix(strings.ToLower(c.Request.UserAgent()), "google-genai-sdk/")
 }
 
 func streamPing(c *gin.Context) string {
@@ -304,10 +390,24 @@ func PingData(c *gin.Context) error {
 		return fmt.Errorf("request context done: %w", c.Request.Context().Err())
 	}
 
-	if _, err := c.Writer.Write([]byte(streamPing(c))); err != nil {
+	// 请求准备、流扫描和各次重试共用同一份心跳计数，业务帧永远不计入。
+	value, _ := c.Get(streamWriterKey)
+	stream, _ := value.(*streamResponseWriter)
+	if stream != nil {
+		stream.pingMu.Lock()
+		defer stream.pingMu.Unlock()
+	}
+	n, err := c.Writer.Write([]byte(streamPing(c)))
+	if err != nil {
 		return fmt.Errorf("write ping data failed: %w", err)
 	}
-	return FlushWriter(c)
+	if err := FlushWriter(c); err != nil {
+		return err
+	}
+	if stream != nil {
+		stream.pingBytes += n
+	}
+	return nil
 }
 
 func ObjectData(c *gin.Context, object any) error {
@@ -348,22 +448,26 @@ func StreamErrorData(c *gin.Context, format types.RelayFormat, apiError *types.N
 // StreamErrorEvent writes only the error frame. The caller owns stream termination.
 func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.NewAPIError) {
 	upstreamURLs := common.UpstreamAddresses(c)
-	clientErr := apiError.ClientOpenAIError(upstreamURLs...)
+	// 心跳已提交 HTTP 200，流内错误仍要保留上游状态，供下游区分权限拒绝和临时故障。
 	if format == types.RelayFormatClaude {
-		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: apiError.ClientClaudeError(upstreamURLs...)})
+		clientErr := apiError.ClientClaudeError(upstreamURLs...)
+		_ = ClaudeData(c, dto.ClaudeResponse{Type: "error", Error: gin.H{
+			"type": clientErr.Type, "message": clientErr.Message, "status": apiError.StatusCode,
+		}})
 		return
 	}
+	clientErr := apiError.ClientOpenAIError(upstreamURLs...)
+	code := clientErr.Type
+	if clientErr.Code != nil && clientErr.Code != "" {
+		code = fmt.Sprint(clientErr.Code)
+	}
 	if format == types.RelayFormatOpenAIResponses {
-		// 保活已提交 HTTP 200 时，首个业务事件必须能单独表达失败原因。
-		code := clientErr.Type
-		if clientErr.Code != nil && clientErr.Code != "" {
-			code = fmt.Sprint(clientErr.Code)
-		}
 		// 下游按 type 识别请求错误，param 只使用对外过滤后的字段路径。
 		detail := gin.H{
 			"code":    code,
 			"message": clientErr.Message,
 			"type":    clientErr.Type,
+			"status":  apiError.StatusCode,
 		}
 		if clientErr.Param != "" {
 			detail["param"] = clientErr.Param
@@ -385,6 +489,7 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 			err = writeStreamEvent(c, "response.failed", string(data))
 		}
 		if err != nil {
+			status, _ := common.GetContextKeyType[*relaycommon.StreamStatus](c, constant.ContextKeyResponseStreamStatus)
 			status.RecordError(err.Error())
 		}
 		return
@@ -393,10 +498,41 @@ func StreamErrorEvent(c *gin.Context, format types.RelayFormat, apiError *types.
 		_ = ObjectData(c, gin.H{"error": gin.H{
 			"code":    apiError.StatusCode,
 			"message": clientErr.Message,
+			"status":  geminiRPCStatus(apiError.StatusCode),
 		}})
 		return
 	}
 	_ = ObjectData(c, gin.H{"error": clientErr})
+}
+
+// Gemini 的流内错误仍使用 Google RPC 状态名，HTTP 状态码保留在 code 字段。
+func geminiRPCStatus(code int) string {
+	switch code {
+	case http.StatusBadRequest, http.StatusRequestEntityTooLarge, http.StatusUnprocessableEntity:
+		return "INVALID_ARGUMENT"
+	case http.StatusUnauthorized:
+		return "UNAUTHENTICATED"
+	case http.StatusForbidden:
+		return "PERMISSION_DENIED"
+	case http.StatusNotFound:
+		return "NOT_FOUND"
+	case http.StatusRequestTimeout, http.StatusGatewayTimeout, 524: // Cloudflare 等待源站响应超时。
+		return "DEADLINE_EXCEEDED"
+	case http.StatusConflict:
+		return "ABORTED"
+	case 499:
+		return "CANCELLED"
+	case http.StatusTooManyRequests:
+		return "RESOURCE_EXHAUSTED"
+	case http.StatusInternalServerError:
+		return "INTERNAL"
+	case http.StatusNotImplemented:
+		return "UNIMPLEMENTED"
+	case http.StatusBadGateway, http.StatusServiceUnavailable, 529:
+		return "UNAVAILABLE"
+	default:
+		return "UNKNOWN"
+	}
 }
 
 func WssString(c *gin.Context, ws *websocket.Conn, str string) error {

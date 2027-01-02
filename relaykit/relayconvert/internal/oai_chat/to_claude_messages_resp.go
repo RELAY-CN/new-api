@@ -15,6 +15,20 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
 
+func claudeTextStart(index int) *dto.ClaudeResponse {
+	return &dto.ClaudeResponse{
+		Index: &index, Type: "content_block_start",
+		ContentBlock: &dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer("")},
+	}
+}
+
+func claudeTextDelta(index int, text string) *dto.ClaudeResponse {
+	return &dto.ClaudeResponse{
+		Index: &index, Type: "content_block_delta",
+		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: &text},
+	}
+}
+
 func generateStopBlock(index int) *dto.ClaudeResponse {
 	return &dto.ClaudeResponse{
 		Type:  "content_block_stop",
@@ -66,7 +80,7 @@ func claudeToolDelta(index int, arguments string) *dto.ClaudeResponse {
 // An ID or a previously bound index wins over position. When a provider
 // starts without indexes, only a full, aligned batch can establish them
 // by position. A subset must identify the calls it continues.
-func matchClaudeTool(state *convmeta.ClaudeConvertInfo, id string, index *int, position, batchSize int) (*convmeta.ClaudeStreamToolCall, error) {
+func matchClaudeTool(state *convmeta.ClaudeConvertInfo, id, name string, index *int, position, batchSize int) (*convmeta.ClaudeStreamToolCall, error) {
 	tool := state.ToolCallByID[id]
 	if index != nil {
 		indexed := state.ToolCallByIndex[*index]
@@ -75,6 +89,12 @@ func matchClaudeTool(state *convmeta.ClaudeConvertInfo, id string, index *int, p
 		}
 		if indexed != nil {
 			if id != "" && indexed.ID != "" && id != indexed.ID {
+				// Some Chat servers index the tool definition, not the call.
+				// Rebind only after a complete call, with an unambiguous new ID
+				// and name. Later index-only deltas then belong to the new call.
+				if indexed.Started && name != "" && indexed.ArgumentsClosed && sharedopenai.IsToolArgumentObject(indexed.Arguments.String()) {
+					return nil, nil
+				}
 				return nil, fmt.Errorf("tool call changed id")
 			}
 			return indexed, nil
@@ -118,7 +138,8 @@ func streamClaudeToolCalls(state *convmeta.ClaudeConvertInfo, calls []dto.ToolCa
 	seen := make(map[*convmeta.ClaudeStreamToolCall]bool, len(calls))
 	for position, call := range calls {
 		id := strings.TrimSpace(call.ID)
-		tool, err := matchClaudeTool(state, id, call.Index, position, len(calls))
+		name := strings.TrimSpace(call.Function.Name)
+		tool, err := matchClaudeTool(state, id, name, call.Index, position, len(calls))
 		if err != nil {
 			return abortClaudeConversion(state, err.Error()), nil
 		}
@@ -142,7 +163,7 @@ func streamClaudeToolCalls(state *convmeta.ClaudeConvertInfo, calls []dto.ToolCa
 			tool.ID = id
 			state.ToolCallByID[id] = tool
 		}
-		if name := strings.TrimSpace(call.Function.Name); name != "" {
+		if name != "" {
 			if tool.Name != "" && tool.Name != name {
 				return abortClaudeConversion(state, "tool call changed name"), nil
 			}
@@ -205,6 +226,12 @@ func closeClaudeBlocks(state *convmeta.ClaudeConvertInfo) []*dto.ClaudeResponse 
 			}
 			responses = append(responses, generateStopBlock(tool.BlockIndex))
 		}
+		if state.PendingRefusal != nil {
+			responses = append(responses, claudeTextStart(state.Index),
+				claudeTextDelta(state.Index, state.PendingRefusal.String()), generateStopBlock(state.Index))
+			state.Index++
+			state.PendingRefusal = nil
+		}
 		state.ToolCallBaseIndex = 0
 		state.ToolCallMaxIndexOffset = 0
 		state.ToolBufferBytes = 0
@@ -222,6 +249,10 @@ func finishClaudeMessage(state *convmeta.ClaudeConvertInfo, usage *dto.ClaudeUsa
 		return responses
 	}
 	stopReason := stopReasonOpenAI2Claude(state.FinishReason)
+	// 拒答片段不代表流已结束，等上游给出最终原因后再判断是否截断。
+	if state.HasRefusal && stopReason != "max_tokens" {
+		stopReason = "refusal"
+	}
 	if stopReason == "" {
 		stopReason = "end_turn"
 		if state.HasToolUse {
@@ -300,6 +331,21 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 	if (state.LastMessagesType == convmeta.LastMessageTypeTools || len(calls) > 0) && strings.TrimSpace(text) == "" {
 		text = ""
 	}
+	if delta.Refusal != nil && *delta.Refusal != "" {
+		state.HasRefusal = true
+		if state.LastMessagesType == convmeta.LastMessageTypeTools {
+			// 参数可能还在分片，等所有工具块校验并关闭后再输出拒答。
+			if state.PendingRefusal == nil {
+				state.PendingRefusal = &strings.Builder{}
+			}
+			if len(*delta.Refusal) > sharedopenai.MaxToolCallBufferBytes-state.PendingRefusal.Len() {
+				return abortClaudeConversion(state, "pending refusal exceeds the buffer limit")
+			}
+			state.PendingRefusal.WriteString(*delta.Refusal)
+		} else {
+			text += *delta.Refusal
+		}
+	}
 	citations := chatAnnotationsToClaude(delta.Annotations, "")
 	hasContent := reasoning != "" || text != "" || len(citations) != 0
 
@@ -364,17 +410,11 @@ func StreamResponseOpenAI2Claude(openAIResponse *dto.ChatCompletionsStreamRespon
 			if state.Done {
 				return claudeResponses
 			}
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Index: kitutil.GetPointer(state.Index), Type: "content_block_start",
-				ContentBlock: &dto.ClaudeMediaMessage{Type: "text", Text: kitutil.GetPointer("")},
-			})
+			claudeResponses = append(claudeResponses, claudeTextStart(state.Index))
 			state.LastMessagesType = convmeta.LastMessageTypeText
 		}
 		if text != "" {
-			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
-				Index: kitutil.GetPointer(state.Index), Type: "content_block_delta",
-				Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: &text},
-			})
+			claudeResponses = append(claudeResponses, claudeTextDelta(state.Index, text))
 		}
 		for _, citation := range citations {
 			claudeResponses = append(claudeResponses, &dto.ClaudeResponse{
@@ -418,25 +458,30 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta
 		Role:  "assistant",
 		Model: openAIResponse.Model,
 	}
+	var sawRefusal, truncated bool
 	for _, choice := range openAIResponse.Choices {
 		stopReason = stopReasonOpenAI2Claude(choice.FinishReason)
+		textContent, refusal := claudeMessageText(choice.Message)
+		refused := refusal != "" || stopReason == "refusal"
+		sawRefusal = sawRefusal || refused
+		truncated = truncated || stopReason == "max_tokens"
 		reasoningContent := choice.Message.GetReasoningContent()
-		textContent := choice.Message.StringContent()
 		toolCalls := choice.Message.ParseToolCalls()
 		if reasoningContent != "" {
 			claudeContent := dto.ClaudeMediaMessage{Type: "thinking"}
 			claudeContent.Thinking = kitutil.GetPointer(reasoningContent)
 			contents = append(contents, claudeContent)
 		}
-		if textContent != "" || (reasoningContent == "" && len(toolCalls) == 0) {
-			claudeContent := dto.ClaudeMediaMessage{}
-			claudeContent.Type = "text"
-			claudeContent.SetText(textContent)
+		if textContent != "" || (!refused && reasoningContent == "" && len(toolCalls) == 0) {
+			claudeContent := dto.ClaudeMediaMessage{Type: "text", Text: &textContent}
 			citations := chatAnnotationsToClaude(choice.Message.Annotations, textContent)
 			if len(citations) > 0 {
 				claudeContent.Citations, _ = kitutil.Marshal(citations)
 			}
 			contents = append(contents, claudeContent)
+		}
+		if refusal != "" {
+			contents = append(contents, dto.ClaudeMediaMessage{Type: "text", Text: &refusal})
 		}
 		for _, toolUse := range toolCalls {
 			claudeContent := dto.ClaudeMediaMessage{}
@@ -456,9 +501,38 @@ func ResponseOpenAI2Claude(openAIResponse *dto.OpenAITextResponse, info convmeta
 	}
 	claudeResponse.Content = contents
 	claudeResponse.StopReason = stopReason
+	// 多个候选合成一条消息时，截断优先于拒答，普通结束不能覆盖拒答。
+	if sawRefusal && truncated {
+		claudeResponse.StopReason = "max_tokens"
+	} else if sawRefusal {
+		claudeResponse.StopReason = "refusal"
+	}
 	claudeResponse.Usage = buildClaudeUsageFromOpenAIUsage(&openAIResponse.Usage)
 
 	return claudeResponse
+}
+
+func claudeMessageText(message dto.Message) (string, string) {
+	if text, ok := message.Content.(string); ok || message.Content == nil {
+		if message.Refusal != nil {
+			return text, *message.Refusal
+		}
+		return text, ""
+	}
+	// 引用偏移基于拼接后的正文，拒答单独成块。部分上游会省略 assistant 角色。
+	message.Role = cmp.Or(message.Role, "assistant")
+	var text, refusal strings.Builder
+	for _, part := range message.ContentWithRefusal() {
+		switch part.Type {
+		case dto.ContentTypeText:
+			text.WriteString(part.Text)
+		case dto.ContentTypeRefusal:
+			if part.Refusal != nil {
+				refusal.WriteString(*part.Refusal)
+			}
+		}
+	}
+	return text.String(), refusal.String()
 }
 
 func stopReasonOpenAI2Claude(reason string) string {

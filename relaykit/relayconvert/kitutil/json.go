@@ -7,6 +7,7 @@ package kitutil
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"io"
 	"unsafe"
 )
@@ -33,6 +34,18 @@ func (stdCodec) Unmarshal(data []byte, v any) error {
 	return json.Unmarshal(data, v)
 }
 
+func (stdCodec) UnmarshalUseNumber(data []byte, v any) error {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	decoder.UseNumber()
+	if err := decoder.Decode(v); err != nil {
+		return err
+	}
+	if len(bytes.Trim(data[decoder.InputOffset():], " \t\r\n")) != 0 {
+		return errors.New("unexpected data after JSON value")
+	}
+	return nil
+}
+
 func (stdCodec) Decode(r io.Reader, v any) error {
 	return json.NewDecoder(r).Decode(v)
 }
@@ -57,6 +70,15 @@ func SetCodec(c Codec) {
 
 func Unmarshal(data []byte, v any) error {
 	return codec.Unmarshal(data, v)
+}
+
+// UnmarshalUseNumber 将动态字段的数字保留为 json.Number，避免工具参数经 float64 舍入。
+// 注入的编解码器未提供无损模式时，使用标准库的 UseNumber。
+func UnmarshalUseNumber(data []byte, v any) error {
+	if c, ok := codec.(interface{ UnmarshalUseNumber([]byte, any) error }); ok {
+		return c.UnmarshalUseNumber(data, v)
+	}
+	return stdCodec{}.UnmarshalUseNumber(data, v)
 }
 
 // UnmarshalNoCopy lets supporting codecs borrow strings and raw JSON from data.

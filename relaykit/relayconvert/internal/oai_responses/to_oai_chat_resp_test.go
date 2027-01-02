@@ -819,9 +819,131 @@ func TestResponsesStreamTerminalOutputPreservesInterleavedReasoningAndTextItems(
 	assert.Equal(t, []string{
 		"thinking:**Planning file inspection**",
 		"text:I’ll inspect the starter repository.",
-		"thinking:**Clarifying environment task requirements**",
+		"thinking:\n\n**Clarifying environment task requirements**",
 		"text:What would you like me to build?",
 	}, deltas)
+}
+
+func TestResponsesReasoningStreamSeparatesParts(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		events []dto.ResponsesStreamResponse
+		want   string
+	}{
+		{
+			name: "summary indices with incomplete and existing line breaks",
+			events: []dto.ResponsesStreamResponse{
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(0), Delta: "Al"},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(0), Delta: "pha\n"},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(1)},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(1), Delta: "Beta\n"},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(1), Delta: "\n"},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(2), Delta: "Gamma"},
+				{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(3), Delta: "Delta"},
+			},
+			want: "Alpha\n\nBeta\n\nGamma\n\nDelta",
+		},
+		{
+			name: "content indices without summary indices",
+			events: []dto.ResponsesStreamResponse{
+				{Type: responsesEventReasoningTextDelta, ContentIndex: intPointer(0), Delta: "First"},
+				{Type: responsesEventReasoningTextDelta, ContentIndex: intPointer(1), Delta: "Second"},
+			},
+			want: "First\n\nSecond",
+		},
+		{
+			name: "unindexed done survives an empty delta",
+			events: []dto.ResponsesStreamResponse{
+				{Type: responsesEventReasoningSummaryDelta, Delta: "First"},
+				{Type: responsesEventReasoningSummaryDone},
+				{Type: responsesEventReasoningSummaryDelta},
+				{Type: responsesEventReasoningSummaryDelta, Delta: "\nSecond"},
+			},
+			want: "First\n\nSecond",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			chat := newTestResponsesStreamState()
+			claude := NewResponsesToClaudeStreamState("", "")
+			buffered := NewResponsesBufferedAccumulator()
+			var chatReasoning strings.Builder
+			var claudeEvents []*dto.ClaudeResponse
+			for _, event := range tc.events {
+				event.ItemID = "rs_1"
+				for _, chunk := range mustStreamChunks(t, chat, &event) {
+					chatReasoning.WriteString(chunk.Choices[0].Delta.GetReasoningContent())
+				}
+				converted, _, err := claude.ConvertChunk(&event, 0)
+				require.NoError(t, err)
+				claudeEvents = append(claudeEvents, converted...)
+				buffered.ProcessEvent(&event)
+			}
+			assert.Equal(t, tc.want, chatReasoning.String())
+			assert.Equal(t, tc.want, chat.UsageText())
+			assert.Equal(t, tc.want, joinedClaudeDeltas(claudeEvents, "thinking_delta"))
+			assert.Equal(t, tc.want, claude.UsageText())
+			response := &dto.OpenAIResponsesResponse{}
+			buffered.SupplementResponseOutput(response)
+			assert.Equal(t, tc.want, ExtractReasoningTextFromResponses(response))
+
+			// 新输出项可以在上一项没有 done 时开始，消息文本也可能穿插发送。
+			mustStreamChunks(t, chat, &dto.ResponsesStreamResponse{Type: responsesEventOutputTextDelta, Delta: "answer\n\n"})
+			chunks := mustStreamChunks(t, chat, &dto.ResponsesStreamResponse{
+				Type: responsesEventReasoningSummaryDelta, ItemID: "rs_2", SummaryIndex: intPointer(0), Delta: "Next",
+			})
+			require.Len(t, chunks, 1)
+			assert.Equal(t, "\n\nNext", chunks[0].Choices[0].Delta.GetReasoningContent())
+		})
+	}
+}
+
+func TestResponsesReasoningDoneCompletesCurrentPart(t *testing.T) {
+	alpha, beta, gamma, late := "Alpha", "Beta", "Gamma", "Late"
+	events := []dto.ResponsesStreamResponse{
+		{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(0), Delta: "Al"},
+		{Type: responsesEventReasoningSummaryDone, SummaryIndex: intPointer(0), Text: &alpha},
+		{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(1), Delta: "Be"},
+		{Type: responsesEventReasoningSummaryDone, SummaryIndex: intPointer(1), Text: &beta},
+		{Type: responsesEventReasoningSummaryDone, SummaryIndex: intPointer(1), Text: &beta},
+		{Type: responsesEventReasoningSummaryDone, SummaryIndex: intPointer(2), Text: &gamma},
+	}
+	chat := newTestResponsesStreamState()
+	claude := NewResponsesToClaudeStreamState("", "")
+	buffered := NewResponsesBufferedAccumulator()
+	var chatReasoning strings.Builder
+	var claudeEvents []*dto.ClaudeResponse
+	for _, event := range events {
+		event.ItemID = "rs_1"
+		for _, chunk := range mustStreamChunks(t, chat, &event) {
+			chatReasoning.WriteString(chunk.Choices[0].Delta.GetReasoningContent())
+		}
+		converted, _, err := claude.ConvertChunk(&event, 0)
+		require.NoError(t, err)
+		claudeEvents = append(claudeEvents, converted...)
+		buffered.ProcessEvent(&event)
+	}
+	const want = "Alpha\n\nBeta\n\nGamma"
+	assert.Equal(t, want, chatReasoning.String())
+	assert.Equal(t, want, joinedClaudeDeltas(claudeEvents, "thinking_delta"))
+
+	// 已经结束的思考块不能被迟到的下一段事件重新打开。
+	for _, event := range []dto.ResponsesStreamResponse{
+		{Type: responsesEventOutputItemDone, Item: &dto.ResponsesOutput{Type: responsesOutputTypeReasoning}},
+		{Type: responsesEventReasoningSummaryDelta, SummaryIndex: intPointer(3), Delta: "Late"},
+		{Type: responsesEventReasoningSummaryDone, SummaryIndex: intPointer(3), Text: &late},
+	} {
+		event.ItemID = "rs_1"
+		converted, _, err := claude.ConvertChunk(&event, 0)
+		require.NoError(t, err)
+		if event.Type != responsesEventOutputItemDone {
+			assert.Empty(t, converted)
+		}
+	}
+	assert.Equal(t, want, claude.UsageText())
+
+	response := &dto.OpenAIResponsesResponse{}
+	buffered.SupplementResponseOutput(response)
+	assert.Equal(t, want, ExtractReasoningTextFromResponses(response))
 }
 
 func bufferedOutputItemAdded(outputIndex int, itemID string, itemType string) dto.ResponsesStreamResponse {

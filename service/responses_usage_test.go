@@ -557,3 +557,42 @@ func TestResponsesUsageAccumulatorMissingUsageEstimation(t *testing.T) {
 		})
 	}
 }
+
+func TestResponsesRefusalUsage(t *testing.T) {
+	const model = "gpt-4o"
+	const text = "I cannot answer this request."
+	for _, tc := range []struct {
+		name            string
+		delta, snapshot bool
+		reported        int
+	}{
+		{"delta only", true, false, 0},
+		{"snapshot only", false, true, 0},
+		{"snapshot repeats delta", true, true, 0},
+		{"reported usage wins", true, true, 73},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, buffered := range []bool{false, true} {
+				info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{UpstreamModelName: model}, StreamStatus: relaycommon.NewStreamStatus()}
+				a := NewResponsesUsageAccumulator(info)
+				if buffered {
+					a = NewBufferedResponsesUsageAccumulator(info)
+				}
+				if tc.delta {
+					a.Observe(&dto.ResponsesStreamResponse{Type: "response.refusal.delta", Delta: text}, nil)
+				}
+				final := &dto.OpenAIResponsesResponse{}
+				if tc.snapshot {
+					final.Output = []dto.ResponsesOutput{{Type: "message", Content: []dto.ResponsesOutputContent{{Type: "refusal", Refusal: text}}}}
+				}
+				want := tokenkit.Count(model, text)
+				if tc.reported > 0 {
+					want = tc.reported
+					final.Usage = &dto.Usage{OutputTokens: want}
+				}
+				a.Observe(&dto.ResponsesStreamResponse{Type: "response.completed", Response: final}, nil)
+				assert.Equal(t, want, a.FinishBuffered(final).CompletionTokens, "buffered=%t", buffered)
+			}
+		})
+	}
+}

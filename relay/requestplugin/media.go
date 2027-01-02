@@ -13,11 +13,11 @@ import (
 	"strings"
 	"sync"
 
+	"github.com/MoeForge/moego/ojson"
 	"github.com/MoeForge/moego/webp"
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/requestpatch"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
-	"github.com/tidwall/gjson"
 	"golang.org/x/image/draw"
 	"golang.org/x/image/riff"
 	"golang.org/x/image/vp8"
@@ -87,39 +87,40 @@ func (m inlineMedia) dimensions() (int, int) {
 // scanMedia finds the inline media of a JSON body and returns the body with
 // each media string replaced by "[media:N]", the view a stage hook reads.
 func scanMedia(body []byte) ([]byte, []inlineMedia) {
-	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("nlineData")) && !bytes.Contains(body, []byte("nline_data")) && !bytes.Contains(body, []byte("input_audio")) {
+	// Unicode 转义可以出现在媒体标记的任意位置，遇到它时交给 JSON 解析器识别。
+	if !bytes.Contains(body, []byte("base64")) && !bytes.Contains(body, []byte("inlineData")) && !bytes.Contains(body, []byte("inline_data")) && !bytes.Contains(body, []byte("input_audio")) && !bytes.Contains(body, []byte(`\u`)) {
 		return body, nil
 	}
 	var view bytes.Buffer
-	view.Grow(len(body))
 	var media []inlineMedia
-	walkMedia(gjson.ParseBytes(body), "", "", &view, &media)
+	// 从只读正文借用载荷，输出缓冲区只为插件实际看到的 JSON 分配空间。
+	walkMedia(ojson.GetBytesNoCopy(body, "@this"), "", "", &view, &media)
 	if len(media) == 0 {
 		return body, nil
 	}
 	return view.Bytes(), media
 }
 
-func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
+func walkMedia(value ojson.Result, pointer, key string, view *bytes.Buffer, media *[]inlineMedia) {
 	switch {
 	case value.IsObject():
 		mimeMember := ""
-		if value.Get("type").Str == "base64" && value.Get("media_type").Type == gjson.String {
+		if value.Get("type").Str == "base64" && value.Get("media_type").Type == ojson.String {
 			mimeMember = "media_type"
 		} else if key == "inlineData" || key == "inline_data" {
 			for _, name := range []string{"mimeType", "mime_type"} {
-				if value.Get(name).Type == gjson.String {
+				if value.Get(name).Type == ojson.String {
 					mimeMember = name
 				}
 			}
-		} else if key == "input_audio" && value.Get("format").Type == gjson.String {
+		} else if key == "input_audio" && value.Get("format").Type == ojson.String {
 			mimeMember = "format"
 		}
 		view.WriteByte('{')
 		first := true
 		own := len(*media)
 		filename := ""
-		value.ForEach(func(name, member gjson.Result) bool {
+		value.ForEach(func(name, member ojson.Result) bool {
 			if !first {
 				view.WriteByte(',')
 			}
@@ -127,7 +128,7 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 			view.WriteString(name.Raw)
 			view.WriteByte(':')
 			memberPointer := pointer + "/" + escapePointer(name.String())
-			if mimeMember != "" && name.String() == "data" && member.Type == gjson.String {
+			if mimeMember != "" && name.String() == "data" && member.Type == ojson.String {
 				item := inlineMedia{path: memberPointer, mimePath: pointer + "/" + mimeMember, mime: value.Get(mimeMember).Str, data: member.Str}
 				if mimeMember == "format" {
 					item.mimePath, item.mime, item.audio = "", "audio/"+strings.ToLower(item.mime), true
@@ -135,7 +136,7 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 				writePlaceholder(view, media, item)
 				return true
 			}
-			if name.String() == "filename" && member.Type == gjson.String {
+			if name.String() == "filename" && member.Type == ojson.String {
 				filename = member.Str
 			}
 			walkMedia(member, memberPointer, name.String(), view, media)
@@ -151,7 +152,7 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 	case value.IsArray():
 		view.WriteByte('[')
 		index := 0
-		value.ForEach(func(_, item gjson.Result) bool {
+		value.ForEach(func(_, item ojson.Result) bool {
 			if index > 0 {
 				view.WriteByte(',')
 			}
@@ -160,7 +161,7 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 			return true
 		})
 		view.WriteByte(']')
-	case value.Type == gjson.String:
+	case value.Type == ojson.String:
 		if header, data, found := strings.Cut(value.Str, ","); found && strings.HasPrefix(header, "data:") && strings.HasSuffix(header, ";base64") {
 			mime, _, _ := strings.Cut(strings.TrimPrefix(header, "data:"), ";")
 			writePlaceholder(view, media, inlineMedia{path: pointer, mime: mime, urlPrefix: value.Str[:len(header)+1], data: data})
@@ -173,6 +174,8 @@ func walkMedia(value gjson.Result, pointer, key string, view *bytes.Buffer, medi
 }
 
 func writePlaceholder(view *bytes.Buffer, media *[]inlineMedia, item inlineMedia) {
+	// MIME 会进入审计记录，复制它以免记录持有整份请求正文。
+	item.mime = strings.Clone(item.mime)
 	fmt.Fprintf(view, `"[media:%d]"`, len(*media))
 	*media = append(*media, item)
 }

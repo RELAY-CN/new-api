@@ -330,9 +330,26 @@ func (usage *BillingUsage) canonicalClaudeUsage() *Usage {
 	return canonical
 }
 
+// DerivedPromptTokenCount 仅在缺少显式输入且总量和输出均已上报时推导输入。
+// 第二个返回值区分真实的零余量和仍需等待后续帧的用量。
+func (metadata *GeminiUsageMetadata) DerivedPromptTokenCount() (int, bool) {
+	if metadata == nil || metadata.PromptTokenCount != 0 || metadata.ToolUsePromptTokenCount != 0 || metadata.TotalTokenCount <= 0 {
+		return 0, false
+	}
+	if metadata.CandidatesTokenCount < 0 || metadata.ThoughtsTokenCount < 0 || (metadata.CandidatesTokenCount == 0 && metadata.ThoughtsTokenCount == 0) {
+		return 0, false
+	}
+	// 推理属于输出。分步扣减以免异常大的输出计数相加后溢出。
+	remaining := max(metadata.TotalTokenCount-metadata.CandidatesTokenCount, 0)
+	return max(remaining-metadata.ThoughtsTokenCount, 0), true
+}
+
 func (usage *BillingUsage) canonicalGeminiUsage() *Usage {
 	metadata := usage.GeminiUsageMetadata
 	promptTokens := metadata.PromptTokenCount + metadata.ToolUsePromptTokenCount
+	if derived, ok := metadata.DerivedPromptTokenCount(); ok && !usage.Estimated {
+		promptTokens = derived
+	}
 	canonical := &Usage{
 		PromptTokens:     promptTokens,
 		CompletionTokens: metadata.CandidatesTokenCount + metadata.ThoughtsTokenCount,

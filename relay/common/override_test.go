@@ -6,6 +6,7 @@ import (
 	"reflect"
 	"testing"
 
+	"github.com/MoeForge/moego/ojson"
 	common2 "github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 
@@ -858,6 +859,57 @@ func TestApplyParamOverrideRegexConditionLogic(t *testing.T) {
 			var result map[string]any
 			require.NoError(t, common2.Unmarshal(out, &result))
 			assert.Equal(t, tt.wantMatch, result["matched"] == true)
+		})
+	}
+}
+
+func TestCheckConditionsShortCircuit(t *testing.T) {
+	invalidNumber := ConditionOperation{Path: "temperature", Mode: "gt", Value: 0}
+	for _, tc := range []struct {
+		name    string
+		logic   string
+		first   ConditionOperation
+		want    bool
+		wantErr bool
+	}{
+		{
+			name:  "AND stops after false",
+			logic: "AND",
+			first: ConditionOperation{Path: "model", Mode: "full", Value: "gpt-3.5-turbo"},
+		},
+		{
+			name:  "OR stops after true",
+			logic: "OR",
+			first: ConditionOperation{Path: "model", Mode: "full", Value: "gpt-4"},
+			want:  true,
+		},
+		{
+			name:  "default logic stops after true",
+			first: ConditionOperation{Path: "model", Mode: "full", Value: "gpt-4"},
+			want:  true,
+		},
+		{
+			name:    "AND evaluates later condition when still true",
+			logic:   "AND",
+			first:   ConditionOperation{Path: "model", Mode: "full", Value: "gpt-4"},
+			wantErr: true,
+		},
+		{
+			name:    "OR evaluates later condition when still false",
+			logic:   "OR",
+			first:   ConditionOperation{Path: "model", Mode: "full", Value: "gpt-3.5-turbo"},
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conditions := []ConditionOperation{tc.first, invalidNumber}
+			got, err := checkConditions(ojson.NewDocString(`{"model":"gpt-4","temperature":"not-a-number"}`), "", conditions, tc.logic)
+			if tc.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, got)
 		})
 	}
 }

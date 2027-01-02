@@ -16,7 +16,7 @@ import (
 )
 
 func TestClaudeChatCacheControlByUpstream(t *testing.T) {
-	const marker = `{"type":"ephemeral"}`
+	const marker = `{"type":"ephemeral","ttl":"5m"}`
 	req := dto.ClaudeRequest{
 		Model:    "claude-test",
 		Metadata: []byte(`{"user_id":"user-123"}`),
@@ -32,7 +32,10 @@ func TestClaudeChatCacheControlByUpstream(t *testing.T) {
 	}{
 		{"plain Chat", "gpt-4o", false, false},
 		{"Claude name alone", "anthropic/claude-sonnet-4", false, false},
-		{"OpenRouter other model", "openai/gpt-4o", true, false},
+		{"OpenRouter Qwen", "qwen/qwen3-coder-plus", true, true},
+		{"OpenRouter Gemini", "google/gemini-2.5-pro", true, true},
+		{"OpenRouter GPT", "openai/gpt-5.6", true, true},
+		{"strict Chat", "glm-5.2", false, false},
 		{"OpenRouter Claude", "anthropic/claude-sonnet-4", true, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -86,6 +89,17 @@ func TestClaudeChatSkipsEmptyTextBlocks(t *testing.T) {
 	calls := got.Messages[1].ParseToolCalls()
 	require.Len(t, calls, 1)
 	assert.Equal(t, "tool_1", calls[0].ID)
+}
+
+func TestOpenRouterUnmarkedSystemKeepsString(t *testing.T) {
+	meta := &convmeta.Values{ChannelMetaAttached: true, UpstreamModelName: "qwen/qwen3-coder-plus", Options: &convmeta.Options{OpenRouterDialect: true}}
+	req := dto.ClaudeRequest{Model: "qwen/qwen3-coder-plus", System: []dto.ClaudeMediaMessage{
+		{Type: "text", Text: lo.ToPtr("one")}, {Type: "text", Text: lo.ToPtr(" two")},
+	}}
+	got, err := ClaudeMessagesRequestToOpenAIChat(t.Context(), req, meta)
+	require.NoError(t, err)
+	require.Len(t, got.Messages, 1)
+	assert.Equal(t, "one two", got.Messages[0].Content)
 }
 
 func TestClaudeMessagesRequestToOpenAIChatToolResultContent(t *testing.T) {
@@ -253,6 +267,11 @@ func TestClaudeToOpenAIDropsBillingHeaderAndKeysSession(t *testing.T) {
 	assert.JSONEq(t, `"You are Claude Code."`, string(responses.Instructions))
 	sum := sha256.Sum256([]byte(userID))
 	assert.JSONEq(t, `"`+hex.EncodeToString(sum[:])+`"`, string(responses.PromptCacheKey))
+	explicit := request
+	explicit.PromptCacheKey = lo.ToPtr("client-key")
+	responses, err = ClaudeMessagesRequestToOpenAIResponses(t.Context(), explicit, &convmeta.Values{})
+	require.NoError(t, err)
+	assert.JSONEq(t, `"client-key"`, string(responses.PromptCacheKey))
 
 	headerOnly := request
 	headerOnly.System = system[:1]
@@ -308,4 +327,12 @@ func TestClaudeBillingLinesPreserveSystemInstructions(t *testing.T) {
 	require.Len(t, parts, 1)
 	assert.Equal(t, "Keep this.", parts[0].Text)
 	assert.JSONEq(t, string(control), string(parts[0].CacheControl))
+
+	req.Model = "openai/gpt-5"
+	responses, err := ClaudeMessagesRequestToOpenAIResponses(t.Context(), req, &convmeta.Values{
+		ChannelMetaAttached: true, UpstreamModelName: req.Model, Options: &convmeta.Options{OpenRouterDialect: true},
+	})
+	require.NoError(t, err)
+	assert.Empty(t, responses.Instructions)
+	assert.JSONEq(t, `[{"role":"developer","content":[{"type":"input_text","text":"Keep this.","prompt_cache_breakpoint":{"mode":"explicit"}}]}]`, string(responses.Input))
 }
