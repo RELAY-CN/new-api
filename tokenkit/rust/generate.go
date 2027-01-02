@@ -46,7 +46,9 @@ func main() {
 }
 
 func writeVocab(enc *codec.Codec, size int) {
-	// 前四字节为掩码，随后是线性探测的偏移表。词条保留原始字节，哈希碰撞时逐字节比较。
+	// BPE 首轮只查双字节组合。用两个字节直接索引，零值表示未收录。
+	pairs := make([]byte, (1<<16)*4)
+	// 其余词条使用掩码和线性探测的偏移表，哈希碰撞时逐字节比较。
 	mask := uint32(1<<bits.Len(uint(size)*2) - 1)
 	data := make([]byte, 4+4*(mask+1))
 	binary.LittleEndian.PutUint32(data, mask)
@@ -54,6 +56,11 @@ func writeVocab(enc *codec.Codec, size int) {
 		word, err := enc.Decode([]uint{uint(rank)})
 		if err != nil || len(word) == 0 || len(word) > 255 {
 			log.Fatalf("%s: invalid token at rank %d: %v", enc.GetName(), rank, err)
+		}
+		if len(word) == 2 {
+			index := int(binary.LittleEndian.Uint16([]byte(word)))
+			binary.LittleEndian.PutUint32(pairs[4*index:], uint32(rank+1))
+			continue
 		}
 		h := fnv.New32a()
 		h.Write([]byte(word))
@@ -69,7 +76,7 @@ func writeVocab(enc *codec.Codec, size int) {
 	if _, err := enc.Decode([]uint{uint(size)}); err == nil {
 		log.Fatalf("%s: unexpected vocabulary size", enc.GetName())
 	}
-	if err := os.WriteFile("rust/build/"+enc.GetName()+".bin", data, 0644); err != nil {
+	if err := os.WriteFile("rust/build/"+enc.GetName()+".bin", append(data, pairs...), 0644); err != nil {
 		log.Fatal(err)
 	}
 }

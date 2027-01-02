@@ -130,6 +130,13 @@ struct Encoder {
 
 impl Encoder {
     fn rank(&self, word: &[u8]) -> Option<u32> {
+        if let &[lo, hi] = word {
+            // 词表末尾按小端字节对存放 rank + 1，未收录的组合为零。
+            const PAIR_TABLE_BYTES: usize = (1 << 16) * 4;
+            let pairs = &self.vocab[self.vocab.len() - PAIR_TABLE_BYTES..];
+            let index = u16::from_le_bytes([lo, hi]) as usize;
+            return read_u32(&pairs[4 * index..]).checked_sub(1);
+        }
         if word.len() > u8::MAX as usize {
             return None;
         }
@@ -163,10 +170,7 @@ impl Encoder {
         }
     }
 
-    fn count_piece(&mut self, piece: &[u8]) -> usize {
-        if piece.len() == 1 || self.rank(piece).is_some() {
-            return 1;
-        }
+    fn count_bpe(&mut self, piece: &[u8]) -> usize {
         let mut count = piece.len();
         self.tokens.clear();
         self.tokens.resize(
@@ -219,6 +223,8 @@ pub unsafe extern "C" fn tokenkit_count(data: *const u8, len: usize, cl100k: boo
             pairs: BinaryHeap::new(),
         };
         let mut count = 0;
+        // 只在本次调用中借用需做 BPE 的片段。长度仅用于选槽，复用前必须核对正文。
+        let mut recent = [("", 0); 32];
         while !text.is_empty() {
             // tiktoken-go v0.8.1 的 ASCII 位图排除了 DEL。它分隔前后片段，自身不产出 token。
             if let Some(rest) = text.strip_prefix('\x7f') {
@@ -226,8 +232,16 @@ pub unsafe extern "C" fn tokenkit_count(data: *const u8, len: usize, cl100k: boo
                 continue;
             }
             let (piece, rest) = text.split_at(piece_len(text, cl100k));
-            count += encoder.count_piece(piece.as_bytes());
             text = rest;
+            if piece.len() == 1 || encoder.rank(piece.as_bytes()).is_some() {
+                count += 1;
+                continue;
+            }
+            let slot = &mut recent[piece.len() % recent.len()];
+            if slot.0 != piece {
+                *slot = (piece, encoder.count_bpe(piece.as_bytes()));
+            }
+            count += slot.1;
         }
         count as isize
     })

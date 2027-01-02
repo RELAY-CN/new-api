@@ -101,6 +101,8 @@ func FuzzCountMatchesTiktoken(f *testing.F) {
 		"", "HelloHTTPServer's v2.3.4567", "I'm I'LL we've They'RE 'ſ",
 		"中文ABC東京DEFghi かな한글🙂！\r\n// next", "ǅaʰ中ABⅥ²３٤e\u0301\u0308",
 		"  \n  \r\n\t  indent\n\n\u00a0\u3000", "\x00\xff\xfe\xc3x", "<|endoftext|>",
+		// 两段同为 16 字节，分别需要 2 和 11 个 token，交替后再重复第一段。
+		"aaaaaaaaaaaaaaaa\nqzxqzxqzxqzxqzxq\naaaaaaaaaaaaaaaa\naaaaaaaaaaaaaaaa",
 	} {
 		f.Add(text)
 	}
