@@ -229,23 +229,54 @@ func TestConvertResponseDirectAndMultiHopConverters(t *testing.T) {
 	assert.Equal(t, 11, toGemini.Usage.TotalTokens)
 }
 
-func TestConvertResponsePreservesClaudeToolInputNumbers(t *testing.T) {
+func TestConvertResponsePreservesToolInputNumbers(t *testing.T) {
 	const arguments = `{"ids":[9007199254740993,-9007199254740993,0.1234567890123456789]}`
 	encoded, err := kitutil.Marshal(arguments)
 	require.NoError(t, err)
-	result, err := ConvertResponse(nil, nil, types.RelayFormatClaude, &dto.OpenAIResponsesResponse{
+	response := &dto.OpenAIResponsesResponse{
 		Model: "gpt-test", Status: []byte(`"completed"`),
 		Output: []dto.ResponsesOutput{{
 			Type: "function_call", ID: "fc_1", CallId: "call_1", Name: "lookup",
 			Status: "completed", Arguments: encoded,
 		}},
-	})
+	}
+	for _, target := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini} {
+		t.Run(string(target), func(t *testing.T) {
+			result, err := ConvertResponse(t.Context(), nil, target, response)
+			require.NoError(t, err)
+			var input any
+			switch out := result.Value.(type) {
+			case *dto.ClaudeResponse:
+				require.Len(t, out.Content, 1)
+				input = out.Content[0].Input
+			case *dto.GeminiChatResponse:
+				require.Len(t, out.Candidates, 1)
+				parts := out.Candidates[0].Content.Parts
+				require.Len(t, parts, 1)
+				require.NotNil(t, parts[0].FunctionCall)
+				input = parts[0].FunctionCall.Arguments
+			}
+			raw, err := kitutil.Marshal(input)
+			require.NoError(t, err)
+			assert.Equal(t, arguments, string(raw))
+		})
+	}
+}
+
+func TestChatToGeminiStreamPreservesSplitToolNumbers(t *testing.T) {
+	state, err := NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatGemini, ResponseStreamOptions{})
 	require.NoError(t, err)
-	response := result.Value.(*dto.ClaudeResponse)
-	require.Len(t, response.Content, 1)
-	input, err := kitutil.Marshal(response.Content[0].Input)
+	first := chatStreamChunk(`{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"lookup","arguments":"{\"ids\":[90071992547"}}]}}]}`)
+	last := chatStreamChunk(`{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"40993,0.1234567890123456789]}"}}]},"finish_reason":"tool_calls"}]}`)
+	results, err := ConvertStreamResponseChunk(t.Context(), nil, state, first)
 	require.NoError(t, err)
-	assert.Equal(t, arguments, string(input))
+	assert.Empty(t, results)
+	results, err = ConvertStreamResponseChunk(t.Context(), nil, state, last)
+	require.NoError(t, err)
+	require.Len(t, results, 1)
+	wire, err := kitutil.Marshal(results[0].Value)
+	require.NoError(t, err)
+	assert.Contains(t, string(wire), `"args":{"ids":[9007199254740993,0.1234567890123456789]}`)
 }
 
 func TestConvertResponsePreservesInterleavedResponsesBlocksForClaude(t *testing.T) {

@@ -1122,9 +1122,13 @@ func TestConvertRequestResponsesToolHistoryPreservesNumbers(t *testing.T) {
 				{"type": "function_call_output", "call_id": "call_1", "output": tc.output},
 			}),
 		}
-		for _, target := range []types.RelayFormat{types.RelayFormatClaude, types.RelayFormatGemini, types.RelayFormatOpenAI} {
-			t.Run(string(target)+"/"+tc.name, func(t *testing.T) {
-				result, err := ConvertRequest(t.Context(), nil, target, req)
+		for _, path := range [][]types.RelayFormat{
+			{types.RelayFormatClaude}, {types.RelayFormatGemini}, {types.RelayFormatOpenAI},
+			{types.RelayFormatOpenAI, types.RelayFormatClaude},
+			{types.RelayFormatOpenAI, types.RelayFormatGemini},
+		} {
+			t.Run(fmt.Sprint(path)+"/"+tc.name, func(t *testing.T) {
+				result, err := ConvertRequestVia(t.Context(), nil, req, path...)
 				require.NoError(t, err)
 				wire, err := kitutil.Marshal(result.Value)
 				require.NoError(t, err)
@@ -1134,6 +1138,21 @@ func TestConvertRequestResponsesToolHistoryPreservesNumbers(t *testing.T) {
 			})
 		}
 	}
+}
+
+func TestConvertRequestChatToolArgumentsWithTrailingData(t *testing.T) {
+	message := dto.Message{Role: "assistant"}
+	message.SetToolCalls([]dto.ToolCallRequest{{
+		ID: "call_1", Type: "function", Function: dto.FunctionRequest{Name: "lookup", Arguments: `{"id":42} {}`},
+	}})
+	req := &dto.GeneralOpenAIRequest{Model: "test", MaxTokens: lo.ToPtr(uint(256)), Messages: []dto.Message{message}}
+	_, err := ConvertRequest(t.Context(), nil, types.RelayFormatGemini, req)
+	require.ErrorContains(t, err, "invalid arguments")
+	result, err := ConvertRequest(t.Context(), nil, types.RelayFormatClaude, req)
+	require.NoError(t, err)
+	wire, err := kitutil.Marshal(result.Value)
+	require.NoError(t, err)
+	assert.Contains(t, string(wire), `"input":{}`)
 }
 
 func TestConvertRequestResponsesToGeminiUsesDirectConverter(t *testing.T) {

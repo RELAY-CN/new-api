@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/convmeta"
 	relaymedia "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/media"
+	oairesponses "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/oai_responses"
 	sharedgemini "github.com/QuantumNous/new-api/relaykit/relayconvert/internal/shared/gemini"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert/reasoning"
@@ -210,21 +211,9 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 			} else if val, exists := toolCallIDs[message.ToolCallId]; exists {
 				name = val
 			}
-			var contentMap map[string]any
-			contentStr := message.StringContent()
-
-			if err := kitutil.Unmarshal([]byte(contentStr), &contentMap); err != nil {
-				var contentSlice []any
-				if err := kitutil.Unmarshal([]byte(contentStr), &contentSlice); err == nil {
-					contentMap = map[string]any{"result": contentSlice}
-				} else {
-					contentMap = map[string]any{"content": contentStr}
-				}
-			}
-
 			functionResp := &dto.GeminiFunctionResponse{
 				Name:     name,
-				Response: contentMap,
+				Response: oairesponses.GeminiResponseMap(message.StringContent()),
 			}
 			if message.ToolCallId != "" {
 				id, err := kitutil.Marshal(message.ToolCallId)
@@ -250,7 +239,7 @@ func OpenAIChatRequestToGeminiGenerateContent(c context.Context, textRequest dto
 			for _, call := range message.ParseToolCalls() {
 				args := map[string]any{}
 				if call.Function.Arguments != "" {
-					if kitutil.Unmarshal([]byte(call.Function.Arguments), &args) != nil {
+					if kitutil.UnmarshalUseNumber([]byte(call.Function.Arguments), &args) != nil {
 						return nil, fmt.Errorf("invalid arguments for function %s, args: %s", call.Function.Name, call.Function.Arguments)
 					}
 				}
