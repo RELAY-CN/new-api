@@ -19,3 +19,7 @@ func countEncoded(cl100k bool, text string) (int, error) {
 	}
 	return o200kBase().Count(text)
 }
+
+func estimateText(text string, w *weights) float64 {
+	return estimateGo(text, w)
+}

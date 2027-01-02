@@ -11,6 +11,7 @@ import (
 	"os"
 	"unicode"
 
+	"github.com/QuantumNous/new-api/tokenkit/internal/feature"
 	"github.com/tiktoken-go/tokenizer/codec"
 )
 
@@ -23,8 +24,14 @@ func main() {
 	writeVocab(codec.NewO200kBase(), 199_998)
 
 	classes := make([]byte, unicode.MaxRune+1)
+	features := make([]byte, len(classes))
 	for i := range classes {
 		r := rune(i)
+		features[i] = feature.Classify(r)
+		// 高位记录是否按连续段估算，Rust 无需再维护特征编号和分类优先级。
+		if feature.IsRun(features[i]) {
+			features[i] |= 0x80
+		}
 		switch {
 		case unicode.IsUpper(r) || unicode.IsTitle(r):
 			classes[i] = 'U'
@@ -41,6 +48,9 @@ func main() {
 		}
 	}
 	if err := os.WriteFile("rust/build/classes.bin", classes, 0644); err != nil {
+		log.Fatal(err)
+	}
+	if err := os.WriteFile("rust/build/features.bin", features, 0644); err != nil {
 		log.Fatal(err)
 	}
 }

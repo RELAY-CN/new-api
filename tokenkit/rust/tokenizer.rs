@@ -247,3 +247,35 @@ pub unsafe extern "C" fn tokenkit_count(data: *const u8, len: usize, cl100k: boo
     })
     .unwrap_or(-1)
 }
+
+/// # Safety
+/// 非空输入须为有效 UTF-8，权重数组包含 weight_count 个 f64，两者在调用期间只读。
+#[no_mangle]
+pub unsafe extern "C" fn tokenkit_estimate(
+    data: *const u8,
+    len: usize,
+    weights: *const f64,
+    weight_count: usize,
+) -> f64 {
+    if len == 0 {
+        return 0.0;
+    }
+    panic::catch_unwind(|| {
+        const RUN_FLAG: u8 = 0x80;
+        let features = include_bytes!("build/features.bin");
+        let text = unsafe { str::from_utf8_unchecked(slice::from_raw_parts(data, len)) };
+        let weights = unsafe { slice::from_raw_parts(weights, weight_count) };
+        let mut previous = u8::MAX;
+        let mut count = 0.0;
+        for c in text.chars() {
+            let kind = features[c as usize];
+            // 保持逐字符的浮点累加顺序，避免临界值在 Go 向上取整后少算或多算一个 token。
+            if kind != previous || kind & RUN_FLAG == 0 {
+                count += weights[(kind & !RUN_FLAG) as usize];
+            }
+            previous = kind;
+        }
+        count
+    })
+    .unwrap_or(-1.0)
+}

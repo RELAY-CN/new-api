@@ -11,9 +11,12 @@ package tokenkit
 #cgo linux LDFLAGS: -lgcc_s -lutil -lrt -lpthread -lm -ldl
 #cgo noescape tokenkit_count
 #cgo nocallback tokenkit_count
+#cgo noescape tokenkit_estimate
+#cgo nocallback tokenkit_estimate
 #include <stdint.h>
 #include <stdbool.h>
 intptr_t tokenkit_count(const uint8_t *text, size_t len, bool cl100k);
+double tokenkit_estimate(const uint8_t *text, size_t len, const double *weights, size_t weight_count);
 */
 import "C"
 
@@ -33,4 +36,18 @@ func countEncoded(cl100k bool, text string) (int, error) {
 		panic("tokenkit: Rust tokenizer failed")
 	}
 	return int(n), nil
+}
+
+func estimateText(text string, w *weights) float64 {
+	// 短文本直接查 Go 表更省调用开销。非法 UTF-8 也交给 Go 逐字节处理，避免复制正文。
+	const minRustEstimateBytes = 512
+	if len(text) < minRustEstimateBytes || !utf8.ValidString(text) {
+		return estimateGo(text, w)
+	}
+	data := (*C.uint8_t)(unsafe.Pointer(unsafe.StringData(text)))
+	n := C.tokenkit_estimate(data, C.size_t(len(text)), (*C.double)(unsafe.Pointer(&w[0])), C.size_t(len(w)))
+	if n < 0 {
+		panic("tokenkit: Rust token estimate failed")
+	}
+	return float64(n)
 }

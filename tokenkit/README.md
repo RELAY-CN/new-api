@@ -116,9 +116,12 @@ GOWORK=off go build ./...
 
 `image_test.go` 里的期望值是上游实测值。改动图片规则时，用同样的方法重新测量：同一个请求带图和不带图各发一次，两次 input token 的差就是这张图的消耗。
 
-### 可选的 Rust 精确分词
+### 可选的 Rust 文本计数加速
 
-默认构建使用纯 Go。`tokenkit_rust` 将 `Count` 中的 `cl100k_base` 和 `o200k_base` 预分词、BPE 合并交给 Rust。模型选择、长文本切分和缓存仍由 Go 处理。需要 `CGO_ENABLED=1`、本机 C 编译器和同一目标平台的 `rustc`（Windows 使用 GNU 工具链）。
+默认构建使用纯 Go。启用 `tokenkit_rust` 需要 `CGO_ENABLED=1`、本机 C 编译器和同一目标平台的 `rustc`（Windows 使用 GNU 工具链）。
+
+- `Count` 对 GPT 和 o 系列模型使用 Rust 执行 `cl100k_base` 和 `o200k_base` 预分词及 BPE 合并，Go 负责模型选择、长文本切分和摘要缓存。
+- `Estimate` 和 `EstimateFamily` 对至少 512 字节的有效 UTF-8 文本使用 Rust 逐字符累加权重。短文本和含非法 UTF-8 的输入由 Go 处理。两种构建共用 Go 的字符分类规则、模型权重和取整逻辑。
 
 在 `tokenkit` 目录执行：
 
@@ -126,11 +129,11 @@ GOWORK=off go build ./...
 export GOWORK=off CGO_ENABLED=1
 go generate -tags=tokenkit_rust .
 go test -tags=tokenkit_rust -count=1 ./...
-go test -run='^$' -bench='^BenchmarkCount$' -benchmem .
-go test -tags=tokenkit_rust -run='^$' -bench='^BenchmarkCount$' -benchmem .
+go test -run='^$' -bench='^Benchmark(Count|EstimateFamily)$' -benchmem .
+go test -tags=tokenkit_rust -run='^$' -bench='^Benchmark(Count|EstimateFamily)$' -benchmem .
 ```
 
-生成步骤从当前 `tiktoken-go` 和 Go Unicode 表构建 `rust/build/libtokenkit.a`。修改 Rust 源码、升级词表或切换工具链后重新生成，使用 `go build -a` 强制重新链接静态库。`-benchmem` 只统计 Go 堆分配。
+生成步骤从当前 `tiktoken-go`、Go Unicode 表和 `internal/feature` 构建 `rust/build/libtokenkit.a`。修改 Rust 源码、字符分类或词表，或切换工具链后重新生成，使用 `go build -a` 强制重新链接静态库。`-benchmem` 只统计 Go 堆分配。
 
 构建网关时，在已构建 `web/dist` 的仓库根目录运行 `CGO_ENABLED=1 go build -tags=tokenkit_rust .`。现有 Dockerfile 使用纯 Go 构建。
 

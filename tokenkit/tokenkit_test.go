@@ -49,6 +49,28 @@ func TestEstimateUsesFamilyWeights(t *testing.T) {
 	assert.Zero(t, Estimate("claude-sonnet-5", ""))
 }
 
+func TestEstimateFamilyPreservesFeatureOrder(t *testing.T) {
+	const mixed = "aA12\t中，한글 カナ\nπ∑⁰²①@a?:/#=🙂\r\n\u3000"
+	longText := strings.Repeat("한🌏🙂！aBC42@a\n?", 100)
+	for _, tc := range []struct {
+		family Family
+		mixed  int
+		long   int
+	}{
+		{FamilyClaude, 32, 1601},
+		{FamilyClaude47, 38, 1796},
+		{FamilyGemini, 28, 1302},
+		{FamilyOpenAI, 26, 1288},
+		{FamilyUnknown, 26, 1258},
+	} {
+		assert.Equal(t, tc.mixed, EstimateFamily(tc.family, mixed), tc.family)
+		assert.Equal(t, tc.long, EstimateFamily(tc.family, longText), tc.family)
+	}
+	// 逐字符累加 1.4 两百次后略大于 280，改成按类别相乘会改变向上取整的结果。
+	assert.Equal(t, 281, EstimateFamily(FamilyClaude47, strings.Repeat("中", 200)))
+	assert.Equal(t, 8, EstimateFamily(FamilyClaude47, "x\xff\xfe\xf0\x80\x80Z"))
+}
+
 func TestEstimateSymbolWeights(t *testing.T) {
 	for _, tc := range []struct {
 		text string
