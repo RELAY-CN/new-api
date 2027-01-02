@@ -137,6 +137,31 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 			assert.Equal(t, "456", requests[1].Header.Get("X-Client-Trace"))
 		})
 	}
+	t.Run("Gemini tool media via Responses", func(t *testing.T) {
+		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+		h.upstream.reset()
+		const body = `{"contents":[
+			{"role":"user","parts":[{"text":"read"}]},
+			{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read"}}]},
+			{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read","response":{"ok":true},"parts":[
+				{"inlineData":{"mimeType":"application/pdf","data":"data:application/pdf;base64,JVBERi0xLjc"}}
+			]}}]}
+		]}`
+		result := h.post(t, geminiPath, body)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		requests := h.upstream.captured()
+		require.Len(t, requests, 1)
+		assert.Equal(t, "/v1/responses", requests[0].URL)
+		input := ojson.Get(requests[0].Body, "input").Array()
+		require.NotEmpty(t, input)
+		assert.JSONEq(t, `[{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjc="}]`, input[len(input)-1].Get("content").Raw)
+
+		h.upstream.reset()
+		result = h.post(t, geminiPath, strings.Replace(body, "JVBERi0xLjc", "a!b=", 1))
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	})
 	h.upstream.reset()
 	result := h.post(t, geminiPath, `{"cachedContent":"cachedContents/1",`+gemini[1:])
 	assert.Equal(t, http.StatusBadRequest, result.status, result.body)
