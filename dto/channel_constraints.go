@@ -41,6 +41,7 @@ const (
 	FilterTaskPluginEndpoint  ChannelFilterKind = "task_plugin_endpoint"
 	FilterTaskPluginIdentity  ChannelFilterKind = "task_plugin_identity"
 	FilterResponsesWebSocket  ChannelFilterKind = "responses_websocket"
+	FilterNativeResponses     ChannelFilterKind = "native_responses"
 	FilterFailedChannels      ChannelFilterKind = "failed_channels"
 )
 

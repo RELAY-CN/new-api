@@ -242,7 +242,13 @@ func ClaudeChunkData(c *gin.Context, resp dto.ClaudeResponse, data string) error
 	return writeStreamEvent(c, resp.Type, data)
 }
 
+// ResponsesEventSinkKey 让 WebSocket 桥在 SSE 编码前接收适配器处理过的事件。
+const ResponsesEventSinkKey = "responses_event_sink"
+
 func ResponseChunkData(c *gin.Context, resp dto.ResponsesStreamResponse, data string) error {
+	if sink, ok := c.Get(ResponsesEventSinkKey); ok {
+		return sink.(func(dto.ResponsesStreamResponse, string) error)(resp, data)
+	}
 	return writeStreamEvent(c, resp.Type, data)
 }
 

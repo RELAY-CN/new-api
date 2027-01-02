@@ -104,7 +104,7 @@ func OaiResponsesStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp
 			return
 		}
 		switch streamResponse.Type {
-		case "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
+		case "error", "response.error", "response.failed", "response.incomplete", "response.cancelled", "response.canceled":
 			// 业务结果已由累计器记录，终帧送达后无需等待上游关闭连接。
 			sr.Done()
 		case "response.completed", "response.done":

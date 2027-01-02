@@ -656,6 +656,157 @@ func assertResponsesWSAccounting(t *testing.T, fixture *responsesWSBillingTest, 
 	assert.Equal(t, charged, fixture.user.UsedQuota)
 }
 
+func TestResponsesWebSocketBridgesHTTPStream(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	fixture.channel.SetSetting(dto.ChannelSettings{})
+	require.NoError(t, model.DB.Model(fixture.channel).Update("setting", fixture.channel.Setting).Error)
+	var requests atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "/v1/responses", r.URL.Path)
+		assert.Equal(t, "text/event-stream", r.Header.Get("Accept"))
+		assert.Equal(t, "Bearer upstream-first", r.Header.Get("Authorization"))
+		assert.Empty(t, r.Header.Get("OpenAI-Beta"))
+		var request map[string]any
+		if !assert.NoError(t, common.DecodeJson(r.Body, &request)) {
+			return
+		}
+		assert.Equal(t, true, request["stream"])
+		assert.Equal(t, "gpt-4o", request["model"])
+		for _, key := range []string{"type", "event_id", "stream_id", "generate", "previous_response_id"} {
+			assert.NotContains(t, request, key)
+		}
+		n := requests.Add(1)
+		if n == 2 {
+			assert.Len(t, request["input"], 3)
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, ": keepalive\n\nevent: ping\ndata: {\"type\":\"ping\"}\n\n")
+		fmt.Fprintf(w, "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_%d\"}}\n\n", n)
+		fmt.Fprint(w, "data: {\"type\":\"response.output_text.delta\",\"delta\":\"hi\"}\n\n")
+		fmt.Fprintf(w, `data: {"type":"response.completed","response":{"id":"resp_%d","status":"completed","output":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"hi"}]}],"usage":{"input_tokens":5,"output_tokens":1,"total_tokens":6}}}`+"\n\n", n)
+		w.(http.Flusher).Flush()
+		<-r.Context().Done()
+	}
+	for i, payload := range []string{
+		`{"type":"response.create","model":"ws-billing","stream_id":"s","store":false,"input":[{"role":"user","content":"hello"}]}`,
+		`{"type":"response.create","stream_id":"s","response":{"model":"ws-billing","store":false,"previous_response_id":"resp_1","input":[{"role":"user","content":"again"}]}}`,
+	} {
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(payload)))
+		created := readResponsesWSTestEvent(t, fixture.client)
+		require.Equal(t, "response.created", created["type"], "%v", created)
+		assert.Equal(t, "s", created["stream_id"])
+		if i == 1 {
+			assert.Equal(t, "resp_1", created["response"].(map[string]any)["previous_response_id"])
+		}
+		delta := readResponsesWSTestEvent(t, fixture.client)
+		assert.Equal(t, "hi", delta["delta"])
+		assert.Equal(t, "s", delta["stream_id"])
+		terminal := readResponsesWSTestEvent(t, fixture.client)
+		assert.Equal(t, "response.completed", terminal["type"])
+		assert.Equal(t, "s", terminal["stream_id"])
+	}
+	fixture.closeAndWait(t)
+	assert.Zero(t, fixture.connections.Load())
+	assert.Equal(t, int32(2), requests.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+}
+
+func TestResponsesWebSocketSSEWarmupAndCancel(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	fixture.channel.SetSetting(dto.ChannelSettings{PassThroughBodyEnabled: true})
+	require.NoError(t, model.DB.Model(fixture.channel).Update("setting", fixture.channel.Setting).Error)
+	started := make(chan struct{})
+	stopped := make(chan struct{})
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		var request map[string]any
+		assert.NoError(t, common.DecodeJson(r.Body, &request))
+		assert.Equal(t, true, request["stream"])
+		assert.Equal(t, "preserved", request["vendor_field"])
+		assert.Len(t, request["input"], 2)
+		assert.NotContains(t, request, "previous_response_id")
+		close(started)
+		<-r.Context().Done()
+		close(stopped)
+	}
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"history","generate":false}`)))
+	require.Equal(t, "response.created", readResponsesWSTestEvent(t, fixture.client)["type"])
+	warm := readResponsesWSTestEvent(t, fixture.client)
+	require.Equal(t, "response.completed", warm["type"])
+	id := warm["response"].(map[string]any)["id"]
+	require.NoError(t, fixture.client.WriteJSON(gin.H{"type": "response.create", "stream_id": "s2", "model": "ws-billing", "input": "next", "previous_response_id": id, "vendor_field": "preserved"}))
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("upstream did not receive create")
+	}
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.cancel","stream_id":"s2"}`)))
+	cancelled := readResponsesWSTestEvent(t, fixture.client)
+	require.Equal(t, "response.cancelled", cancelled["type"])
+	assert.Equal(t, "s2", cancelled["stream_id"])
+	select {
+	case <-stopped:
+	case <-time.After(3 * time.Second):
+		t.Fatal("cancel did not reach HTTP upstream")
+	}
+	fixture.closeAndWait(t)
+	require.NoError(t, service.WaitBillingRefunds(t.Context()))
+	assertResponsesWSAccounting(t, fixture, nil)
+}
+
+func TestResponsesWebSocketNewAPIRouteRejectionUsesSSE(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, func(ws *websocket.Conn, _ *http.Request) {
+		_, _, err := ws.ReadMessage()
+		if assert.NoError(t, err) {
+			assert.NoError(t, ws.WriteMessage(websocket.TextMessage, []byte(`{"type":"error","status":503,"error":{"code":"model_not_found","type":"new_api_error","message":"no websocket channel"}}`)))
+		}
+	})
+	require.NoError(t, model.DB.Model(fixture.channel).Update("type", constant.ChannelTypeNewAPI).Error)
+	var posts atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, http.MethodPost, r.Method)
+		assert.Equal(t, "Bearer upstream-first", r.Header.Get("Authorization"))
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprintf(w, `data: {"type":"response.completed","response":{"id":"resp_%d","status":"completed","output":[],"usage":{"input_tokens":10,"output_tokens":1}}}`+"\n\n", posts.Add(1))
+	}
+	for range 2 {
+		require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hello"}`)))
+		terminal := readResponsesWSTestEvent(t, fixture.client)
+		require.Equal(t, "response.completed", terminal["type"], "%v", terminal)
+	}
+	fixture.closeAndWait(t)
+	assert.Equal(t, int32(1), fixture.connections.Load())
+	assert.Equal(t, int32(2), posts.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000, 1000})
+}
+
+func TestResponsesWebSocketRejectedUpgradeUsesSSEAndReportsTruncation(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	var upgrades, posts atomic.Int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if websocket.IsWebSocketUpgrade(r) {
+			upgrades.Add(1)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		posts.Add(1)
+		w.Header().Set("Content-Type", "text/event-stream")
+		fmt.Fprint(w, `data: {"type":"response.created","response":{"id":"resp_partial"}}`+"\n\ndata: [DONE]\n\n")
+	}))
+	defer upstream.Close()
+	require.NoError(t, model.DB.Model(fixture.channel).Updates(map[string]any{"base_url": upstream.URL, "type": constant.ChannelTypeSub2API}).Error)
+	require.NoError(t, fixture.client.WriteMessage(websocket.TextMessage, []byte(`{"type":"response.create","model":"ws-billing","input":"hello"}`)))
+	created := readResponsesWSTestEvent(t, fixture.client)
+	require.Equal(t, "response.created", created["type"], "%v", created)
+	failure := readResponsesWSTestEvent(t, fixture.client)
+	assert.Equal(t, "error", failure["type"])
+	assert.Equal(t, float64(http.StatusBadGateway), failure["status"])
+	fixture.closeAndWait(t)
+	assert.Equal(t, int32(1), upgrades.Load())
+	assert.Equal(t, int32(1), posts.Load())
+	assertResponsesWSAccounting(t, fixture, []int{1000})
+}
+
 func TestResponsesWebSocketReusesConnectionAndSettlesEachRequest(t *testing.T) {
 	type upstreamRequest struct {
 		Authorization      string
