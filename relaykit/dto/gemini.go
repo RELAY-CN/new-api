@@ -24,14 +24,17 @@ type GeminiChatRequest struct {
 	ContinuationToken  json.RawMessage            `json:"continuationToken,omitempty"`
 }
 
-// UnmarshalJSON allows GeminiChatRequest to accept both snake_case and camelCase fields.
+// UnmarshalJSON 将 Gemini 请求的两种字段命名统一到同一份配置，供校验、估算和转发使用。
 func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	type Alias GeminiChatRequest
 	var aux struct {
 		Alias
-		ToolConfigSnake        *ToolConfig        `json:"tool_config"`
-		SystemInstructionSnake *GeminiChatContent `json:"system_instruction,omitempty"`
-		ContinuationTokenSnake json.RawMessage    `json:"continuation_token,omitempty"`
+		GenerationConfigSnake  *GeminiChatGenerationConfig `json:"generation_config"`
+		SafetySettingsSnake    []GeminiChatSafetySettings  `json:"safety_settings"`
+		CachedContentSnake     string                      `json:"cached_content"`
+		ToolConfigSnake        *ToolConfig                 `json:"tool_config"`
+		SystemInstructionSnake *GeminiChatContent          `json:"system_instruction,omitempty"`
+		ContinuationTokenSnake json.RawMessage             `json:"continuation_token,omitempty"`
 	}
 
 	if err := kitutil.Unmarshal(data, &aux); err != nil {
@@ -39,6 +42,13 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	}
 
 	*r = GeminiChatRequest(aux.Alias)
+	if aux.GenerationConfigSnake != nil {
+		r.GenerationConfig = *aux.GenerationConfigSnake
+	}
+	if aux.SafetySettingsSnake != nil {
+		r.SafetySettings = aux.SafetySettingsSnake
+	}
+	r.CachedContent = cmp.Or(aux.CachedContentSnake, r.CachedContent)
 	r.ToolConfig = cmp.Or(aux.ToolConfigSnake, r.ToolConfig)
 	if aux.SystemInstructionSnake != nil {
 		r.SystemInstructions = aux.SystemInstructionSnake
