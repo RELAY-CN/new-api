@@ -205,6 +205,14 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 		assert.JSONEq(t, `[{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjc="}]`, input[len(input)-1].Get("content").Raw)
 
 		h.upstream.reset()
+		protoBody := strings.NewReplacer(`"functionCall"`, `"function_call"`, `"functionResponse"`, `"function_response"`).Replace(body)
+		result = h.post(t, geminiPath, protoBody)
+		require.Equal(t, http.StatusOK, result.status, result.body)
+		protoRequests := h.upstream.captured()
+		require.Len(t, protoRequests, 1)
+		assert.JSONEq(t, ojson.Get(requests[0].Body, "input").Raw, ojson.Get(protoRequests[0].Body, "input").Raw)
+
+		h.upstream.reset()
 		result = h.post(t, geminiPath, strings.Replace(body, "JVBERi0xLjc", "a!b=", 1))
 		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
 		assert.Zero(t, result.quota)

@@ -1113,6 +1113,50 @@ func TestConvertResponseToResponsesRestoresRecordedCustomTools(t *testing.T) {
 	}
 }
 
+func TestGeminiStreamFunctionArguments(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, last string
+	}{
+		{
+			name: "complete arguments with explicit final flag",
+			last: `{"functionCall":{"name":"read","id":"c1","args":{"path":"main.go","limit":0,"raw":false,"extra":null},"willContinue":false}}`,
+		},
+		{
+			name:  "partial arguments with original proto names",
+			first: `{"function_call":{"name":"read","id":"c1","partial_args":[{"json_path":"$.path","string_value":"main","will_continue":true}],"will_continue":true}}`,
+			last: `{"function_call":{"partial_args":[
+				{"json_path":"$.path","string_value":".go"},{"json_path":"$.limit","number_value":0},
+				{"json_path":"$.raw","bool_value":false},{"json_path":"$.extra","null_value":null}
+			],"will_continue":false}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, err := NewResponseStreamState(types.RelayFormatGemini, types.RelayFormatOpenAI, ResponseStreamOptions{})
+			require.NoError(t, err)
+			if tc.first != "" {
+				first := geminiStreamChunk(`{"candidates":[{"content":{"parts":[` + tc.first + `]}}]}`)
+				results, err := ConvertStreamResponseChunk(t.Context(), nil, state, first)
+				require.NoError(t, err)
+				assert.Empty(t, results)
+			}
+			last := geminiStreamChunk(`{"candidates":[{"content":{"parts":[` + tc.last + `]},"finishReason":"STOP"}]}`)
+			results, err := ConvertStreamResponseChunk(t.Context(), nil, state, last)
+			require.NoError(t, err)
+			require.Len(t, results, 2)
+			choices := results[0].Value.(*dto.ChatCompletionsStreamResponse).Choices
+			require.Len(t, choices, 1)
+			require.Len(t, choices[0].Delta.ToolCalls, 1)
+			call := choices[0].Delta.ToolCalls[0]
+			assert.Equal(t, "c1", call.ID)
+			assert.Equal(t, "read", call.Function.Name)
+			assert.JSONEq(t, `{"path":"main.go","limit":0,"raw":false,"extra":null}`, call.Function.Arguments)
+			terminal := results[1].Value.(*dto.ChatCompletionsStreamResponse).Choices
+			require.Len(t, terminal, 1)
+			assert.Equal(t, &types.FinishReasonToolCalls, terminal[0].FinishReason)
+		})
+	}
+}
+
 func TestGeminiToolCallFinishReason(t *testing.T) {
 	for _, tc := range []struct {
 		reason, chat, messages, responses string

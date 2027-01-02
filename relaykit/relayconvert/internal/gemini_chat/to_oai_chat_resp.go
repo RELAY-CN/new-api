@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	kitutil "github.com/QuantumNous/new-api/relaykit/relayconvert/kitutil"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/samber/lo"
 )
 
 func UsageFromGeminiMetadata(metadata *dto.GeminiUsageMetadata, fallbackPromptTokens int) *dto.Usage {
@@ -496,7 +497,9 @@ func (s *GeminiToChatStreamState) preparePartialFunctionCalls(response *dto.Gemi
 		parts := make([]dto.GeminiPart, 0, len(candidate.Content.Parts))
 		for _, part := range candidate.Content.Parts {
 			call := part.FunctionCall
-			if call == nil || (s.partialToolByCandidate[candidate.Index] == nil && call.WillContinue == nil && len(call.PartialArgs) == 0) {
+			pending := s.partialToolByCandidate[candidate.Index] != nil
+			// 显式 false 也能结束一次完整调用，只有分片或待拼接的调用才需要重建 args。
+			if call == nil || (!pending && len(call.PartialArgs) == 0 && !lo.FromPtr(call.WillContinue)) {
 				parts = append(parts, part)
 				continue
 			}

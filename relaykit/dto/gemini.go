@@ -1,6 +1,7 @@
 package dto
 
 import (
+	"cmp"
 	"encoding/json"
 	"maps"
 	"net/http"
@@ -302,6 +303,25 @@ type FunctionCall struct {
 	WillContinue *bool              `json:"willContinue,omitempty"`
 }
 
+// UnmarshalJSON 兼容 Gemini 函数调用的两种字段命名，保留 args 中的原始数字。
+func (c *FunctionCall) UnmarshalJSON(data []byte) error {
+	type fields FunctionCall
+	var aux struct {
+		fields
+		PartialArgsSnake  []GeminiPartialArg `json:"partial_args"`
+		WillContinueSnake *bool              `json:"will_continue"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*c = FunctionCall(aux.fields)
+	if aux.PartialArgsSnake != nil {
+		c.PartialArgs = aux.PartialArgsSnake
+	}
+	c.WillContinue = cmp.Or(aux.WillContinueSnake, c.WillContinue)
+	return nil
+}
+
 type GeminiPartialArg struct {
 	JSONPath     string          `json:"jsonPath"`
 	NumberValue  *float64        `json:"numberValue,omitempty"`
@@ -311,6 +331,34 @@ type GeminiPartialArg struct {
 	WillContinue *bool           `json:"willContinue,omitempty"`
 }
 
+// UnmarshalJSON 兼容参数分片的原始 proto 字段名，保留显式零值和空值。
+func (p *GeminiPartialArg) UnmarshalJSON(data []byte) error {
+	type fields GeminiPartialArg
+	var aux struct {
+		fields
+		JSONPathSnake     string          `json:"json_path"`
+		NumberValueSnake  *float64        `json:"number_value"`
+		StringValueSnake  *string         `json:"string_value"`
+		BoolValueSnake    *bool           `json:"bool_value"`
+		NullValueSnake    json.RawMessage `json:"null_value"`
+		WillContinueSnake *bool           `json:"will_continue"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*p = GeminiPartialArg(aux.fields)
+	p.JSONPath = cmp.Or(aux.JSONPathSnake, p.JSONPath)
+	p.NumberValue = cmp.Or(aux.NumberValueSnake, p.NumberValue)
+	p.StringValue = cmp.Or(aux.StringValueSnake, p.StringValue)
+	p.BoolValue = cmp.Or(aux.BoolValueSnake, p.BoolValue)
+	p.WillContinue = cmp.Or(aux.WillContinueSnake, p.WillContinue)
+	// null_value 本身就是分片的值，不能按缺失字段处理。
+	if aux.NullValueSnake != nil {
+		p.NullValue = aux.NullValueSnake
+	}
+	return nil
+}
+
 type GeminiFunctionResponse struct {
 	Name         string          `json:"name"`
 	Response     map[string]any  `json:"response"`
@@ -318,6 +366,21 @@ type GeminiFunctionResponse struct {
 	Scheduling   json.RawMessage `json:"scheduling,omitempty"`
 	Parts        json.RawMessage `json:"parts,omitempty"`
 	ID           json.RawMessage `json:"id,omitempty"`
+}
+
+// UnmarshalJSON 兼容异步工具的延续标记，保留结构化结果中的原始数字。
+func (r *GeminiFunctionResponse) UnmarshalJSON(data []byte) error {
+	type fields GeminiFunctionResponse
+	var aux struct {
+		fields
+		WillContinueSnake json.RawMessage `json:"will_continue"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*r = GeminiFunctionResponse(aux.fields)
+	r.WillContinue = mergeRawJSON(r.WillContinue, aux.WillContinueSnake)
+	return nil
 }
 
 type GeminiPartExecutableCode struct {
@@ -379,7 +442,7 @@ type GeminiPart struct {
 	explicitEmptyText bool
 }
 
-// UnmarshalJSON 接受媒体与服务器工具字段的 camelCase 和 snake_case 写法。
+// UnmarshalJSON 接受媒体、函数和服务器工具字段的 camelCase 和 snake_case 写法。
 func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	// Alias to avoid recursion during unmarshalling
 	type Alias GeminiPart
@@ -394,10 +457,12 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 		ThoughtSignatureSnake json.RawMessage   `json:"thought_signature,omitempty"`
 		ToolCallSnake         json.RawMessage   `json:"tool_call,omitempty"`
 		ToolResponseSnake     json.RawMessage   `json:"tool_response,omitempty"`
+
+		FunctionCallSnake     *FunctionCall           `json:"function_call"`
+		FunctionResponseSnake *GeminiFunctionResponse `json:"function_response"`
 	}
 
-	// 请求回放与响应共用 Part，函数参数和工具结果中的数字都要原样转发。
-	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
 		return err
 	}
 
@@ -409,6 +474,8 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 	}
 
 	// 非空 snake_case 优先；缺失或 null 不覆盖已有 camelCase 内容。
+	p.FunctionCall = cmp.Or(aux.FunctionCallSnake, p.FunctionCall)
+	p.FunctionResponse = cmp.Or(aux.FunctionResponseSnake, p.FunctionResponse)
 	if aux.InlineDataSnake != nil {
 		p.InlineData = aux.InlineDataSnake
 	}

@@ -107,6 +107,22 @@ func TestGeminiPartPreservesMediaAndServerToolFields(t *testing.T) {
 	}
 }
 
+func TestGeminiFunctionPartsReplayWithCanonicalNames(t *testing.T) {
+	const raw = `{"contents":[
+		{"role":"model","parts":[{"function_call":{"id":"c1","name":"read","args":{"page_id":9007199254740993}},"thought_signature":"sig"}]},
+		{"role":"user","parts":[{"function_response":{"id":"c1","name":"read","response":{"is_done":false},"will_continue":false}}]}
+	]}`
+	var request GeminiChatRequest
+	require.NoError(t, kitutil.UnmarshalJsonStr(raw, &request))
+	encoded, err := kitutil.Marshal(request.Contents)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"page_id":9007199254740993`)
+	assert.JSONEq(t, `[
+		{"role":"model","parts":[{"functionCall":{"id":"c1","name":"read","args":{"page_id":9007199254740993}},"thoughtSignature":"sig"}]},
+		{"role":"user","parts":[{"functionResponse":{"id":"c1","name":"read","response":{"is_done":false},"willContinue":false}}]}
+	]`, string(encoded))
+}
+
 func TestGeminiResponseToolTracesDecodeForReplay(t *testing.T) {
 	const raw = `{
 		"candidates": [{
