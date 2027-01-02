@@ -167,13 +167,21 @@ func WithFirstResponsePredicate(pred func(data string) bool) StreamScannerOption
 	}
 }
 
-func isAgentStream(c *gin.Context, info *relaycommon.RelayInfo) bool {
-	if !info.IsStream || !isAgentStreamClient(c) {
+func isTextStream(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if !info.IsStream || c == nil || c.Request == nil || c.Request.URL == nil {
 		return false
 	}
 	return (info.RelayFormat == types.RelayFormatOpenAIResponses && c.Request.URL.Path == "/v1/responses") ||
 		(info.RelayFormat == types.RelayFormatClaude && c.Request.URL.Path == "/v1/messages") ||
-		(info.RelayFormat == types.RelayFormatGemini && ((info.ChannelMeta != nil && info.OpenAICompatibility) || isGoogleGeminiSDKClient(c)))
+		(info.RelayFormat == types.RelayFormatOpenAI && c.Request.URL.Path == "/v1/chat/completions")
+}
+
+func isAgentStream(c *gin.Context, info *relaycommon.RelayInfo) bool {
+	if !info.IsStream || !isAgentStreamClient(c) {
+		return false
+	}
+	return isTextStream(c, info) || (info.RelayFormat == types.RelayFormatGemini &&
+		((info.ChannelMeta != nil && info.OpenAICompatibility) || isGoogleGeminiSDKClient(c)))
 }
 
 // StreamIdleTimeout 只计算上游静默时间，下游心跳不能延长等待。
@@ -202,8 +210,11 @@ func StreamPingInterval(c *gin.Context, info *relaycommon.RelayInfo) time.Durati
 			interval = DefaultPingInterval
 		}
 	}
-	// 代理链路需要在下游空闲超时前收到事件，保留管理员设置的更短间隔。
-	if (interval == 0 || interval > DefaultPingInterval) && isAgentStream(c, info) {
+	if interval > 0 && interval <= DefaultPingInterval {
+		return interval
+	}
+	// Cloudflare 转发时可能丢失客户端标识，CF-Ray 只触发下游保活，不延长上游等待。
+	if isAgentStream(c, info) || (isTextStream(c, info) && c.GetHeader("CF-Ray") != "") {
 		return DefaultPingInterval
 	}
 	return interval

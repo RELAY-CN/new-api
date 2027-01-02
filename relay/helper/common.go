@@ -211,7 +211,7 @@ func SetEventStreamHeaders(c *gin.Context) {
 	}
 
 	c.Writer.Header().Set("Content-Type", "text/event-stream")
-	c.Writer.Header().Set("Cache-Control", "no-cache")
+	c.Writer.Header().Set("Cache-Control", "no-cache, no-transform")
 	c.Writer.Header().Set("Connection", "keep-alive")
 	c.Writer.Header().Set("Transfer-Encoding", "chunked")
 	c.Writer.Header().Set("X-Accel-Buffering", "no")
@@ -364,7 +364,8 @@ func isAgentStreamClient(c *gin.Context) bool {
 		return false
 	}
 	ua := strings.ToLower(c.Request.UserAgent())
-	return strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") || strings.HasPrefix(ua, "claude-cli/") ||
+	return ua == "magpie" || strings.HasPrefix(ua, "magpie/") || strings.HasPrefix(ua, "codex") ||
+		strings.HasPrefix(ua, "claude-cli/") || strings.HasPrefix(ua, "claude-code/") ||
 		strings.HasPrefix(strings.ToLower(c.GetHeader("Originator")), "codex") || isGoogleGeminiSDKClient(c)
 }
 
