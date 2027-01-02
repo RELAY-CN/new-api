@@ -8,6 +8,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestGeminiChatRequestTopLevelProtoFields(t *testing.T) {
+	var request GeminiChatRequest
+	require.NoError(t, kitutil.UnmarshalJsonStr(`{
+		"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+		"generation_config":{"max_output_tokens":256,"temperature":0,"response_logprobs":false},
+		"safety_settings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_LOW_AND_ABOVE"}],
+		"cached_content":"cachedContents/1"
+	}`, &request))
+	assert.Equal(t, 256, request.GetTokenCountMeta().MaxTokens)
+	encoded, err := kitutil.Marshal(request)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{
+		"contents":[{"role":"user","parts":[{"text":"hi"}]}],
+		"generationConfig":{"maxOutputTokens":256,"temperature":0,"responseLogprobs":false},
+		"safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_LOW_AND_ABOVE"}],
+		"cachedContent":"cachedContents/1"
+	}`, string(encoded))
+}
+
 func TestGeminiChatGenerationConfigPreservesExplicitZeroValuesCamelCase(t *testing.T) {
 	raw := []byte(`{
 		"contents":[{"role":"user","parts":[{"text":"hello"}]}],

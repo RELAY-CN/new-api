@@ -226,11 +226,13 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 		assert.Zero(t, result.quota)
 		assert.Empty(t, h.upstream.captured())
 	})
-	h.upstream.reset()
-	result := h.post(t, geminiPath, `{"cachedContent":"cachedContents/1",`+gemini[1:])
-	assert.Equal(t, http.StatusBadRequest, result.status, result.body)
-	assert.Zero(t, result.quota)
-	assert.Empty(t, h.upstream.captured())
+	for _, field := range []string{"cachedContent", "cached_content"} {
+		h.upstream.reset()
+		result := h.post(t, geminiPath, `{"`+field+`":"cachedContents/1",`+gemini[1:])
+		assert.Equal(t, http.StatusBadRequest, result.status, result.body)
+		assert.Zero(t, result.quota)
+		assert.Empty(t, h.upstream.captured())
+	}
 
 	settings.ChatCompletionsToResponsesPolicy.Enabled = false
 	ch := h.newChannel(constant.ChannelTypeCodex, `{"access_token":"test","account_id":"test"}`)
@@ -239,7 +241,7 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 	h.upstream.respond = respondWith(http.StatusOK, "text/event-stream",
 		`data: {"type":"response.output_text.delta","delta":"hi"}`+"\n\n"+
 			`data: {"type":"response.completed","response":`+reply+`}`+"\n\n")
-	result = h.post(t, "/v1/messages", claude)
+	result := h.post(t, "/v1/messages", claude)
 	require.Equal(t, http.StatusOK, result.status, result.body)
 	assert.Equal(t, "hi", ojson.Get(result.body, "content.0.text").String(), result.body)
 	assert.Positive(t, result.quota)
