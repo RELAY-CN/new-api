@@ -237,9 +237,9 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 			}).Error)
 			zero := 0.0
 			fingerprintResult, err := common.Marshal(fingerprintTaskResult{Entries: []fingerprintTaskEntry{
-				{Model: "shared", Group: "default", FingerprintResult: service.FingerprintResult{Candidate: "candidate-public", Probability: 0.82, ReasoningAccuracy: &zero}},
-				{Model: "shared", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-internal", Probability: 0.76}},
-				{Model: "private-only", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-private", Probability: 0.94}},
+				{Model: "shared", Group: "default", FingerprintResult: service.FingerprintResult{Candidate: "candidate-public", Probability: new(0.82), ReasoningAccuracy: &zero}},
+				{Model: "shared", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-internal", Probability: new(0.76)}},
+				{Model: "private-only", Group: "internal", FingerprintResult: service.FingerprintResult{Candidate: "candidate-private", Probability: new(0.94)}},
 			}})
 			require.NoError(t, err)
 			require.NoError(t, db.Create(&model.SystemTask{
@@ -278,6 +278,31 @@ func TestModelSquareGroupVisibility(t *testing.T) {
 			assert.Equal(t, "internal", allowed.Fingerprint.Groups[0].Group)
 			assert.Equal(t, "candidate-internal", allowed.Fingerprint.Groups[0].Candidate)
 			assert.Nil(t, allowed.Fingerprint.Groups[0].ReasoningAccuracy)
+
+			ch := &model.Channel{Id: 1, Status: common.ChannelStatusEnabled, Models: "shared,other", Group: "default"}
+			manual := service.FingerprintResult{Candidate: "manual", Probability: new(0.93)}
+			require.NoError(t, saveManualFingerprint(t.Context(), ch, "shared", manual))
+			require.NoError(t, saveManualFingerprint(t.Context(), ch, "other", manual))
+			require.NoError(t, saveManualFingerprint(t.Context(), ch, "shared", service.FingerprintResult{Candidate: "partial"}))
+			var count int64
+			require.NoError(t, db.Model(&model.SystemTask{}).Where("type = ?", model.SystemTaskTypeManualFingerprint).Count(&count).Error)
+			assert.Equal(t, int64(2), count)
+			latest, err := model.GetLatestSystemTask(model.SystemTaskTypeFingerprintTest)
+			require.NoError(t, err)
+			require.NotNil(t, latest)
+			assert.Equal(t, "fingerprint-next", latest.TaskID, "manual results must not change the next scheduled run")
+			require.NoError(t, db.Create(&model.SystemTask{
+				TaskID: "failed", Type: model.SystemTaskTypeFingerprintTest, Status: model.SystemTaskStatusFailed, Result: string(fingerprintResult),
+			}).Error)
+			merged := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath, "internal")
+			require.NotNil(t, merged.Fingerprint)
+			require.Len(t, merged.Fingerprint.Groups, 2)
+			assert.Equal(t, "manual", merged.Fingerprint.Groups[0].Candidate)
+			assert.Equal(t, "candidate-internal", merged.Fingerprint.Groups[1].Candidate)
+			guestDetail := modelSquareData[modelPerfMetricsResponse](t, GetPerfMetrics, detailPath, "")
+			require.NotNil(t, guestDetail.Fingerprint)
+			require.Len(t, guestDetail.Fingerprint.Groups, 1)
+			assert.Equal(t, "manual", guestDetail.Fingerprint.Groups[0].Candidate)
 
 			require.NoError(t, setting.UpdateUserUsableGroupsByJSONString(`{}`))
 			assert.Empty(t, modelSquareData[[]model.Pricing](t, GetPricing, "/api/pricing", ""))

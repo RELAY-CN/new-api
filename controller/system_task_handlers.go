@@ -49,19 +49,18 @@ func (systemTaskCleanupHandler) Run(ctx context.Context, task *model.SystemTask,
 	finishSystemTaskHandler(task, runnerID, status, map[string]int64{"deleted_count": deleted}, err)
 }
 
-// channelTestHandler runs the scheduled "test all channels" job. Enablement and
-// cadence still come from the monitor settings; only the execution path moved
-// into the system task runner.
+// 旧配置可能只有启用开关。没有明确选择渠道时不创建定时任务。
 type channelTestHandler struct{}
 
 func (channelTestHandler) Type() string { return model.SystemTaskTypeChannelTest }
 
 func (channelTestHandler) Enabled() bool {
-	return operation_setting.GetMonitorSetting().AutoTestChannelEnabled
+	s := model.CurrentRequestPolicy().Monitor
+	return s.AutoTestChannelEnabled && len(s.ChannelTestTargets) > 0
 }
 
 func (channelTestHandler) Interval() time.Duration {
-	minutes := operation_setting.GetMonitorSetting().AutoTestChannelMinutes
+	minutes := model.CurrentRequestPolicy().Monitor.AutoTestChannelMinutes
 	if minutes <= 0 {
 		minutes = 10
 	}
@@ -100,11 +99,12 @@ type fingerprintTestHandler struct{}
 func (fingerprintTestHandler) Type() string { return model.SystemTaskTypeFingerprintTest }
 
 func (fingerprintTestHandler) Enabled() bool {
-	return operation_setting.GetMonitorSetting().AutoTestFingerprintEnabled
+	s := model.CurrentRequestPolicy().Monitor
+	return s.AutoTestFingerprintEnabled && len(s.FingerprintTestTargets) > 0
 }
 
 func (fingerprintTestHandler) Interval() time.Duration {
-	return (channelTestHandler{}).Interval()
+	return time.Duration(model.CurrentRequestPolicy().Monitor.AutoTestFingerprintMinutes) * time.Minute
 }
 
 func (fingerprintTestHandler) NewPayload() any { return nil }
