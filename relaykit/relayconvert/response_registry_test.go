@@ -263,6 +263,46 @@ func TestConvertResponsePreservesToolInputNumbers(t *testing.T) {
 	}
 }
 
+func TestResponsesMCPPreservesToolInputNumbers(t *testing.T) {
+	const args = `{"values":[9007199254740993,0.1234567890123456789]}`
+	call := dto.ResponsesOutput{
+		Type: "mcp_call", ID: "mcp_1", ServerLabel: "catalog", Name: "lookup", Status: "completed",
+		Arguments: mustRawMessage(t, args), Output: mustRawMessage(t, "found"),
+	}
+	response := &dto.OpenAIResponsesResponse{
+		Model: "test", Status: []byte(`"completed"`), Output: []dto.ResponsesOutput{call},
+	}
+	result, err := ConvertResponse(t.Context(), nil, types.RelayFormatClaude, response)
+	require.NoError(t, err)
+	blocks := result.Value.(*dto.ClaudeResponse).Content
+	require.Len(t, blocks, 2)
+	assert.Equal(t, "mcp_tool_use", blocks[0].Type)
+	assert.Equal(t, call.ID, blocks[0].Id)
+	assert.Equal(t, args, string(mustRawMessage(t, blocks[0].Input)))
+	assert.Equal(t, "mcp_tool_result", blocks[1].Type)
+	assert.Equal(t, call.ID, blocks[1].ToolUseId)
+	assert.Equal(t, "found", blocks[1].Content)
+
+	response.Output = append(response.Output, dto.ResponsesOutput{
+		Type: "message", Role: "assistant", Content: []dto.ResponsesOutputContent{{Type: "output_text", Text: "answer"}},
+	})
+	result, err = ConvertResponse(t.Context(), nil, types.RelayFormatClaude, response)
+	require.NoError(t, err)
+	withText := result.Value.(*dto.ClaudeResponse).Content
+	require.Len(t, withText, 3)
+	assert.Equal(t, blocks, withText[:2])
+	assert.Equal(t, "answer", withText[2].GetText())
+
+	history, err := ConvertRequest(t.Context(), nil, types.RelayFormatClaude, &dto.OpenAIResponsesRequest{
+		Model: "test", MaxOutputTokens: kitutil.GetPointer(uint(256)),
+		Input: mustRawMessage(t, []any{map[string]any{"role": "user", "content": "lookup"}, call}),
+	})
+	require.NoError(t, err)
+	messages := history.Value.(*dto.ClaudeRequest).Messages
+	require.Len(t, messages, 2)
+	assert.Contains(t, string(mustRawMessage(t, messages[1].Content)), `"input":`+args)
+}
+
 func TestChatToGeminiStreamPreservesSplitToolNumbers(t *testing.T) {
 	state, err := NewResponseStreamState(types.RelayFormatOpenAI, types.RelayFormatGemini, ResponseStreamOptions{})
 	require.NoError(t, err)

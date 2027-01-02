@@ -605,6 +605,10 @@ func mergeClaudeContent(regular []dto.ClaudeMediaMessage, hosted []positionedCla
 	if len(hosted) == 0 {
 		return regular, nil
 	}
+	// 原响应只有托管工具时，正文转换器为临时空响应补的占位文本不应随工具回放。
+	if len(set.RegularPositions) == 0 {
+		regular = nil
+	}
 	if len(regular) == len(set.RegularPositions) {
 		byPosition := make(map[int][]dto.ClaudeMediaMessage, len(hosted))
 		for _, item := range hosted {
