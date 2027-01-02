@@ -22,6 +22,7 @@ import (
 // the runtime globals updated by the same write never disagree with it.
 type RequestPolicySnapshot struct {
 	Affinity        operation_setting.ChannelAffinitySetting
+	Monitor         operation_setting.MonitorSetting
 	RetryTimes      int
 	RetryCodes      []operation_setting.StatusCodeRange
 	StatusRetry     operation_setting.StatusRetryPolicy
@@ -67,16 +68,8 @@ func requestPolicyDefaultOptions() map[string]string {
 }
 
 func IsRequestPolicyOption(key string) bool {
-	if strings.HasPrefix(key, "channel_affinity_setting.") {
-		return true
-	}
-	switch key {
-	case "StatusRetryEnabled", "StatusRetryCodes", "StatusRetryMax", "StatusRetryMode", "StatusRetryIntervalMs", "StatusRetryMinMs", "StatusRetryMaxMs":
-		return true
-	case "AutomaticEnableChannelEnabled", "ChannelDisableThreshold", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_fingerprint_enabled", "monitor_setting.auto_test_channel_minutes", "monitor_setting.channel_test_concurrency", "monitor_setting.channel_test_mode", "RetryTimes", "AutomaticRetryStatusCodes", "AutomaticDisableChannelEnabled", "AutomaticDisableStatusCodes", "AutomaticDisableKeywords":
-		return true
-	}
-	return false
+	_, ok := requestPolicyDefaults[key]
+	return ok || strings.HasPrefix(key, "channel_affinity_setting.")
 }
 
 func CurrentRequestPolicy() *RequestPolicySnapshot {
@@ -94,12 +87,7 @@ func CurrentRequestPolicy() *RequestPolicySnapshot {
 func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, error) {
 	defaults := requestPolicyDefaults
 
-	raw := make(map[string]string)
-	for key, value := range defaults {
-		if IsRequestPolicyOption(key) {
-			raw[key] = value
-		}
-	}
+	raw := maps.Clone(defaults)
 	maps.Copy(raw, options)
 	snapshot := &RequestPolicySnapshot{Options: raw}
 	affinityFields := map[string]string{}
@@ -151,27 +139,18 @@ func BuildRequestPolicy(options map[string]string) (*RequestPolicySnapshot, erro
 		return nil, err
 	}
 	snapshot.DisableKeywords = strings.Split(raw["AutomaticDisableKeywords"], "\n")
-	for _, key := range []string{"AutomaticEnableChannelEnabled", "monitor_setting.auto_test_channel_enabled", "monitor_setting.auto_test_fingerprint_enabled"} {
-		if _, err := strconv.ParseBool(raw[key]); err != nil {
-			return nil, fmt.Errorf("invalid boolean: %s", key)
-		}
+	if _, err := strconv.ParseBool(raw["AutomaticEnableChannelEnabled"]); err != nil {
+		return nil, fmt.Errorf("invalid boolean: AutomaticEnableChannelEnabled")
 	}
-	if err := operation_setting.ValidateChannelTestConcurrency(raw["monitor_setting.channel_test_concurrency"]); err != nil {
-		return nil, err
-	}
-	for _, key := range []string{"ChannelDisableThreshold", "monitor_setting.auto_test_channel_minutes"} {
-		if raw[key] == "" && key == "ChannelDisableThreshold" {
-			continue
-		}
-		value, err := strconv.ParseFloat(raw[key], 64)
+	if threshold := raw["ChannelDisableThreshold"]; threshold != "" {
+		value, err := strconv.ParseFloat(threshold, 64)
 		if err != nil || value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
-			return nil, fmt.Errorf("invalid numeric value: %s", key)
+			return nil, fmt.Errorf("invalid numeric value: ChannelDisableThreshold")
 		}
 	}
-	switch raw["monitor_setting.channel_test_mode"] {
-	case "scheduled_all", "auto_ban_only", "passive_recovery":
-	default:
-		return nil, fmt.Errorf("invalid channel test mode")
+	snapshot.Monitor, err = operation_setting.ParseMonitorSetting(raw)
+	if err != nil {
+		return nil, err
 	}
 
 	if snapshot.Affinity.MaxEntries < 0 || snapshot.Affinity.DefaultTTLSeconds < 0 {

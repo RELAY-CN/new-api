@@ -135,6 +135,9 @@ func TestChannelIDMaintenanceDatabaseMatrix(t *testing.T) {
 			auditJSON := `{"op":{"action":"channel.copy","params":{"id":5,"sourceId":2}},"audit_info":{"route":"/api/channel/:id","path":"/api/channel/5","params":{"id":"5"}}}`
 			require.NoError(t, db.Table("audit_logs").Create(map[string]any{"event_id": "copy", "other": auditJSON, "content": "original audit text"}).Error)
 			require.NoError(t, db.Create(&Option{Key: channelIDReorderOptionKey, Value: `{"channel_ids":[2,5]}`}).Error)
+			for _, key := range []string{"monitor_setting.channel_test_targets", "monitor_setting.fingerprint_test_targets"} {
+				require.NoError(t, db.Create(&Option{Key: key, Value: `[{"channel_id":5,"models":["alpha"]},{"channel_id":99,"models":[]}]`}).Error)
+			}
 			require.NoError(t, db.Create(&AuthFlow{TokenHash: "login", Purpose: AuthFlowPurposePluginLogin, Payload: `{"channel_id":5}`, ExpiresAt: time.Now().Add(time.Hour)}).Error)
 			require.NoError(t, db.Create(&AuthFlow{TokenHash: "proof", Purpose: AuthFlowPurposeSecurityProof, Payload: `{}`, ExpiresAt: time.Now().Add(time.Hour)}).Error)
 			require.NoError(t, db.Create(&AuthFlow{TokenHash: "unrelated", Purpose: AuthFlowPurposeOAuth, Payload: `{"channel_id":9000}`, ExpiresAt: time.Now().Add(time.Hour)}).Error)
@@ -168,6 +171,11 @@ func TestChannelIDMaintenanceDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, "first-key", channels[0].Key)
 			assert.Equal(t, 2, channels[1].Id)
 			assert.Equal(t, "second-key", channels[1].Key)
+			for _, key := range []string{"monitor_setting.channel_test_targets", "monitor_setting.fingerprint_test_targets"} {
+				var option Option
+				require.NoError(t, db.Where(map[string]any{"key": key}).First(&option).Error)
+				assert.JSONEq(t, `[{"channel_id":2,"models":["alpha"]}]`, option.Value)
+			}
 			var ids []int
 			require.NoError(t, db.Model(&Ability{}).Order("channel_id").Pluck("channel_id", &ids).Error)
 			assert.Equal(t, []int{1, 2}, ids)

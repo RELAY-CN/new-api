@@ -28,7 +28,6 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
-	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/samber/lo"
 )
@@ -50,23 +49,16 @@ type fingerprintTaskResult struct {
 }
 
 func runFingerprintTestTask(ctx context.Context) (fingerprintTaskResult, error) {
-	abilities, err := model.GetAllEnableAbilityWithChannels()
+	s := model.CurrentRequestPolicy().Monitor
+	if !s.AutoTestFingerprintEnabled {
+		return fingerprintTaskResult{}, nil
+	}
+	channels, names, err := scheduledTestChannels(s.FingerprintTestTargets)
 	if err != nil {
 		return fingerprintTaskResult{}, err
 	}
-	channels, err := model.GetAllChannels(0, 0, true, false)
-	if err != nil {
-		return fingerprintTaskResult{}, err
-	}
-	groups := []string{"auto"}
-	for group := range ratio_setting.GetGroupRatioCopy() {
-		if group != "" && group != "all" && group != "auto" {
-			groups = append(groups, group)
-		}
-	}
-	targets := selectFingerprintTargets(abilities, channels, groups)
 	channels = slices.DeleteFunc(channels, func(channel *model.Channel) bool {
-		return len(targets[channel.Id]) == 0
+		return channel.Status != common.ChannelStatusEnabled
 	})
 	if len(channels) == 0 {
 		return fingerprintTaskResult{}, nil
@@ -76,30 +68,28 @@ func runFingerprintTestTask(ctx context.Context) (fingerprintTaskResult, error) 
 		return fingerprintTaskResult{}, err
 	}
 
-	// 和测活共用并发上限、取消和请求间隔，不改变渠道状态或响应时间。
+	// 显式选中的每个渠道模型都要采样，展示时才按分组优先级择优。
 	var result fingerprintTaskResult
+	var successes []fingerprintDetection
 	var mu sync.Mutex
-	concurrency := operation_setting.GetMonitorSetting().ChannelTestConcurrency
-	summary := runChannelTestWorkers(ctx, channels, concurrency, func(ctx context.Context, channel *model.Channel) channelTestSummary {
+	summary := runChannelTestWorkers(ctx, channels, s.FingerprintTestConcurrency, func(ctx context.Context, channel *model.Channel) channelTestSummary {
 		var counts channelTestSummary
-		for name, groups := range targets[channel.Id] {
+		for _, name := range names[channel.Id] {
 			if ctx.Err() != nil {
 				break
 			}
-			detected, err := detectChannelFingerprint(ctx, channel, userID, name, "")
+			detected, err := detectChannelFingerprint(ctx, channel, userID, name, "", s.FingerprintOptions)
 			if errors.Is(err, errFingerprintUnsupported) {
 				continue
 			}
 			counts.Tested++
-			if err != nil {
+			if err != nil || detected.Probability == nil {
 				counts.Failed++
 				continue
 			}
 			counts.Succeeded++
 			mu.Lock()
-			for _, group := range groups {
-				result.Entries = append(result.Entries, fingerprintTaskEntry{Model: name, Group: group, FingerprintResult: *detected})
-			}
+			successes = append(successes, fingerprintDetection{channel: channel, model: name, result: detected.FingerprintResult})
 			mu.Unlock()
 		}
 		return counts
@@ -111,73 +101,95 @@ func runFingerprintTestTask(ctx context.Context) (fingerprintTaskResult, error) 
 	if result.Failed > 0 && result.Succeeded == 0 {
 		return result, common.NewMessage("No fingerprint analysis available.")
 	}
-	slices.SortFunc(result.Entries, func(left, right fingerprintTaskEntry) int {
-		if comparison := cmp.Compare(left.Model, right.Model); comparison != 0 {
-			return comparison
-		}
-		return cmp.Compare(left.Group, right.Group)
-	})
-	if err := validateFingerprintTaskResult(result); err != nil {
+	result.Entries = fingerprintEntries(successes)
+	if _, err := encodeFingerprintTaskResult(result); err != nil {
 		return fingerprintTaskResult{}, err
 	}
 	return result, nil
 }
 
-// 先按模型和分组选出渠道，再合并落到同一上游的分组，避免通配渠道重复计费。
-func selectFingerprintTargets(abilities []model.AbilityWithChannel, channels []*model.Channel, groups []string) map[int]map[string][]string {
-	enabled := make(map[int]bool, len(channels))
-	for _, channel := range channels {
-		enabled[channel.Id] = channel.Status == common.ChannelStatusEnabled
-	}
-	type target struct{ name, group string }
-	selected := make(map[target]model.Ability)
-	for _, ability := range abilities {
-		if !ability.Enabled || !enabled[ability.ChannelId] {
-			continue
-		}
-		applicable := groups
-		if ability.Group != "all" {
-			if !slices.Contains(groups, ability.Group) {
-				continue
-			}
-			applicable = []string{ability.Group}
-		}
-		for _, group := range applicable {
-			key := target{ability.Model, group}
-			current, exists := selected[key]
-			if !exists || preferFingerprintTarget(ability.Ability, current) {
-				selected[key] = ability.Ability
-			}
-		}
-	}
-	byChannel := make(map[int]map[string][]string)
-	for key, ability := range selected {
-		if byChannel[ability.ChannelId] == nil {
-			byChannel[ability.ChannelId] = make(map[string][]string)
-		}
-		models := byChannel[ability.ChannelId]
-		models[key.name] = append(models[key.name], key.group)
-	}
-	return byChannel
+type fingerprintDetection struct {
+	channel *model.Channel
+	model   string
+	result  service.FingerprintResult
 }
 
-func preferFingerprintTarget(candidate, current model.Ability) bool {
-	if candidate.Group != current.Group {
-		return candidate.Group != "all"
+// 手动检测只记录有校准概率的成功摘要，单独的任务类型避免推迟下一轮调度。
+func saveManualFingerprint(ctx context.Context, channel *model.Channel, name string, detected service.FingerprintResult) error {
+	if detected.Probability == nil || channel.Status != common.ChannelStatusEnabled {
+		return nil
+	}
+	entries := fingerprintEntries([]fingerprintDetection{{channel: channel, model: name, result: detected}})
+	if len(entries) == 0 {
+		return nil
+	}
+	result := fingerprintTaskResult{Tested: 1, Succeeded: 1, Entries: entries}
+	encoded, err := encodeFingerprintTaskResult(result)
+	if err != nil {
+		return err
+	}
+	id, err := model.GenerateSystemTaskID()
+	if err != nil {
+		return err
+	}
+	return model.DB.WithContext(ctx).Create(&model.SystemTask{
+		TaskID: id, Type: model.SystemTaskTypeManualFingerprint,
+		Status: model.SystemTaskStatusSucceeded, Result: string(encoded),
+	}).Error
+}
+
+// 同一份成功结果可服务多个分组。明确分组优先于通配分组，同优先级按渠道 ID 稳定选择。
+func fingerprintEntries(successes []fingerprintDetection) []fingerprintTaskEntry {
+	groups := []string{"auto"}
+	for group := range ratio_setting.GetGroupRatioCopy() {
+		if group != "" && group != "all" && group != "auto" {
+			groups = append(groups, group)
+		}
+	}
+	type target struct{ name, group string }
+	selected := make(map[target]fingerprintDetection)
+	for _, detection := range successes {
+		ch := detection.channel
+		channelGroups := ch.GetGroups()
+		for _, group := range groups {
+			exact := slices.Contains(channelGroups, group)
+			if !exact && !slices.Contains(channelGroups, "all") {
+				continue
+			}
+			key := target{detection.model, group}
+			current := selected[key].channel
+			if current == nil || preferFingerprintTarget(ch, current, group) {
+				selected[key] = detection
+			}
+		}
+	}
+	entries := make([]fingerprintTaskEntry, 0, len(selected))
+	for key, detection := range selected {
+		entries = append(entries, fingerprintTaskEntry{Model: key.name, Group: key.group, FingerprintResult: detection.result})
+	}
+	slices.SortFunc(entries, func(left, right fingerprintTaskEntry) int {
+		return cmp.Or(cmp.Compare(left.Model, right.Model), cmp.Compare(left.Group, right.Group))
+	})
+	return entries
+}
+
+func preferFingerprintTarget(candidate, current *model.Channel, group string) bool {
+	if exact := slices.Contains(candidate.GetGroups(), group); exact != slices.Contains(current.GetGroups(), group) {
+		return exact
 	}
 	if priority, old := lo.FromPtr(candidate.Priority), lo.FromPtr(current.Priority); priority != old {
 		return priority > old
 	}
-	return candidate.ChannelId < current.ChannelId
+	return candidate.Id < current.Id
 }
 
-func validateFingerprintTaskResult(result fingerprintTaskResult) error {
+func encodeFingerprintTaskResult(result fingerprintTaskResult) ([]byte, error) {
 	encoded, err := common.Marshal(result)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if len(encoded) > maxFingerprintTaskResultBytes {
-		return errors.New("fingerprint result exceeds the system task storage limit")
+		return nil, errors.New("fingerprint result exceeds the system task storage limit")
 	}
-	return nil
+	return encoded, nil
 }

@@ -75,9 +75,15 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			require.NoError(t, db.Raw(query).Scan(&version).Error)
 			t.Logf("database version: %s", version)
 			rules := `[{"name":"session","model_regex":[".*"],"key_sources":[{"type":"request_header","key":"X-Session"}],"ttl_seconds":0,"skip_retry_on_failure":false,"include_using_group":false,"param_override_template":{"temperature":0},"future_field":{"enabled":false}}]`
+			const healthTargets = `[{"channel_id":7,"models":["alpha","beta"]}]`
+			const fingerprintTargets = `[{"channel_id":9,"models":[]}]`
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{
 				"RetryTimes": "2", "channel_affinity_setting.rules": rules,
 				"monitor_setting.auto_test_fingerprint_enabled": "true",
+				"monitor_setting.auto_test_fingerprint_minutes": "27",
+				"monitor_setting.channel_test_targets":          healthTargets,
+				"monitor_setting.fingerprint_test_targets":      fingerprintTargets,
+				"monitor_setting.fingerprint_options":           `{"stream":false,"parallel":false,"strict":true,"tokenizer":true,"image":true,"websocket":true}`,
 				"StatusRetryEnabled":                            "true", "StatusRetryCodes": "429,500-599", "StatusRetryMax": "6",
 				"StatusRetryMode": "random", "StatusRetryMinMs": "80", "StatusRetryMaxMs": "100",
 			}))
@@ -92,6 +98,8 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"])
 			LoadOptionsFromDatabase()
 			LoadOptionsFromDatabase()
+			assert.JSONEq(t, healthTargets, CurrentRequestPolicy().Options["monitor_setting.channel_test_targets"])
+			assert.JSONEq(t, fingerprintTargets, CurrentRequestPolicy().Options["monitor_setting.fingerprint_test_targets"])
 			assert.Equal(t, rules, CurrentRequestPolicy().Options["channel_affinity_setting.rules"], "legacy rule JSON survives reloads without dropping extension fields")
 			require.NoError(t, UpdateRequestPolicyOptions(map[string]string{"channel_affinity_setting.session_mode": "strict"}))
 			LoadOptionsFromDatabase()
@@ -107,6 +115,14 @@ func TestRequestPolicyDatabaseMatrix(t *testing.T) {
 				{"StatusRetryEnabled": "1"}, {"StatusRetryCodes": ""}, {"StatusRetryCodes": "200,429"},
 				{"StatusRetryCodes": "504,524"}, {"StatusRetryCodes": "599-600"}, {"StatusRetryMode": "unknown"},
 				{"monitor_setting.auto_test_fingerprint_enabled": "not-a-bool"},
+				{"monitor_setting.auto_test_fingerprint_minutes": "0"},
+				{"monitor_setting.channel_test_targets": `[{"channel_id":0,"models":[]}]`},
+				{"monitor_setting.channel_test_targets": `[{"channel_id":2,"models":[" "]}]`},
+				{"monitor_setting.channel_test_targets": `[{"channel_id":2,"models":["a","a"]}]`},
+				{"monitor_setting.fingerprint_test_targets": `[{"channel_id":1,"models":[]},{"channel_id":1,"models":["b"]}]`},
+				{"monitor_setting.fingerprint_test_targets": `[{"channel_id":2,"model":["alpha"]}]`},
+				{"monitor_setting.fingerprint_options": `{"strict":"false"}`},
+				{"monitor_setting.fingerprint_options": `null`},
 				{"StatusRetryMax": "0"}, {"StatusRetryMax": "100"}, {"StatusRetryMax": "1.1"},
 				{"StatusRetryIntervalMs": "0"}, {"StatusRetryMinMs": "101"}, {"StatusRetryMaxMs": "300001"},
 			} {

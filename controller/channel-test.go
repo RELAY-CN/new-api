@@ -41,16 +41,20 @@ import (
 )
 
 type testResult struct {
-	context     *gin.Context
-	localErr    error
-	newAPIError *types.NewAPIError
-	answer      string
+	context        *gin.Context
+	localErr       error
+	newAPIError    *types.NewAPIError
+	answer         string
+	promptTokens   int
+	upstreamStatus int
 }
 
 type channelTestPrompt struct {
 	system      string
 	user        string
 	fingerprint bool
+	websocket   bool
+	image       string
 }
 
 // 测活和指纹采样共用各协议的消息格式。仅采样需要更长的输出，普通测活沿用原有上限。
@@ -62,6 +66,12 @@ func (prompt channelTestPrompt) apply(request dto.Request) error {
 	switch req := request.(type) {
 	case *dto.GeneralOpenAIRequest:
 		req.Messages = []dto.Message{{Role: "user", Content: prompt.user}}
+		if prompt.image != "" {
+			req.Messages[0].Content = []dto.MediaContent{
+				{Type: "text", Text: prompt.user},
+				{Type: "image_url", ImageUrl: &dto.MessageImageUrl{Url: "data:image/png;base64," + prompt.image}},
+			}
+		}
 		if prompt.system != "" {
 			req.Messages = append([]dto.Message{{Role: "system", Content: prompt.system}}, req.Messages...)
 		}
@@ -73,7 +83,14 @@ func (prompt channelTestPrompt) apply(request dto.Request) error {
 			}
 		}
 	case *dto.OpenAIResponsesRequest:
-		input, err := common.Marshal([]dto.Message{{Role: "user", Content: prompt.user}})
+		message := dto.Message{Role: "user", Content: prompt.user}
+		if prompt.image != "" {
+			message.Content = []dto.MediaContent{
+				{Type: "input_text", Text: prompt.user},
+				{Type: "input_image", ImageUrl: "data:image/png;base64," + prompt.image},
+			}
+		}
+		input, err := common.Marshal([]dto.Message{message})
 		if err != nil {
 			return err
 		}
@@ -89,6 +106,12 @@ func (prompt channelTestPrompt) apply(request dto.Request) error {
 		}
 	case *dto.ClaudeRequest:
 		req.Messages = []dto.ClaudeMessage{{Role: "user", Content: prompt.user}}
+		if prompt.image != "" {
+			req.Messages[0].Content = []dto.ClaudeMediaMessage{
+				{Type: "image", Source: &dto.ClaudeMessageSource{Type: "base64", MediaType: "image/png", Data: prompt.image}},
+				{Type: "text", Text: &prompt.user},
+			}
+		}
 		if prompt.system != "" {
 			req.System = prompt.system
 		}
@@ -97,6 +120,9 @@ func (prompt channelTestPrompt) apply(request dto.Request) error {
 		}
 	case *dto.GeminiChatRequest:
 		req.Contents = []dto.GeminiChatContent{{Role: "user", Parts: []dto.GeminiPart{{Text: prompt.user}}}}
+		if prompt.image != "" {
+			req.Contents[0].Parts = append(req.Contents[0].Parts, dto.GeminiPart{InlineData: &dto.GeminiInlineData{MimeType: "image/png", Data: prompt.image}})
+		}
 		if prompt.system != "" {
 			req.SystemInstructions = &dto.GeminiChatContent{Parts: []dto.GeminiPart{{Text: prompt.system}}}
 		}
@@ -529,7 +555,12 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 
 	requestBody := bytes.NewBuffer(jsonData)
 	c.Request.Body = io.NopCloser(bytes.NewBuffer(jsonData))
-	resp, err := adaptor.DoRequest(c, info, requestBody)
+	var resp any
+	if prompt.websocket {
+		resp, err = relay.SampleResponsesWebSocket(c, adaptor, info, jsonData)
+	} else {
+		resp, err = adaptor.DoRequest(c, info, requestBody)
+	}
 	if err != nil {
 		return testResult{
 			context:     c,
@@ -553,10 +584,22 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 				sanitizeFetchModelsError(err, info.ApiKey),
 			))
 			return testResult{
-				context:     c,
-				localErr:    err,
-				newAPIError: types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
+				context:        c,
+				localErr:       err,
+				upstreamStatus: httpResp.StatusCode,
+				newAPIError:    types.NewOpenAIError(err, types.ErrorCodeBadResponse, http.StatusInternalServerError),
 			}
+		}
+		if prompt.fingerprint {
+			// 有些渠道忽略 stream 并直接返回 JSON，另一些渠道会强制返回 SSE。
+			contentType, _, _ := strings.Cut(httpResp.Header.Get("Content-Type"), ";")
+			switch strings.ToLower(strings.TrimSpace(contentType)) {
+			case "application/json":
+				info.IsStream = false
+			case "text/event-stream":
+				info.IsStream = true
+			}
+			isStream = info.IsStream
 		}
 	}
 	usageA, respErr := adaptor.DoResponse(c, httpResp, info)
@@ -575,13 +618,16 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 			newAPIError: types.NewOpenAIError(usageErr, types.ErrorCodeBadResponseBody, http.StatusInternalServerError),
 		}
 	}
-	result := w.Result()
-	respBody, err := readTestResponseBody(result.Body, isStream)
-	if err != nil {
-		return testResult{
-			context:     c,
-			localErr:    err,
-			newAPIError: types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError),
+	// 指纹需要流尾的回答和完成事件，普通测活仍只读取日志预览。
+	respBody := w.Body.Bytes()
+	if !prompt.fingerprint {
+		respBody, err = readTestResponseBody(w.Result().Body, isStream)
+		if err != nil {
+			return testResult{
+				context:     c,
+				localErr:    err,
+				newAPIError: types.NewOpenAIError(err, types.ErrorCodeReadResponseBodyFailed, http.StatusInternalServerError),
+			}
 		}
 	}
 	if bodyErr := validateTestResponseBody(respBody, isStream); bodyErr != nil {
@@ -612,9 +658,17 @@ func testChannelWithPrompt(ctx context.Context, channel *model.Channel, testUser
 		Other:            other,
 	})
 	if prompt.fingerprint {
+		// 适配器可能在上游中断后仍补发 [DONE]，只有真正完成的采样才能交给评分器。
+		if isStream && (info.StreamStatus.FailedOrInterrupted() || info.StreamStatus.HasErrors() || !info.StreamStatus.IsNormalEnd()) {
+			return testResult{context: c, localErr: common.NewMessage("No fingerprint analysis available.")}
+		}
 		// 只把可见回答交给本机评分器，避免在日志中保存整轮采样内容。
 		answer, err := fingerprintAnswer(relayFormat, respBody)
-		return testResult{context: c, answer: answer, localErr: err}
+		result := testResult{context: c, answer: answer, localErr: err}
+		if usageA != nil && usageA != (*dto.Usage)(nil) && !common.GetContextKeyBool(c, constant.ContextKeyLocalCountTokens) {
+			result.promptTokens = usage.PromptTokens
+		}
+		return result
 	}
 	common.SysLog(common.LogText("testing channel #%d, response: \n%s", channel.Id, string(respBody)))
 	return testResult{
@@ -672,28 +726,20 @@ func buildTestLogOther(c *gin.Context, info *relaycommon.RelayInfo, priceData ho
 func coerceTestUsage(usageAny any, isStream bool, estimatePromptTokens int) (*dto.Usage, error) {
 	switch u := usageAny.(type) {
 	case *dto.Usage:
-		return u, nil
+		if u != nil {
+			return u, nil
+		}
 	case dto.Usage:
 		return &u, nil
-	case nil:
-		if !isStream {
-			return nil, errors.New("usage is nil")
-		}
-		usage := &dto.Usage{
-			PromptTokens: estimatePromptTokens,
-		}
-		usage.TotalTokens = usage.PromptTokens
-		return usage, nil
 	default:
-		if !isStream {
+		if usageAny != nil && !isStream {
 			return nil, fmt.Errorf("invalid usage type: %T", usageAny)
 		}
-		usage := &dto.Usage{
-			PromptTokens: estimatePromptTokens,
-		}
-		usage.TotalTokens = usage.PromptTokens
-		return usage, nil
 	}
+	if !isStream {
+		return nil, errors.New("usage is nil")
+	}
+	return &dto.Usage{PromptTokens: estimatePromptTokens, TotalTokens: estimatePromptTokens}, nil
 }
 
 func readTestResponseBody(body io.ReadCloser, isStream bool) ([]byte, error) {
@@ -987,8 +1033,18 @@ func TestChannel(c *gin.Context) {
 	}
 	// 指纹会产生多次上游调用，只有显式请求才执行，也不更新连通性延迟。
 	if c.Query("fingerprint") == "true" {
-		result, err := detectChannelFingerprint(requestCtx, channel, testUserID, testModel, endpointType)
+		options := operation_setting.DefaultFingerprintOptions()
+		if err := c.ShouldBindQuery(&options); err != nil {
+			common.ApiErrorT(c, "Invalid parameters")
+			return
+		}
+		testModel = resolveChannelTestModel(channel, testModel)
+		result, err := detectChannelFingerprint(requestCtx, channel, testUserID, testModel, endpointType, options)
 		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if err := saveManualFingerprint(requestCtx, channel, testModel, result.FingerprintResult); err != nil {
 			common.ApiError(c, err)
 			return
 		}
@@ -1064,28 +1120,25 @@ type channelTestSummary struct {
 	Enabled   int `json:"enabled"`
 }
 
-func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
+func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, names []string, testUserID int, allowDisable bool, disableThreshold int64) channelTestSummary {
 	summary := channelTestSummary{}
-	isChannelEnabled := channel.Status == common.ChannelStatusEnabled
-	tik := time.Now()
-	result := testChannel(ctx, channel, testUserID, "", "", shouldUseStreamForAutomaticChannelTest(channel))
-	milliseconds := time.Since(tik).Milliseconds()
-	if ctx.Err() != nil {
-		return summary
-	}
-
-	summary.Tested++
-
-	shouldBanChannel := false
-	newAPIError := result.newAPIError
-	if newAPIError != nil {
-		shouldBanChannel = service.ShouldDisableChannel(result.newAPIError)
-	}
-
-	if common.AutomaticDisableChannelEnabled && !shouldBanChannel {
-		if milliseconds > disableThreshold {
-			// The reason is stored with the channel and sent in the disable
-			// notice; no request states a language here.
+	var key string
+	var maxLatency int64
+	for _, name := range names {
+		if ctx.Err() != nil {
+			return summary
+		}
+		tik := time.Now()
+		result := testChannel(ctx, channel, testUserID, name, "", shouldUseStreamForAutomaticChannelTest(channel))
+		milliseconds := time.Since(tik).Milliseconds()
+		if ctx.Err() != nil {
+			return summary
+		}
+		maxLatency = max(maxLatency, milliseconds)
+		summary.Tested++
+		newAPIError := result.newAPIError
+		shouldBanChannel := service.ShouldDisableChannel(newAPIError)
+		if common.AutomaticDisableChannelEnabled && !shouldBanChannel && milliseconds > disableThreshold {
 			err := errors.New(i18n.Translate("", i18n.MsgChannelResponseTimeExceeded, map[string]any{
 				"Seconds":   fmt.Sprintf("%.2f", float64(milliseconds)/1000.0),
 				"Threshold": fmt.Sprintf("%.2f", float64(disableThreshold)/1000.0),
@@ -1093,25 +1146,26 @@ func testChannelForHealthCheck(ctx context.Context, channel *model.Channel, test
 			newAPIError = types.NewOpenAIError(err, types.ErrorCodeChannelResponseTimeExceeded, http.StatusRequestTimeout)
 			shouldBanChannel = true
 		}
+		if result.localErr == nil && newAPIError == nil {
+			summary.Succeeded++
+		} else {
+			summary.Failed++
+		}
+		if result.context != nil {
+			key = common.GetContextKeyString(result.context, constant.ContextKeyChannelKey)
+		}
+		if allowDisable && channel.Status == common.ChannelStatusEnabled && shouldBanChannel && channel.GetAutoBan() && result.context != nil {
+			processChannelError(result.context, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, key, channel.GetAutoBan()), newAPIError, nil)
+			summary.Disabled++
+			break
+		}
 	}
-
-	if newAPIError == nil {
-		summary.Succeeded++
-	} else {
-		summary.Failed++
-	}
-
-	if allowDisable && isChannelEnabled && shouldBanChannel && channel.GetAutoBan() {
-		processChannelError(result.context, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, nil)
-		summary.Disabled++
-	}
-
-	if result.localErr == nil && !isChannelEnabled && service.ShouldEnableChannel(newAPIError, channel.Status) {
-		service.EnableChannel(channel.Id, common.GetContextKeyString(result.context, constant.ContextKeyChannelKey), channel.Name)
+	// 同一渠道的选中模型串行测活，全部通过后只执行一次恢复。
+	if summary.Succeeded > 0 && summary.Failed == 0 && service.ShouldEnableChannel(nil, channel.Status) {
+		service.EnableChannel(channel.Id, key, channel.Name)
 		summary.Enabled++
 	}
-
-	channel.UpdateResponseTime(milliseconds)
+	channel.UpdateResponseTime(maxLatency)
 	return summary
 }
 
@@ -1211,7 +1265,7 @@ func runChannelTestWorkers(
 // performChannelTests runs channel health checks with the configured bounded
 // concurrency and honors cancellation when a system-task runner loses its
 // lease.
-func performChannelTests(ctx context.Context, channels []*model.Channel, testUserID int, allowDisable bool, concurrency int, report func(processed, total int)) channelTestSummary {
+func performChannelTests(ctx context.Context, channels []*model.Channel, names map[int][]string, testUserID int, allowDisable bool, concurrency int, report func(processed, total int)) channelTestSummary {
 	if ctx == nil {
 		ctx = context.Background()
 	}
@@ -1224,7 +1278,11 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 		channels,
 		concurrency,
 		func(ctx context.Context, channel *model.Channel) channelTestSummary {
-			return testChannelForHealthCheck(ctx, channel, testUserID, allowDisable, disableThreshold)
+			models := names[channel.Id]
+			if names == nil {
+				models = []string{""} // 手动“测试全部”沿用每个渠道的默认模型。
+			}
+			return testChannelForHealthCheck(ctx, channel, models, testUserID, allowDisable, disableThreshold)
 		},
 		report,
 	)
@@ -1240,27 +1298,74 @@ func performChannelTests(ctx context.Context, channels []*model.Channel, testUse
 // completion. Cross-instance execution is guarded by the system task per-type
 // lock, so no process-local guard is needed.
 func runChannelTestTask(ctx context.Context, mode string, notify bool, report func(processed, total int)) (channelTestSummary, error) {
+	s := model.CurrentRequestPolicy().Monitor
+	var channels []*model.Channel
+	var names map[int][]string
+	var err error
+	if strings.TrimSpace(mode) == "" {
+		if !s.AutoTestChannelEnabled {
+			return channelTestSummary{}, nil
+		}
+		mode = s.ChannelTestMode
+		channels, names, err = scheduledTestChannels(s.ChannelTestTargets)
+	} else {
+		channels, err = model.GetAllChannels(0, 0, true, false)
+	}
+	if err != nil || len(channels) == 0 {
+		return channelTestSummary{}, err
+	}
 	testUserID, err := resolveChannelTestUserID(nil)
 	if err != nil {
 		return channelTestSummary{}, err
 	}
-	channels, err := model.GetAllChannels(0, 0, true, false)
-	if err != nil {
-		return channelTestSummary{}, err
-	}
-	if strings.TrimSpace(mode) == "" {
-		mode = operation_setting.GetMonitorSetting().ChannelTestMode
-	}
 	selected := selectChannelsForAutomaticTest(channels, mode)
 	allowDisable := mode != operation_setting.ChannelTestModePassiveRecovery
-	concurrency := operation_setting.GetMonitorSetting().ChannelTestConcurrency
-	summary := performChannelTests(ctx, selected, testUserID, allowDisable, concurrency, report)
+	summary := performChannelTests(ctx, selected, names, testUserID, allowDisable, s.ChannelTestConcurrency, report)
 	if notify && (ctx == nil || ctx.Err() == nil) {
 		service.NotifyChannelWatchers(dto.NotifyTypeChannelTest, func(lang string) (string, string) {
 			return i18n.Translate(lang, i18n.MsgChannelTestCompletedSubject), i18n.Translate(lang, i18n.MsgChannelTestCompletedContent)
 		})
 	}
 	return summary, nil
+}
+
+// 两种定时任务只读取显式选择的渠道。已移除的模型直接跳过，不能扩大到其他模型。
+func scheduledTestChannels(targets []operation_setting.ChannelTestTarget) ([]*model.Channel, map[int][]string, error) {
+	if len(targets) == 0 {
+		return nil, nil, nil
+	}
+	ids := make([]int, 0, len(targets))
+	names := make(map[int][]string, len(targets))
+	for _, target := range targets {
+		ids = append(ids, target.ChannelID)
+		names[target.ChannelID] = target.Models
+	}
+	channels, err := model.GetChannelsByIds(ids)
+	if err != nil {
+		return nil, nil, err
+	}
+	selected := channels[:0]
+	for _, channel := range channels {
+		if channel.Status == common.ChannelStatusManuallyDisabled {
+			continue
+		}
+		requested := names[channel.Id]
+		available := normalizeModelNames(channel.GetModels())
+		if len(requested) == 0 {
+			requested = []string{resolveChannelTestModel(channel, "")}
+		}
+		var valid []string
+		for _, name := range requested {
+			if slices.Contains(available, name) {
+				valid = append(valid, name)
+			}
+		}
+		if len(valid) > 0 {
+			names[channel.Id] = valid
+			selected = append(selected, channel)
+		}
+	}
+	return selected, names, nil
 }
 
 func selectChannelsForAutomaticTest(channels []*model.Channel, mode string) []*model.Channel {

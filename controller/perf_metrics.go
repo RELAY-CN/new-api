@@ -1,9 +1,11 @@
 package controller
 
 import (
+	"cmp"
 	"net/http"
 	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -119,21 +121,52 @@ func getFingerprintMetricsForModel(modelName string, allowedGroups []string, req
 	if len(allowedGroups) == 0 || (requestedGroup != "" && !slices.Contains(allowedGroups, requestedGroup)) {
 		return nil, nil
 	}
-	// 新一轮可能耗时数分钟，运行中或失败的任务不能覆盖上一次成功的检测。
-	task, err := (model.SystemTaskFilter{Type: model.SystemTaskTypeFingerprintTest, Status: model.SystemTaskStatusSucceeded}).Latest()
-	if err != nil || task == nil || task.Result == "" {
+	if requestedGroup != "" {
+		allowedGroups = []string{requestedGroup}
+	}
+	// 单次任务只覆盖部分模型与分组。按完成时间逐组取最新成功值，兼容旧任务中的批量结果。
+	modelJSON, err := common.Marshal(modelName)
+	if err != nil {
 		return nil, err
 	}
-	var result fingerprintTaskResult
-	if err := common.UnmarshalJsonStr(task.Result, &result); err != nil {
+	pattern := strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(string(modelJSON))
+	rows, err := model.DB.Model(&model.SystemTask{}).Select("updated_at", "result").
+		Where("type IN ? AND status = ?", []string{model.SystemTaskTypeFingerprintTest, model.SystemTaskTypeManualFingerprint}, model.SystemTaskStatusSucceeded).
+		Where("result LIKE ? ESCAPE '!'", "%"+pattern+"%").Order("updated_at DESC, id DESC").Rows()
+	if err != nil {
 		return nil, err
 	}
-	entries := slices.DeleteFunc(result.Entries, func(entry fingerprintTaskEntry) bool {
-		return entry.Model != modelName || !slices.Contains(allowedGroups, entry.Group) ||
-			(requestedGroup != "" && requestedGroup != entry.Group)
-	})
-	if len(entries) == 0 {
+	defer rows.Close()
+	visible := make(map[string]bool, len(allowedGroups))
+	for _, group := range allowedGroups {
+		visible[group] = true
+	}
+	var metrics fingerprintMetricsData
+	for len(visible) > 0 && rows.Next() {
+		var updatedAt int64
+		var raw string
+		if err := rows.Scan(&updatedAt, &raw); err != nil {
+			return nil, err
+		}
+		var result fingerprintTaskResult
+		if err := common.UnmarshalJsonStr(raw, &result); err != nil {
+			return nil, err
+		}
+		for _, entry := range result.Entries {
+			if entry.Model != modelName || !visible[entry.Group] || entry.Candidate == "" || entry.Probability == nil || *entry.Probability < 0 || *entry.Probability > 1 {
+				continue
+			}
+			delete(visible, entry.Group)
+			metrics.UpdatedAt = max(metrics.UpdatedAt, updatedAt)
+			metrics.Groups = append(metrics.Groups, entry)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	if len(metrics.Groups) == 0 {
 		return nil, nil
 	}
-	return &fingerprintMetricsData{UpdatedAt: task.UpdatedAt, Groups: entries}, nil
+	slices.SortFunc(metrics.Groups, func(a, b fingerprintTaskEntry) int { return cmp.Compare(a.Group, b.Group) })
+	return &metrics, nil
 }

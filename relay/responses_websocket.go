@@ -1162,6 +1162,53 @@ func buildResponsesWSCreateEvent(jsonData []byte, generate common.RawMessage, st
 	return event.Bytes(), nil
 }
 
+// SampleResponsesWebSocket 对已选定的渠道发送一次采样，把响应事件交回现有流式适配器处理用量和错误。
+func SampleResponsesWebSocket(c *gin.Context, adaptor relaychannel.Adaptor, info *relaycommon.RelayInfo, body []byte) (*http.Response, error) {
+	payload, err := buildResponsesWSCreateEvent(body, nil, "")
+	if err != nil {
+		return nil, err
+	}
+	target, err := relaychannel.DoWssRequest(adaptor, c, info, nil)
+	if err != nil {
+		return nil, err
+	}
+	defer target.Close()
+	defer watchWebSocketTarget(c.Request.Context(), target)()
+	if err := target.WriteMessage(websocket.TextMessage, payload); err != nil {
+		return nil, err
+	}
+	// 采样请求有固定的输出上限，额外为流事件的协议字段留出空间。
+	const maxEventBytes = 4 << 20
+	target.SetReadLimit(maxEventBytes)
+	var events bytes.Buffer
+	for {
+		_, data, err := target.ReadMessage()
+		if err != nil {
+			return nil, err
+		}
+		if events.Len()+len(data) > maxEventBytes || !ojson.ValidBytes(data) {
+			return nil, common.NewMessage("Invalid response")
+		}
+		kind := ojson.GetBytes(data, "type").String()
+		if kind == "error" || kind == "response.error" {
+			return nil, common.NewMessage("No fingerprint analysis available.")
+		}
+		events.WriteString("data: ")
+		events.Write(data)
+		events.WriteString("\n\n")
+		event := dto.ResponsesStreamResponse{Type: kind}
+		if event.IsTerminal() {
+			break
+		}
+	}
+	return &http.Response{
+		StatusCode: http.StatusOK,
+		Header:     http.Header{"Content-Type": {"text/event-stream"}},
+		Body:       io.NopCloser(&events),
+		Request:    c.Request,
+	}, nil
+}
+
 func buildResponsesWSErrorPayload(eventID, streamID string, apiErr *types.NewAPIError, upstreamURLs ...string) ([]byte, error) {
 	if apiErr == nil {
 		return nil, errors.New("api error is nil")

@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
@@ -19,6 +20,7 @@ import (
 const channelIDReorderOptionKey = "global.chat_completions_to_responses_policy"
 const channelIDMaintenanceOptionKey = "internal.channel_id_maintenance"
 
+var channelIDReorderOptionKeys = []string{channelIDReorderOptionKey, "monitor_setting.channel_test_targets", "monitor_setting.fingerprint_test_targets"}
 var channelIDMaintenanceMu sync.Mutex
 
 var ErrChannelIDReorderBlocked = errors.New("channel id reorder is blocked by preflight")
@@ -342,20 +344,46 @@ func inspectChannelIDColumns(db *gorm.DB, mapping map[int]int, preview *ChannelI
 	return nil
 }
 
+func rewriteChannelOption(option Option, mapping map[int]int) (string, bool, []ChannelIDReorderIssue, error) {
+	if option.Key == channelIDReorderOptionKey {
+		if option.Value == "" {
+			return "", false, nil, nil
+		}
+		return rewriteChannelJSON(option.Value, mapping, false)
+	}
+	targets, err := operation_setting.ParseChannelTestTargets(option.Value)
+	if err != nil {
+		return "", false, nil, err
+	}
+	// 定时配置只引用现存渠道。已删除渠道不能变成负数归档 ID，也不能指向复用旧 ID 的渠道。
+	changed := false
+	for i, target := range targets {
+		id := mapping[target.ChannelID]
+		changed = changed || id != target.ChannelID
+		targets[i].ChannelID = id
+	}
+	if !changed {
+		return option.Value, false, nil, nil
+	}
+	targets = slices.DeleteFunc(targets, func(target operation_setting.ChannelTestTarget) bool { return target.ChannelID <= 0 })
+	encoded, err := common.Marshal(targets)
+	return string(encoded), true, nil, err
+}
+
 func inspectChannelIDJSON(db *gorm.DB, mapping map[int]int, preview *ChannelIDReorderPreview) error {
 	if db.Migrator().HasTable("options") {
-		var option Option
-		if err := db.Where(map[string]any{"key": channelIDReorderOptionKey}).First(&option).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		var options []Option
+		if err := db.Where(map[string]any{"key": channelIDReorderOptionKeys}).Find(&options).Error; err != nil {
 			return err
 		}
-		if option.Value != "" {
-			if _, _, issues, err := rewriteChannelJSON(option.Value, mapping, false); err != nil {
-				return fmt.Errorf("options %s: %w", channelIDReorderOptionKey, err)
-			} else {
-				for _, issue := range issues {
-					issue.Storage, issue.Table, issue.RowID = "database", "options", channelIDReorderOptionKey
-					appendChannelIDIssue(preview, issue)
-				}
+		for _, option := range options {
+			_, _, issues, err := rewriteChannelOption(option, mapping)
+			if err != nil {
+				return fmt.Errorf("options %s: %w", option.Key, err)
+			}
+			for _, issue := range issues {
+				issue.Storage, issue.Table, issue.RowID = "database", "options", option.Key
+				appendChannelIDIssue(preview, issue)
 			}
 		}
 	}
@@ -472,11 +500,12 @@ func updateChannelIDColumns(tx *gorm.DB, mapping map[int]int) error {
 
 func updateChannelIDJSON(tx *gorm.DB, mapping map[int]int) error {
 	if tx.Migrator().HasTable("options") {
-		var option Option
-		if err := tx.Where(map[string]any{"key": channelIDReorderOptionKey}).First(&option).Error; err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+		var options []Option
+		if err := tx.Where(map[string]any{"key": channelIDReorderOptionKeys}).Find(&options).Error; err != nil {
 			return err
-		} else if option.Value != "" {
-			rewritten, changed, issues, err := rewriteChannelJSON(option.Value, mapping, false)
+		}
+		for _, option := range options {
+			rewritten, changed, issues, err := rewriteChannelOption(option, mapping)
 			if err != nil {
 				return err
 			}
@@ -484,7 +513,7 @@ func updateChannelIDJSON(tx *gorm.DB, mapping map[int]int) error {
 				return fmt.Errorf("%w: options contain unmapped channel references", ErrChannelIDReorderBlocked)
 			}
 			if changed {
-				if err := tx.Model(&Option{}).Where(map[string]any{"key": channelIDReorderOptionKey}).Update("value", rewritten).Error; err != nil {
+				if err := tx.Model(&option).Update("value", rewritten).Error; err != nil {
 					return err
 				}
 			}
