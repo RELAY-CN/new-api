@@ -45,6 +45,7 @@ import type {
   CopyChannelParams,
   CopyChannelResponse,
   FetchModelsResponse,
+  FingerprintOptions,
   GetChannelResponse,
   GetChannelsParams,
   GetChannelsResponse,
@@ -355,10 +356,9 @@ export async function batchSetChannelTag(
  */
 export async function testChannel(
   id: number,
-  params?: {
+  params?: Partial<FingerprintOptions> & {
     model?: string
     endpoint_type?: string
-    stream?: boolean
     key_index?: number
     test_mode?: ChannelTestMode
     fingerprint?: boolean

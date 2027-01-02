@@ -30,7 +30,10 @@ import { ErrorState } from '@/components/error-state'
 import { GroupBadge } from '@/components/group-badge'
 import { LoadingState } from '@/components/loading-state'
 import { useModelPerfMetrics } from '@/features/performance-metrics/api'
-import { formatUptimePct } from '@/features/performance-metrics/lib/format'
+import {
+  formatTokenizerDelta,
+  formatUptimePct,
+} from '@/features/performance-metrics/lib/format'
 import type { FingerprintGroupMetric } from '@/features/performance-metrics/types'
 import { formatTimestamp } from '@/lib/format'
 import { useChartTheme } from '@/lib/use-chart-theme'
@@ -190,8 +193,7 @@ export function ModelDetailsFingerprint(props: { model: PricingModel }) {
           <h2 className='text-sm font-semibold'>{t('Fingerprint result')}</h2>
           {fingerprint?.updated_at ? (
             <p className='text-muted-foreground text-xs tabular-nums'>
-              {t('Last scheduled fingerprint test')}{' '}
-              {formatTimestamp(fingerprint.updated_at)}
+              {t('Last updated')} {formatTimestamp(fingerprint.updated_at)}
             </p>
           ) : null}
         </div>
@@ -220,6 +222,11 @@ export function ModelDetailsFingerprint(props: { model: PricingModel }) {
               cell: (group) => (
                 <span className='block wrap-anywhere whitespace-normal @max-2xl/details:text-right'>
                   {group.candidate}
+                  {group.tokenizer && (
+                    <span className='text-muted-foreground mt-1 block text-xs'>
+                      {formatTokenizerDelta(t, group.tokenizer)}
+                    </span>
+                  )}
                 </span>
               ),
             },

@@ -60,6 +60,7 @@ import { SettingsSection } from '../components/settings-section'
 import { useResetForm } from '../hooks/use-reset-form'
 import { safeNumberFieldProps } from '../utils/numeric-field'
 import type { HealthSettings } from './defaults'
+import { ScheduledTestTargets } from './scheduled-test-targets'
 import { useSavePolicy } from './use-save-policy'
 
 const numericString = z.string().refine((value) => {
@@ -88,7 +89,7 @@ const createChannelHealthSchema = (
       AutomaticDisableStatusCodes: z.string(),
       monitor_setting: z.object({
         auto_test_channel_enabled: z.boolean(),
-        auto_test_fingerprint_enabled: z.boolean(),
+        channel_test_targets: z.string(),
         auto_test_channel_minutes: z.coerce
           .number()
           .int()
@@ -131,19 +132,6 @@ function normalizeLineEndings(value: string) {
   return value.replaceAll('\r\n', '\n')
 }
 
-type NormalizedChannelHealthValues = {
-  ChannelDisableThreshold: string
-  AutomaticDisableChannelEnabled: boolean
-  AutomaticEnableChannelEnabled: boolean
-  AutomaticDisableKeywords: string
-  AutomaticDisableStatusCodes: string
-  'monitor_setting.auto_test_channel_enabled': boolean
-  'monitor_setting.auto_test_fingerprint_enabled': boolean
-  'monitor_setting.auto_test_channel_minutes': number
-  'monitor_setting.channel_test_concurrency': number
-  'monitor_setting.channel_test_mode': ChannelTestMode
-}
-
 function normalizeChannelTestMode(value?: string): ChannelTestMode {
   if (value === 'auto_ban_only' || value === 'passive_recovery') {
     return value
@@ -164,8 +152,7 @@ const buildFormDefaults = (
   monitor_setting: {
     auto_test_channel_enabled:
       defaults['monitor_setting.auto_test_channel_enabled'],
-    auto_test_fingerprint_enabled:
-      defaults['monitor_setting.auto_test_fingerprint_enabled'],
+    channel_test_targets: defaults['monitor_setting.channel_test_targets'],
     auto_test_channel_minutes:
       defaults['monitor_setting.auto_test_channel_minutes'],
     channel_test_concurrency:
@@ -178,7 +165,7 @@ const buildFormDefaults = (
 
 const normalizeDefaults = (
   defaults: ChannelHealthSectionProps['defaultValues']
-): NormalizedChannelHealthValues => ({
+): HealthSettings => ({
   ChannelDisableThreshold: (defaults.ChannelDisableThreshold ?? '').trim(),
   AutomaticDisableChannelEnabled: defaults.AutomaticDisableChannelEnabled,
   AutomaticEnableChannelEnabled: defaults.AutomaticEnableChannelEnabled,
@@ -190,8 +177,8 @@ const normalizeDefaults = (
   ).normalized,
   'monitor_setting.auto_test_channel_enabled':
     defaults['monitor_setting.auto_test_channel_enabled'],
-  'monitor_setting.auto_test_fingerprint_enabled':
-    defaults['monitor_setting.auto_test_fingerprint_enabled'],
+  'monitor_setting.channel_test_targets':
+    defaults['monitor_setting.channel_test_targets'],
   'monitor_setting.auto_test_channel_minutes':
     defaults['monitor_setting.auto_test_channel_minutes'],
   'monitor_setting.channel_test_concurrency':
@@ -203,7 +190,7 @@ const normalizeDefaults = (
 
 const normalizeFormValues = (
   values: ChannelHealthFormValues
-): NormalizedChannelHealthValues => ({
+): HealthSettings => ({
   ChannelDisableThreshold: values.ChannelDisableThreshold.trim(),
   AutomaticDisableChannelEnabled: values.AutomaticDisableChannelEnabled,
   AutomaticEnableChannelEnabled: values.AutomaticEnableChannelEnabled,
@@ -215,8 +202,8 @@ const normalizeFormValues = (
   ).normalized,
   'monitor_setting.auto_test_channel_enabled':
     values.monitor_setting.auto_test_channel_enabled,
-  'monitor_setting.auto_test_fingerprint_enabled':
-    values.monitor_setting.auto_test_fingerprint_enabled,
+  'monitor_setting.channel_test_targets':
+    values.monitor_setting.channel_test_targets,
   'monitor_setting.auto_test_channel_minutes':
     values.monitor_setting.auto_test_channel_minutes,
   'monitor_setting.channel_test_concurrency':
@@ -230,9 +217,7 @@ export function ChannelHealthSection({
   const { t } = useTranslation()
   const updateOption = useSavePolicy()
   const channelHealthSchema = createChannelHealthSchema(t)
-  const baselineRef = useRef<NormalizedChannelHealthValues>(
-    normalizeDefaults(defaultValues)
-  )
+  const baselineRef = useRef<HealthSettings>(normalizeDefaults(defaultValues))
 
   const formDefaults = useMemo(
     () => buildFormDefaults(defaultValues),
@@ -283,7 +268,7 @@ export function ChannelHealthSection({
       break
     default:
       channelTestModeDescription = t(
-        'Periodically checks all channels except manually disabled ones to detect failures and recover channels automatically.'
+        'Checks selected channels for failures and recovery. Manually disabled channels are skipped.'
       )
   }
   const autoDisableParsed = useMemo(
@@ -294,7 +279,7 @@ export function ChannelHealthSection({
   const onSubmit = async (values: ChannelHealthFormValues) => {
     const normalized = normalizeFormValues(values)
     const updates = (
-      Object.keys(normalized) as Array<keyof NormalizedChannelHealthValues>
+      Object.keys(normalized) as Array<keyof HealthSettings>
     ).filter((key) => normalized[key] !== baselineRef.current[key])
 
     if (updates.length === 0) {
@@ -379,26 +364,12 @@ export function ChannelHealthSection({
 
                 <FormField
                   control={form.control}
-                  name='monitor_setting.auto_test_fingerprint_enabled'
+                  name='monitor_setting.channel_test_targets'
                   render={({ field }) => (
-                    <SettingsSwitchItem>
-                      <SettingsSwitchContent>
-                        <FormLabel>
-                          {t('Scheduled fingerprint tests')}
-                        </FormLabel>
-                        <FormDescription>
-                          {t(
-                            'Run Dubias fingerprint checks using the channel test interval'
-                          )}
-                        </FormDescription>
-                      </SettingsSwitchContent>
-                      <FormControl>
-                        <Switch
-                          checked={field.value}
-                          onCheckedChange={field.onChange}
-                        />
-                      </FormControl>
-                    </SettingsSwitchItem>
+                    <ScheduledTestTargets
+                      value={field.value}
+                      onChange={field.onChange}
+                    />
                   )}
                 />
 
@@ -417,7 +388,7 @@ export function ChannelHealthSection({
                           items={[
                             {
                               value: 'scheduled_all',
-                              label: t('Actively check all channels'),
+                              label: t('Check selected channels'),
                             },
                             {
                               value: 'auto_ban_only',
@@ -441,7 +412,7 @@ export function ChannelHealthSection({
                           <SelectContent alignItemWithTrigger={false}>
                             <SelectGroup>
                               <SelectItem value='scheduled_all'>
-                                {t('Actively check all channels')}
+                                {t('Check selected channels')}
                               </SelectItem>
                               <SelectItem value='auto_ban_only'>
                                 {t(

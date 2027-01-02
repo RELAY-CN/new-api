@@ -41,8 +41,9 @@ export type PerformanceGroup = {
 
 export type FingerprintResult = {
   candidate: string
-  probability: number
+  probability?: number
   reasoning_accuracy?: number
+  tokenizer?: { upstream: number; local: number } | null
 }
 
 export type FingerprintGroupMetric = FingerprintResult & { group: string }

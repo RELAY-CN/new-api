@@ -154,6 +154,7 @@ function renderFingerprintDetails(modelName: string) {
             candidate: 'candidate-a',
             probability: 0.82,
             reasoning_accuracy: 0,
+            tokenizer: { upstream: 28, local: 30 },
           },
           { group: 'b', candidate: 'candidate-b', probability: 0.64 },
         ],
@@ -254,6 +255,10 @@ describe('server performance summaries', () => {
 
     expect(screen.getByText('Fingerprint confidence')).toBeVisible()
     expect(screen.getByText('candidate-a')).toBeVisible()
+    expect(
+      screen.getByText(/Tokenizer delta: 28 upstream, 30 estimated locally/)
+    ).toBeVisible()
+    expect(screen.getByText(/Last updated/)).toBeVisible()
     expect(screen.getByText('candidate-b')).toBeVisible()
     expect(screen.getByText('82.00%')).toBeVisible()
     expect(screen.getByText('64.00%')).toBeVisible()

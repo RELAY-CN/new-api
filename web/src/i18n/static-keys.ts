@@ -411,6 +411,8 @@ export const STATIC_I18N_KEYS = [
   // Model detail tab, system task and channel test messages
   'Fingerprint',
   'Fingerprint test',
+  'Manual fingerprint test',
+  'Dubias fingerprint detection',
   'Fingerprint checks require a text generation endpoint.',
   'Failed to load the Dubias reference data.',
 
