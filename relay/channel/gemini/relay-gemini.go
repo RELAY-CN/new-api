@@ -1,6 +1,7 @@
 package gemini
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -110,7 +111,7 @@ func geminiResponseUsageText(response *dto.GeminiChatResponse) string {
 
 // observeGeminiResponse 在客户端转换之前读取每个原生响应或流帧。finishReason
 // 既可能表示正常结束，也可能是拒绝或生成失败。后续帧不能抹掉已经生成的内容。
-func observeGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse, raw []byte, grounding *geminiGroundingCounter) {
+func observeGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response *dto.GeminiChatResponse, raw []byte, tools *geminiToolCounter) {
 	info.ObserveResponseModel(ojson.GetBytes(raw, "modelVersion").Str)
 	if len(response.Candidates) == 0 {
 		if feedback := response.PromptFeedback; feedback != nil && feedback.BlockReason != nil {
@@ -142,10 +143,8 @@ func observeGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, response
 	if info.StreamStatus == nil {
 		info.Generation.JSONUnfinished = !finished
 	}
-	// Commit on every frame so a client abort keeps the queries seen so far.
-	grounding.observe(response)
-	grounding.commit(info)
-	countGeminiBillableFunctionCalls(info, response)
+	// 逐帧记下已完成的工具调用，客户端断开时也能结算此前的用量。
+	tools.observe(info, response)
 }
 
 // Some delivered parts, such as executable code or non-PCM audio, don't
@@ -158,7 +157,7 @@ func geminiPartHasOutput(part dto.GeminiPart) bool {
 		part.CodeExecutionResult != nil && (part.CodeExecutionResult.Output != "" || part.CodeExecutionResult.Outcome != "")
 }
 
-// geminiGroundingCounter accumulates Google Search grounding across one
+// geminiToolCounter accumulates function calls and Google Search grounding across one
 // upstream response (every stream frame and candidate). Gemini 3 bills each
 // unique non-empty search query ("we ignore the empty web search queries when
 // counting unique queries", ai.google.dev/gemini-api/docs/google-search);
@@ -168,12 +167,18 @@ func geminiPartHasOutput(part dto.GeminiPart) bool {
 // queries count like web-search queries; Google documents no separate rule.
 // Google documents no response field holding the billed count, so the unique
 // query set is the best available evidence, not a guaranteed match.
-type geminiGroundingCounter struct {
+type geminiToolCounter struct {
 	queries map[string]struct{}
+	pending map[int64]dto.FunctionCall
 }
 
-func (g *geminiGroundingCounter) observe(response *dto.GeminiChatResponse) {
+func (g *geminiToolCounter) observe(info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) {
 	for _, candidate := range response.Candidates {
+		for _, part := range candidate.Content.Parts {
+			if part.FunctionCall != nil {
+				g.observeFunctionCall(info, candidate.Index, part.FunctionCall)
+			}
+		}
 		metadata := candidate.GroundingMetadata
 		if metadata == nil {
 			continue
@@ -189,9 +194,6 @@ func (g *geminiGroundingCounter) observe(response *dto.GeminiChatResponse) {
 			g.queries[query] = struct{}{}
 		}
 	}
-}
-
-func (g *geminiGroundingCounter) commit(info *relaycommon.RelayInfo) {
 	if len(g.queries) == 0 {
 		return
 	}
@@ -199,21 +201,27 @@ func (g *geminiGroundingCounter) commit(info *relaycommon.RelayInfo) {
 	info.SetBillableToolCount(relaycommon.GoogleSearchGroundedPromptTool, 1)
 }
 
-func countGeminiBillableFunctionCalls(info *relaycommon.RelayInfo, response *dto.GeminiChatResponse) {
-	if info == nil || response == nil {
-		return
-	}
-	for _, candidate := range response.Candidates {
-		for _, part := range candidate.Content.Parts {
-			if part.FunctionCall == nil {
-				continue
-			}
-			if part.FunctionCall.WillContinue != nil && *part.FunctionCall.WillContinue {
-				continue
-			}
-			info.CountBillableToolCallOnce(dto.BuildInCallFunctionCall, part.FunctionCall.FunctionName, part.FunctionCall.ID)
+func (g *geminiToolCounter) observeFunctionCall(info *relaycommon.RelayInfo, index int64, call *dto.FunctionCall) {
+	// Gemini 的尾帧可能只有参数。按候选项保留标识，避免缓存参数或给未完成的调用计次。
+	name, id := call.FunctionName, call.ID
+	if previous, ok := g.pending[index]; ok {
+		delete(g.pending, index)
+		// 标识冲突时结束旧分片，新的完整调用仍按自身信息计次。
+		sameID := id == "" || previous.ID == "" || id == previous.ID
+		sameName := name == "" || previous.FunctionName == "" || name == previous.FunctionName
+		if sameID && sameName {
+			name = cmp.Or(name, previous.FunctionName)
+			id = cmp.Or(id, previous.ID)
 		}
 	}
+	if call.WillContinue != nil && *call.WillContinue {
+		if g.pending == nil {
+			g.pending = make(map[int64]dto.FunctionCall)
+		}
+		g.pending[index] = dto.FunctionCall{FunctionName: name, ID: id}
+		return
+	}
+	info.CountBillableToolCallOnce(dto.BuildInCallFunctionCall, name, id)
 }
 
 // Only native generation forwards every candidate. Other protocols can discard
@@ -228,8 +236,8 @@ func decodeGeminiResponse(c *gin.Context, info *relaycommon.RelayInfo, body []by
 	if err := common.Unmarshal(body, response); err != nil {
 		return nil, types.NewOpenAIError(err, types.ErrorCodeBadResponseBody, http.StatusInternalServerError)
 	}
-	var grounding geminiGroundingCounter
-	observeGeminiResponse(c, info, response, body, &grounding)
+	var tools geminiToolCounter
+	observeGeminiResponse(c, info, response, body, &tools)
 	usage := buildUsageFromGeminiResponse(c, info, response)
 	return &usage, nil
 }
@@ -404,7 +412,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 	var downstreamStopped bool
 	var streamErr error
 	var accumulatedUsageMetadata *dto.GeminiUsageMetadata
-	var grounding geminiGroundingCounter
+	var tools geminiToolCounter
 	responseText := strings.Builder{}
 
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
@@ -415,7 +423,7 @@ func geminiStreamHandler(c *gin.Context, info *relaycommon.RelayInfo, resp *http
 			return
 		}
 
-		observeGeminiResponse(c, info, &geminiResponse, common.StringToByteSlice(data), &grounding)
+		observeGeminiResponse(c, info, &geminiResponse, common.StringToByteSlice(data), &tools)
 
 		// 统计图片和音频输出
 		inlineOutput.observe(&geminiResponse)

@@ -1925,7 +1925,11 @@ func TestReplayedToolSettlement(t *testing.T) {
 	operation_setting.SetToolPriceForTest("billing_lookup", 1)
 	t.Cleanup(func() { operation_setting.DeleteToolPriceForTest("billing_lookup") })
 	const claudeTool = `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"same","name":"billing_lookup","input":{}}}`
+	const geminiPath = "/v1beta/models/gemini-2.5-flash:streamGenerateContent"
 	const geminiTool = `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"id":"same","name":"billing_lookup","args":{}}}]}}]}`
+	const geminiStart = `{"candidates":[{"content":{"parts":[{"functionCall":{"id":"same","name":"billing_lookup","partialArgs":[{"jsonPath":"$.path","stringValue":"main","willContinue":true}],"willContinue":true}}]}}]}`
+	const geminiEnd = `{"candidates":[{"content":{"parts":[{"functionCall":{"partialArgs":[{"jsonPath":"$.path","stringValue":".go"}]}}]}}]}`
+	const geminiFinish = `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005}}`
 	for _, tc := range []struct {
 		name    string
 		channel int
@@ -1937,8 +1941,22 @@ func TestReplayedToolSettlement(t *testing.T) {
 			`{"type":"message_start","message":{"id":"m","model":"gpt-4o","usage":{"input_tokens":1000}}}`,
 			claudeTool, claudeTool, `{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}`, `{"type":"message_stop"}`,
 		}},
-		{"Gemini", constant.ChannelTypeGemini, types.RelayFormatGemini, "/v1beta/models/gemini-2.5-flash:streamGenerateContent", []string{
-			geminiTool, geminiTool, `{"candidates":[{"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":1000,"candidatesTokenCount":5,"totalTokenCount":1005}}`,
+		{"Gemini", constant.ChannelTypeGemini, types.RelayFormatGemini, geminiPath, []string{
+			geminiTool, geminiTool, geminiFinish,
+		}},
+		{"Gemini split arguments", constant.ChannelTypeGemini, types.RelayFormatGemini, geminiPath, []string{
+			geminiStart, geminiEnd, geminiStart, geminiEnd, geminiFinish,
+		}},
+		{"Gemini unfinished candidate", constant.ChannelTypeGemini, types.RelayFormatGemini, geminiPath, []string{
+			geminiStart, `{"candidates":[{"index":1,"content":{"parts":[{"functionCall":{"name":"billing_lookup","id":"unfinished","willContinue":true}}]}}]}`,
+			geminiEnd, geminiFinish,
+		}},
+		{"Gemini new call after unfinished arguments", constant.ChannelTypeGemini, types.RelayFormatGemini, geminiPath, []string{
+			geminiStart, `{"candidates":[{"content":{"parts":[{"functionCall":{"id":"new","name":"billing_lookup","args":{}}}]}}]}`, geminiFinish,
+		}},
+		{"Gemini conflicting ID", constant.ChannelTypeGemini, types.RelayFormatGemini, geminiPath, []string{
+			geminiStart, `{"candidates":[{"content":{"parts":[{"functionCall":{"id":"other","partialArgs":[{"jsonPath":"$.path","stringValue":".go"}]}}]}}]}`,
+			geminiTool, geminiFinish,
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
