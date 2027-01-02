@@ -26,11 +26,7 @@ type blockCount struct {
 
 var blockCounts [8192]atomic.Pointer[blockCount]
 
-func countBlock(cl100k bool, text string) int {
-	if len(text) < countBlockBytes {
-		n, _ := countEncoded(cl100k, text)
-		return n
-	}
+func countCachedBlock(cl100k bool, text string) int {
 	// 避免把整段 string 复制成同样大小的临时 []byte。
 	h := sha256.New()
 	var buf [4096]byte
@@ -64,26 +60,57 @@ func Count(model, text string) int {
 	}
 	cl100k := usesCl100k(model)
 
-	total, start := 0, 0
+	total := 0
+	for len(text) > 0 {
+		end, cacheable := nextCountBlock(text)
+		if cacheable {
+			total += countCachedBlock(cl100k, text[:end])
+		} else {
+			n, _ := countEncoded(cl100k, text[:end])
+			total += n
+		}
+		text = text[end:]
+	}
+	return total
+}
+
+func nextCountBlock(text string) (end int, cacheable bool) {
+	// 空格与非空白之间一定会重置连续段。每个窗口只需找到一处这样的边界，
+	// 就能跳过之前的逐字符分类，直到接近缓存分块点。
+	start := 0
+	for start+maxRunBytes < countBlockBytes {
+		if len(text)-start <= maxRunBytes {
+			return len(text), false
+		}
+		space := strings.LastIndexByte(text[start:start+maxRunBytes], ' ')
+		if space < 0 {
+			break
+		}
+		next := start + space + 1
+		r, _ := utf8.DecodeRuneInString(text[next:])
+		if unicode.IsSpace(r) {
+			break
+		}
+		start = next
+	}
+
 	runClass, runStart := runNone, 0
-	for i, r := range text {
+	for offset, r := range text[start:] {
+		i := start + offset
 		class := runClassOf(r)
 		// 两种编码都把单空格和后面的英文单词合成一段，切在空格前不会拆开一个 token。
-		if i-start >= countBlockBytes && r == ' ' && runClass != runSpace && i+1 < len(text) && runClassOf(rune(text[i+1])) == runLetter && text[i+1] < utf8.RuneSelf {
-			total += countBlock(cl100k, text[start:i])
-			start = i
+		if i >= countBlockBytes && r == ' ' && runClass != runSpace && i+1 < len(text) && text[i+1] < utf8.RuneSelf && runClassOf(rune(text[i+1])) == runLetter {
+			return i, true
 		}
 		if class != runClass {
 			runClass, runStart = class, i
 			continue
 		}
 		if class != runNumber && i-runStart >= maxRunBytes {
-			n, _ := countEncoded(cl100k, text[start:i])
-			total += n
-			start, runStart = i, i
+			return i, false
 		}
 	}
-	return total + countBlock(cl100k, text[start:])
+	return len(text), len(text) >= countBlockBytes
 }
 
 type runClass int

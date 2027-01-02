@@ -122,13 +122,14 @@ func FuzzCountMatchesTiktoken(f *testing.F) {
 }
 
 func BenchmarkCount(b *testing.B) {
-	// 正文短于缓存门槛，重复测量也会实际分词。
+	// 单份代码短于缓存门槛，四份拼接模拟命中历史前缀后仍需分词的对话。
 	code := strings.Repeat("func LookupWidget(ctx context.Context, id int64) (*Item, error) {\n\treturn store.Find(ctx, id) // 读取已保存的记录，返回错误信息\n}\n", 360)
 	require.Less(b, len(code), countBlockBytes)
 	for _, tc := range []struct{ name, model, text string }{
 		{"short", "gpt-4o-mini", "Explain this code. 解释这段代码。"},
 		{"o200k", "gpt-4o-mini", code},
 		{"cl100k", "gpt-4", code},
+		{"cached-history", "gpt-4o-mini", strings.Repeat(code, 4)},
 		{"long-run", "gpt-4o-mini", strings.Repeat("没有标点的连续中文段落", 1024)},
 	} {
 		b.Run(tc.name, func(b *testing.B) {
@@ -149,6 +150,15 @@ func TestCountCutsOnlyLongRuns(t *testing.T) {
 	ordinary := strings.Repeat("func main() {\n\tfmt.Println(\"统计 token，按模型计费。\", 42)\n}\n| a | b |\n|---|---|\n", 200)
 	want, _ := encoder.Count(ordinary)
 	assert.Equal(t, want, Count("gpt-5.6-sol", ordinary))
+
+	// 第 1024 字节的空格与后面的单词分段，但与全角空格属于同一连续段。
+	prefix := strings.Repeat("abc ", 256)
+	word := prefix + strings.Repeat("Widget", 175)
+	spaces := prefix + strings.Repeat("\u3000", 342) + "word"
+	assert.Equal(t, 434, Count("gpt-4", word))
+	assert.Equal(t, 433, Count("gpt-4o-mini", word))
+	assert.Equal(t, 430, Count("gpt-4", spaces))
+	assert.Equal(t, 281, Count("gpt-4o-mini", spaces))
 
 	rng := rand.New(rand.NewSource(1))
 	var cjk strings.Builder
