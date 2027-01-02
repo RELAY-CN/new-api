@@ -1102,6 +1102,56 @@ func TestConvertRequestGeminiFunctionSchemas(t *testing.T) {
 	}
 }
 
+func TestGeminiFunctionDeclarationFieldNames(t *testing.T) {
+	const schema = `{"type":"object","properties":{"z_id":{"type":"integer","minimum":9007199254740993},"a_id":{"type":"integer"}}}`
+	const config = `{
+		"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["lookup"],"streamFunctionCallArguments":false},
+		"retrievalConfig":{"latLng":{"latitude":0,"longitude":1},"languageCode":"en"},"includeServerSideToolInvocations":false
+	}`
+	for _, tc := range []struct {
+		name, tool, config string
+	}{
+		{
+			name:   "camelCase",
+			tool:   `{"functionDeclarations":[{"name":"lookup","parametersJsonSchema":` + schema + `}]}`,
+			config: `"toolConfig":` + config,
+		},
+		{
+			name: "snake_case",
+			tool: `{"function_declarations":[{"name":"lookup","parameters_json_schema":` + schema + `}]}`,
+			config: `"tool_config":{
+				"function_calling_config":{"mode":"ANY","allowed_function_names":["lookup"],"stream_function_call_arguments":false},
+				"retrieval_config":{"lat_lng":{"latitude":0,"longitude":1},"language_code":"en"},"include_server_side_tool_invocations":false
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req dto.GeminiChatRequest
+			raw := `{"contents":[{"role":"user","parts":[{"text":"lookup"}]}],"tools":[` + tc.tool + `],` + tc.config + `}`
+			require.NoError(t, kitutil.UnmarshalJsonStr(raw, &req))
+			assert.JSONEq(t, config, string(mustRawMessage(t, req.ToolConfig)))
+			tools := req.GetTools()
+			require.Len(t, tools, 1)
+			assert.Contains(t, string(mustRawMessage(t, tools[0].FunctionDeclarations)), `"minimum":9007199254740993`)
+			result, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, &req)
+			require.NoError(t, err)
+			chat := result.Value.(*dto.GeneralOpenAIRequest)
+			assert.JSONEq(t, `{"type":"function","function":{"name":"lookup"}}`, string(mustRawMessage(t, chat.ToolChoice)))
+			require.Len(t, chat.Tools, 1)
+			assert.Equal(t, "lookup", chat.Tools[0].Function.Name)
+			// 工具参数的属性顺序和整数精度都是客户端定义的一部分。
+			assert.Equal(t, schema, string(chat.Tools[0].Function.Parameters))
+		})
+	}
+
+	conflict := &dto.GeminiChatRequest{Tools: json.RawMessage(`[{"functionDeclarations":[{"name":"lookup","parameters":{},"parameters_json_schema":{}}]}]`)}
+	_, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, conflict)
+	require.ErrorContains(t, err, "declares both parameters and parametersJsonSchema")
+	invalid := &dto.GeminiChatRequest{Tools: json.RawMessage(`[{"function_declarations":{"name":"lookup"}}]`)}
+	_, err = ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, invalid)
+	require.ErrorContains(t, err, "tools[0]: functionDeclarations")
+}
+
 func TestConvertRequestResponsesToolHistoryPreservesNumbers(t *testing.T) {
 	const ids = `[9007199254740993,-9007199254740993]`
 	const args = `{"ids":` + ids + `}`

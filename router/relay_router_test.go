@@ -188,7 +188,8 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 	t.Run("Gemini tool media via Responses", func(t *testing.T) {
 		h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
 		h.upstream.reset()
-		const body = `{"contents":[
+		const body = `{"tools":[{"functionDeclarations":[{"name":"read","parametersJsonSchema":{"type":"object"}}]}],
+			"toolConfig":{"functionCallingConfig":{"mode":"ANY","allowedFunctionNames":["read"]}},"contents":[
 			{"role":"user","parts":[{"text":"read"}]},
 			{"role":"model","parts":[{"functionCall":{"id":"call_1","name":"read"}}]},
 			{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"read","response":{"ok":true},"parts":[
@@ -205,12 +206,19 @@ func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 		assert.JSONEq(t, `[{"type":"input_file","filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjc="}]`, input[len(input)-1].Get("content").Raw)
 
 		h.upstream.reset()
-		protoBody := strings.NewReplacer(`"functionCall"`, `"function_call"`, `"functionResponse"`, `"function_response"`).Replace(body)
+		protoBody := strings.NewReplacer(
+			`"functionCall"`, `"function_call"`, `"functionResponse"`, `"function_response"`,
+			`"functionDeclarations"`, `"function_declarations"`, `"parametersJsonSchema"`, `"parameters_json_schema"`,
+			`"toolConfig"`, `"tool_config"`, `"functionCallingConfig"`, `"function_calling_config"`,
+			`"allowedFunctionNames"`, `"allowed_function_names"`,
+		).Replace(body)
 		result = h.post(t, geminiPath, protoBody)
 		require.Equal(t, http.StatusOK, result.status, result.body)
 		protoRequests := h.upstream.captured()
 		require.Len(t, protoRequests, 1)
 		assert.JSONEq(t, ojson.Get(requests[0].Body, "input").Raw, ojson.Get(protoRequests[0].Body, "input").Raw)
+		assert.JSONEq(t, `[{"type":"function","name":"read","parameters":{"type":"object"}}]`, ojson.Get(protoRequests[0].Body, "tools").Raw)
+		assert.JSONEq(t, `{"type":"function","name":"read"}`, ojson.Get(protoRequests[0].Body, "tool_choice").Raw)
 
 		h.upstream.reset()
 		result = h.post(t, geminiPath, strings.Replace(body, "JVBERi0xLjc", "a!b=", 1))

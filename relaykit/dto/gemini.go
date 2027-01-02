@@ -29,6 +29,7 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	type Alias GeminiChatRequest
 	var aux struct {
 		Alias
+		ToolConfigSnake        *ToolConfig        `json:"tool_config"`
 		SystemInstructionSnake *GeminiChatContent `json:"system_instruction,omitempty"`
 		ContinuationTokenSnake json.RawMessage    `json:"continuation_token,omitempty"`
 	}
@@ -38,7 +39,7 @@ func (r *GeminiChatRequest) UnmarshalJSON(data []byte) error {
 	}
 
 	*r = GeminiChatRequest(aux.Alias)
-
+	r.ToolConfig = cmp.Or(aux.ToolConfigSnake, r.ToolConfig)
 	if aux.SystemInstructionSnake != nil {
 		r.SystemInstructions = aux.SystemInstructionSnake
 	}
@@ -55,16 +56,71 @@ type ToolConfig struct {
 	IncludeServerSideToolInvocations *bool                  `json:"includeServerSideToolInvocations,omitempty"`
 }
 
+// UnmarshalJSON 兼容 Gemini 工具配置的原始 proto 字段名。
+func (c *ToolConfig) UnmarshalJSON(data []byte) error {
+	type fields ToolConfig
+	var aux struct {
+		fields
+		FunctionCallingConfigSnake            *FunctionCallingConfig `json:"function_calling_config"`
+		RetrievalConfigSnake                  *RetrievalConfig       `json:"retrieval_config"`
+		IncludeServerSideToolInvocationsSnake *bool                  `json:"include_server_side_tool_invocations"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = ToolConfig(aux.fields)
+	c.FunctionCallingConfig = cmp.Or(aux.FunctionCallingConfigSnake, c.FunctionCallingConfig)
+	c.RetrievalConfig = cmp.Or(aux.RetrievalConfigSnake, c.RetrievalConfig)
+	c.IncludeServerSideToolInvocations = cmp.Or(aux.IncludeServerSideToolInvocationsSnake, c.IncludeServerSideToolInvocations)
+	return nil
+}
+
 type FunctionCallingConfig struct {
 	Mode                        FunctionCallingConfigMode `json:"mode,omitempty"`
 	AllowedFunctionNames        []string                  `json:"allowedFunctionNames,omitempty"`
 	StreamFunctionCallArguments *bool                     `json:"streamFunctionCallArguments,omitempty"`
 }
+
+// UnmarshalJSON 兼容函数名列表和参数流开关的两种字段命名。
+func (c *FunctionCallingConfig) UnmarshalJSON(data []byte) error {
+	type fields FunctionCallingConfig
+	var aux struct {
+		fields
+		AllowedFunctionNamesSnake        []string `json:"allowed_function_names"`
+		StreamFunctionCallArgumentsSnake *bool    `json:"stream_function_call_arguments"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	*c = FunctionCallingConfig(aux.fields)
+	if aux.AllowedFunctionNamesSnake != nil {
+		c.AllowedFunctionNames = aux.AllowedFunctionNamesSnake
+	}
+	c.StreamFunctionCallArguments = cmp.Or(aux.StreamFunctionCallArgumentsSnake, c.StreamFunctionCallArguments)
+	return nil
+}
+
 type FunctionCallingConfigMode string
 
 type RetrievalConfig struct {
 	LatLng       *LatLng `json:"latLng,omitempty"`
 	LanguageCode string  `json:"languageCode,omitempty"`
+}
+
+// UnmarshalJSON 兼容检索工具定位和语言字段的原始 proto 名称。
+func (c *RetrievalConfig) UnmarshalJSON(data []byte) error {
+	type fields RetrievalConfig
+	var aux struct {
+		fields
+		LatLngSnake       *LatLng `json:"lat_lng"`
+		LanguageCodeSnake string  `json:"language_code"`
+	}
+	if err := kitutil.Unmarshal(data, &aux); err != nil {
+		return err
+	}
+	c.LatLng = cmp.Or(aux.LatLngSnake, aux.LatLng)
+	c.LanguageCode = cmp.Or(aux.LanguageCodeSnake, aux.LanguageCode)
+	return nil
 }
 
 type LatLng struct {
@@ -546,6 +602,23 @@ type GeminiChatTool struct {
 	FileSearch            json.RawMessage `json:"fileSearch,omitempty"`
 	ComputerUse           json.RawMessage `json:"computerUse,omitempty"`
 	Retrieval             json.RawMessage `json:"retrieval,omitempty"`
+}
+
+// UnmarshalJSON 让 GetTools 读取两种命名的函数声明，并保留参数中的数字约束。
+func (t *GeminiChatTool) UnmarshalJSON(data []byte) error {
+	type fields GeminiChatTool
+	var aux struct {
+		fields
+		FunctionDeclarationsSnake any `json:"function_declarations"`
+	}
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
+		return err
+	}
+	*t = GeminiChatTool(aux.fields)
+	if aux.FunctionDeclarationsSnake != nil {
+		t.FunctionDeclarations = aux.FunctionDeclarationsSnake
+	}
+	return nil
 }
 
 type GeminiChatGenerationConfig struct {
