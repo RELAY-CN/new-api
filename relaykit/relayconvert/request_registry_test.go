@@ -1589,6 +1589,65 @@ func mustMarshalRequestJSON(t *testing.T, value any) []byte {
 	return raw
 }
 
+func TestGeminiToChatReplaysToolMediaAfterParallelResults(t *testing.T) {
+	var req dto.GeminiChatRequest
+	require.NoError(t, kitutil.UnmarshalJsonStr(`{"contents":[
+		{"role":"user","parts":[{"text":"inspect"}]},
+		{"role":"model","parts":[
+			{"functionCall":{"id":"a","name":"capture"}},
+			{"functionCall":{"id":"b","name":"read","args":{"page":2}}}
+		]},
+		{"role":"user","parts":[{"functionResponse":{"id":"b","name":"read","response":{"page":2},"parts":[
+			{"inlineData":{"mimeType":"application/pdf","data":"JVBERi0xLjcK"}}
+		]}}]},
+		{"role":"user","parts":[{"functionResponse":{"id":"a","name":"capture","response":{"ok":true},"parts":[
+			{"inline_data":{"mime_type":"image/png","data":"iVBORw0KGgo="}},
+			{"fileData":{"mimeType":"image/jpeg","fileUri":"https://example.test/photo.jpg"}}
+		]}}]}
+	]}`, &req))
+	info := &convmeta.Values{UpstreamModelName: "gpt-4o", ChannelMetaAttached: true}
+	result, err := ConvertRequest(t.Context(), info, types.RelayFormatOpenAI, &req)
+	require.NoError(t, err)
+	require.Empty(t, result.Diagnostics)
+	messages := result.Value.(*dto.GeneralOpenAIRequest).Messages
+	require.GreaterOrEqual(t, len(messages), 2)
+	calls := messages[1].ParseToolCalls()
+	require.Len(t, calls, 2)
+	assert.JSONEq(t, `{}`, calls[0].Function.Arguments)
+	assert.JSONEq(t, `{"page":2}`, calls[1].Function.Arguments)
+	require.Len(t, messages, 5)
+	assert.JSONEq(t, `[
+		{"role":"tool","tool_call_id":"b","content":"{\"page\":2}"},
+		{"role":"tool","tool_call_id":"a","content":"{\"ok\":true}"},
+		{"role":"user","content":[
+			{"type":"file","file":{"filename":"document.pdf","file_data":"data:application/pdf;base64,JVBERi0xLjcK"}},
+			{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0KGgo=","detail":"auto"}},
+			{"type":"image_url","image_url":{"url":"https://example.test/photo.jpg","detail":"auto"}}
+		]}
+	]`, string(mustMarshalRequestJSON(t, messages[2:])))
+}
+
+func TestGeminiToChatReportsInvalidToolMedia(t *testing.T) {
+	response := &dto.GeminiFunctionResponse{
+		Name: "read", Response: map[string]any{},
+		Parts: json.RawMessage(`[{"inlineData":{"mimeType":"video/mp4","data":"AAAA"}}]`),
+	}
+	req := &dto.GeminiChatRequest{Contents: []dto.GeminiChatContent{
+		{Role: "model", Parts: []dto.GeminiPart{{FunctionCall: &dto.FunctionCall{FunctionName: "read"}}}},
+		{Role: "user", Parts: []dto.GeminiPart{{FunctionResponse: response}}},
+	}}
+	result, err := ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, req)
+	require.NoError(t, err)
+	require.Len(t, result.Diagnostics, 1)
+	assert.Equal(t, "unsupported_media_type", result.Diagnostics[0].Code)
+	assert.Equal(t, "contents[1].parts[0].functionResponse.parts[0].inlineData", result.Diagnostics[0].Path)
+	assert.Len(t, result.Value.(*dto.GeneralOpenAIRequest).Messages, 2)
+
+	response.Parts = json.RawMessage(`{}`)
+	_, err = ConvertRequest(t.Context(), nil, types.RelayFormatOpenAI, req)
+	require.ErrorContains(t, err, "contents[1].parts[0].functionResponse.parts")
+}
+
 func TestGeminiToOpenAIChatPreservesTextAlongsideToolCalls(t *testing.T) {
 	const text = "I will check the weather."
 	call := dto.GeminiPart{FunctionCall: &dto.FunctionCall{

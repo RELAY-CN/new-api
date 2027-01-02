@@ -74,6 +74,7 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 
 	callHistory := newGeminiFunctionCallHistory(geminiRequest.Contents)
 	var messages []dto.Message
+	var toolMedia []dto.MediaContent
 	for contentIndex, content := range geminiRequest.Contents {
 		message := dto.Message{
 			Role: convertGeminiRoleToOpenAI(content.Role),
@@ -94,28 +95,19 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 				}
 				mediaContents = append(mediaContents, mediaContent)
 			} else if part.InlineData != nil || part.FileData != nil {
-				mediaContent, reason := geminiMediaToChatContent(part.InlineData, part.FileData)
-				if reason != "" {
-					kind := "inlineData"
-					if part.InlineData == nil {
-						kind = "fileData"
-					}
-					convdiag.Add(ctx, types.ConversionDiagnostic{
-						Code:     "unsupported_media_type",
-						Path:     fmt.Sprintf("contents[%d].parts[%d].%s", contentIndex, partIndex, kind),
-						Message:  reason + "; the part was omitted",
-						Severity: types.ConversionDiagnosticError,
-					})
-					continue
-				}
-				mediaContents = append(mediaContents, mediaContent)
+				path := fmt.Sprintf("contents[%d].parts[%d]", contentIndex, partIndex)
+				mediaContents = appendGeminiChatMedia(ctx, mediaContents, &part, path)
 			} else if part.FunctionCall != nil {
+				arguments, err := geminiFunctionArguments(part.FunctionCall)
+				if err != nil {
+					return nil, fmt.Errorf("contents[%d].parts[%d].functionCall.args: %w", contentIndex, partIndex, err)
+				}
 				toolCall := dto.ToolCallRequest{
 					ID:   callHistory.add(part.FunctionCall),
 					Type: "function",
 					Function: dto.FunctionRequest{
 						Name:      part.FunctionCall.FunctionName,
-						Arguments: jsonutil.ToJSONString(part.FunctionCall.Arguments),
+						Arguments: arguments,
 					},
 				}
 				toolCalls = append(toolCalls, toolCall)
@@ -126,6 +118,21 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 				}
 				toolMessage.SetStringContent(jsonutil.ToJSONString(part.FunctionResponse.Response))
 				messages = append(messages, toolMessage)
+				if len(part.FunctionResponse.Parts) == 0 {
+					continue
+				}
+				path := fmt.Sprintf("contents[%d].parts[%d].functionResponse.parts", contentIndex, partIndex)
+				var attachments []dto.GeminiPart
+				if err := kitutil.Unmarshal(part.FunctionResponse.Parts, &attachments); err != nil {
+					return nil, fmt.Errorf("%s: %w", path, err)
+				}
+				for i := range attachments {
+					attachment := &attachments[i]
+					if attachment.InlineData == nil && attachment.FileData == nil {
+						return nil, fmt.Errorf("%s[%d] requires inlineData or fileData", path, i)
+					}
+					toolMedia = appendGeminiChatMedia(ctx, toolMedia, attachment, fmt.Sprintf("%s[%d]", path, i))
+				}
 			}
 		}
 
@@ -142,7 +149,13 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 			message.ReasoningContent = &reasoningContent
 		}
 
-		if len(message.ParseContent()) > 0 || len(message.ToolCalls) > 0 || message.ReasoningContent != nil {
+		hasMessage := len(message.ParseContent()) > 0 || len(message.ToolCalls) > 0 || message.ReasoningContent != nil
+		// 并行结果可以分散在连续的 contents 中，附件不能插到两条 Chat 工具消息之间。
+		if len(toolMedia) > 0 && (hasMessage || contentIndex == len(geminiRequest.Contents)-1) {
+			messages = append(messages, dto.Message{Role: "user", Content: toolMedia})
+			toolMedia = nil
+		}
+		if hasMessage {
 			messages = append(messages, message)
 		}
 	}
@@ -205,6 +218,24 @@ func GeminiGenerateContentRequestToOpenAIChat(ctx context.Context, geminiRequest
 	}
 
 	return openaiRequest, nil
+}
+
+func appendGeminiChatMedia(ctx context.Context, parts []dto.MediaContent, part *dto.GeminiPart, path string) []dto.MediaContent {
+	media, reason := geminiMediaToChatContent(part.InlineData, part.FileData)
+	if reason == "" {
+		return append(parts, media)
+	}
+	kind := "inlineData"
+	if part.InlineData == nil {
+		kind = "fileData"
+	}
+	convdiag.Add(ctx, types.ConversionDiagnostic{
+		Code:     "unsupported_media_type",
+		Path:     path + "." + kind,
+		Message:  reason + "; the part was omitted",
+		Severity: types.ConversionDiagnosticError,
+	})
+	return parts
 }
 
 // chatImageMediaTypes are the image formats Chat Completions accepts.

@@ -739,13 +739,17 @@ func (s *GeminiToChatStreamState) terminalChunk(model string, finishReason strin
 	}
 }
 
-func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
-	// Gemini can omit args on a no-argument call. Chat expects an object.
-	args := item.FunctionCall.Arguments
-	if args == nil {
-		args = map[string]any{}
+// Gemini 允许省略无参工具的 args，Chat 的响应和历史回放都要求 JSON 对象。
+func geminiFunctionArguments(call *dto.FunctionCall) (string, error) {
+	if call.Arguments == nil {
+		return "{}", nil
 	}
-	argsBytes, err := kitutil.Marshal(args)
+	raw, err := kitutil.Marshal(call.Arguments)
+	return string(raw), err
+}
+
+func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
+	arguments, err := geminiFunctionArguments(item.FunctionCall)
 	if err != nil {
 		return nil
 	}
@@ -757,7 +761,7 @@ func geminiResponseToolCall(item *dto.GeminiPart) *dto.ToolCallResponse {
 		ID:   callID,
 		Type: "function",
 		Function: dto.FunctionResponse{
-			Arguments: string(argsBytes),
+			Arguments: arguments,
 			Name:      item.FunctionCall.FunctionName,
 		},
 	}
