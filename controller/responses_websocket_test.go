@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -434,6 +435,62 @@ func newResponsesWSBillingTest(t *testing.T, expression string, handle func(*web
 	fixture.client = client
 	t.Cleanup(func() { fixture.closeAndWait(t) })
 	return fixture
+}
+
+func TestCodexResponsesKeepAliveDuringStatusRetry(t *testing.T) {
+	fixture := newResponsesWSBillingTest(t, `tier("request", fixed(0.002))`, nil)
+	settings := operation_setting.GetGeneralSetting()
+	previousEnabled, previousSeconds := settings.PingIntervalEnabled, settings.PingIntervalSeconds
+	settings.PingIntervalEnabled, settings.PingIntervalSeconds = true, 1
+	previous := model.CurrentRequestPolicy().Options
+	oldOptions := common.OptionMap
+	common.OptionMap = maps.Clone(previous)
+	changes := map[string]string{
+		"StatusRetryEnabled": "true", "StatusRetryCodes": "429", "StatusRetryMode": "fixed", "StatusRetryIntervalMs": "300000",
+	}
+	t.Cleanup(func() {
+		defer func() { common.OptionMap = oldOptions }()
+		settings.PingIntervalEnabled, settings.PingIntervalSeconds = previousEnabled, previousSeconds
+		for key := range changes {
+			changes[key] = previous[key]
+		}
+		require.NoError(t, model.UpdateRequestPolicyOptions(changes))
+	})
+	require.NoError(t, model.UpdateRequestPolicyOptions(changes))
+	var attempts atomic.Int32
+	fixture.httpUpstream = func(w http.ResponseWriter, _ *http.Request) {
+		attempts.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusTooManyRequests)
+		_, _ = io.WriteString(w, `{"error":{"message":"busy","type":"rate_limit_error"}}`)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, fixture.gatewayURL+"/v1/responses", strings.NewReader(`{"model":"ws-billing","input":"hello","stream":true}`))
+	require.NoError(t, err)
+	request.Header.Set("Authorization", "Bearer sk-"+fixture.token.Key)
+	request.Header.Set("Content-Type", "application/json")
+	request.Header.Set("Originator", "codex-tui")
+	request.Header.Set("User-Agent", "codex-tui/0.180.0")
+	response, err := http.DefaultClient.Do(request)
+	require.NoError(t, err)
+	defer response.Body.Close()
+	require.Equal(t, http.StatusOK, response.StatusCode)
+	reader := bufio.NewReader(response.Body)
+	for range 2 {
+		for _, expected := range []string{"event: ping\n", "data: {\"type\":\"ping\"}\n", "\n"} {
+			line, err := reader.ReadString('\n')
+			require.NoError(t, err)
+			assert.Equal(t, expected, line)
+		}
+	}
+	cancel()
+	select {
+	case <-fixture.httpDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("client cancellation did not stop the retry wait")
+	}
+	assert.Equal(t, int32(1), attempts.Load())
 }
 
 func TestResponsesInterruptedStreamHealth(t *testing.T) {
