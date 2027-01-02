@@ -174,11 +174,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 	}()
 
+	var pingInterval time.Duration
 	if relayInfo.IsStream && (relayFormat == types.RelayFormatClaude || relayFormat == types.RelayFormatOpenAIResponses) {
-		if interval := helper.StreamPingInterval(c, relayInfo); interval > 0 {
-			stopKeepAlive := helper.StartStreamKeepAlive(c, interval)
-			defer stopKeepAlive()
-		}
+		pingInterval = helper.StreamPingInterval(c, relayInfo)
+	}
+	var stopKeepAlive func()
+	if pingInterval > 0 {
+		stopKeepAlive = helper.StartStreamKeepAlive(c, pingInterval)
+		defer func() { stopKeepAlive() }()
 	}
 
 	if newAPIError = relay.PrepareChannelRequest(c, relayInfo, request); newAPIError != nil {
@@ -263,6 +266,11 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 
 		decision := service.DecideRelayRetry(c, newAPIError, retryParam.RemainingRetries())
+		// 释放渠道租约或结束空流都会停止上一轮心跳。在退避和重新选路前接回客户端上下文。
+		if decision.Action == "retry" && stopKeepAlive != nil {
+			stopKeepAlive()
+			stopKeepAlive = helper.StartStreamKeepAlive(c, pingInterval)
+		}
 		service.RecordPolicyFailure(c, channel.Id, newAPIError, decision)
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError, relayInfo)
 
