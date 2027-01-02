@@ -52,6 +52,12 @@ type ClaudeMediaMessage struct {
 	ToolUseId string `json:"tool_use_id,omitempty"`
 }
 
+// UnmarshalJSON 在解析上游响应和重新解析历史内容块时保留工具输入的数字精度。
+func (c *ClaudeMediaMessage) UnmarshalJSON(data []byte) error {
+	type fields ClaudeMediaMessage
+	return kitutil.UnmarshalUseNumber(data, (*fields)(c))
+}
+
 func (c *ClaudeMediaMessage) SetText(s string) {
 	c.Text = &s
 }
@@ -294,7 +300,8 @@ func (c *ClaudeRequest) UnmarshalJSON(data []byte) error {
 		Tools          json.RawMessage `json:"tools,omitempty"`
 		PromptCacheKey json.RawMessage `json:"prompt_cache_key,omitempty"`
 	}
-	if err := kitutil.Unmarshal(data, &fields); err != nil {
+	// messages.content 先解码为 any，等到 ParseContent 再处理已经无法恢复原始数字。
+	if err := kitutil.UnmarshalUseNumber(data, &fields); err != nil {
 		return err
 	}
 	*c = ClaudeRequest(fields.requestFields)

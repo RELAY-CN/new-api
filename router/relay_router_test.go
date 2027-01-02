@@ -81,6 +81,54 @@ func TestOpenAICompatibilityAliases(t *testing.T) {
 	assert.Empty(t, h.upstream.captured())
 }
 
+func TestOpenAICompatibilityToolNumbers(t *testing.T) {
+	h := newRelayHarness(t)
+	settings := model_setting.GetGlobalSettings()
+	saved := *settings
+	t.Cleanup(func() { *settings = saved })
+	settings.AnthropicToOpenAIEnabled, settings.GeminiToOpenAIEnabled = true, true
+	settings.ChatCompletionsToResponsesPolicy.Enabled = false
+	const args = `{"values":[9007199254740993,-9007199254740993,0.1234567890123456789]}`
+	const claudeCall = `{"type":"tool_use","id":"call_1","name":"lookup","input":` + args + `}`
+	const geminiCall = `{"functionCall":{"id":"call_1","name":"lookup","args":` + args + `}}`
+	for _, tc := range []struct {
+		name, path, history, reply string
+		channel                    int
+	}{
+		{
+			name: "Claude", path: "/v1/messages", channel: constant.ChannelTypeAnthropic,
+			history: `{"model":"` + relayTestModel + `-cc","max_tokens":32,"messages":[
+				{"role":"user","content":"lookup"},{"role":"assistant","content":[` + claudeCall + `]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"call_1","content":"{\"score\":0.1234567890123456789}"}]}]}`,
+			reply: `{"type":"message","role":"assistant","content":[` + claudeCall + `],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":20}}`,
+		},
+		{
+			name: "Gemini", path: "/v1beta/models/" + relayTestModel + "-gg:generateContent", channel: constant.ChannelTypeGemini,
+			history: `{"contents":[{"role":"user","parts":[{"text":"lookup"}]},{"role":"model","parts":[` + geminiCall + `]},
+				{"role":"user","parts":[{"functionResponse":{"id":"call_1","name":"lookup","response":{"score":0.1234567890123456789}}}]}]}`,
+			reply: `{"candidates":[{"content":{"role":"model","parts":[` + geminiCall + `]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":20,"totalTokenCount":30}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h.install(t, h.newChannel(constant.ChannelTypeOpenAI, "test"))
+			h.upstream.reset()
+			h.upstream.respond = respondWith(http.StatusOK, "application/json", chatReply)
+			result := h.post(t, tc.path, tc.history)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			requests := h.upstream.captured()
+			require.Len(t, requests, 1)
+			assert.Equal(t, args, ojson.Get(requests[0].Body, "messages.1.tool_calls.0.function.arguments").String())
+			assert.Equal(t, `{"score":0.1234567890123456789}`, ojson.Get(requests[0].Body, "messages.2.content").String())
+
+			h.install(t, h.newChannel(tc.channel, "test"))
+			h.upstream.respond = respondWith(http.StatusOK, "application/json", tc.reply)
+			result = h.post(t, "/v1/chat/completions", relayTestBody)
+			require.Equal(t, http.StatusOK, result.status, result.body)
+			assert.Equal(t, args, ojson.Get(result.body, "choices.0.message.tool_calls.0.function.arguments").String())
+		})
+	}
+}
+
 func TestOpenAICompatibilityCacheAndResponses(t *testing.T) {
 	h := newRelayHarness(t)
 	settings := model_setting.GetGlobalSettings()

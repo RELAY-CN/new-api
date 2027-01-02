@@ -396,7 +396,8 @@ func (p *GeminiPart) UnmarshalJSON(data []byte) error {
 		ToolResponseSnake     json.RawMessage   `json:"tool_response,omitempty"`
 	}
 
-	if err := kitutil.Unmarshal(data, &aux); err != nil {
+	// 请求回放与响应共用 Part，函数参数和工具结果中的数字都要原样转发。
+	if err := kitutil.UnmarshalUseNumber(data, &aux); err != nil {
 		return err
 	}
 

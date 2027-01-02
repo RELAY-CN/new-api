@@ -1125,7 +1125,8 @@ func extractClaudeHostedHistory(messages []dto.ClaudeMessage) ([]dto.ClaudeMessa
 		historyStart := len(history)
 		for blockIndex, rawBlock := range blocks {
 			var block map[string]any
-			if err := kitutil.Unmarshal(rawBlock, &block); err != nil {
+			// 普通 tool_use 也会随过滤后的内容回放，不能在分离托管工具时舍入参数。
+			if err := kitutil.UnmarshalUseNumber(rawBlock, &block); err != nil {
 				return nil, nil, fmt.Errorf("messages[%d].content[%d]: %w", messageIndex, blockIndex, err)
 			}
 			blockType := strings.TrimSpace(kitutil.Interface2String(block["type"]))
