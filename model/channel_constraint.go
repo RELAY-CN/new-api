@@ -16,6 +16,7 @@ var filterEvalOrder = []dto.ChannelFilterKind{
 	dto.FilterTaskPluginEndpoint,
 	dto.FilterTaskPluginIdentity,
 	dto.FilterResponsesWebSocket,
+	dto.FilterNativeResponses,
 	dto.FilterFailedChannels,
 }
 
@@ -147,8 +148,8 @@ func channelMatchesFilter(ch *Channel, modelName string, filter dto.ChannelFilte
 		// group, priority, weight, affinity, and pin rules. Unrelated type-61
 		// plugins cannot execute this endpoint unless their relay routes do.
 		return relayChannel || pluginChannel
-	case dto.FilterResponsesWebSocket:
-		if !ch.GetSetting().ResponsesWebSocketEnabled {
+	case dto.FilterResponsesWebSocket, dto.FilterNativeResponses:
+		if filter.Kind == dto.FilterResponsesWebSocket && !ch.GetSetting().ResponsesWebSocketEnabled {
 			return false
 		}
 		switch ch.Type {

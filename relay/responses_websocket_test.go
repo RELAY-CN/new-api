@@ -294,7 +294,7 @@ func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 	}{
 		{name: "token pin overrides origin pin", channelID: enabled.Id},
 		{name: "disabled pin rejects", channelID: disabled.Id, status: http.StatusForbidden},
-		{name: "pin cannot bypass websocket switch", channelID: wsDisabled.Id, status: http.StatusBadRequest},
+		{name: "HTTP pin uses SSE bridge", channelID: wsDisabled.Id},
 		{name: "pin cannot bypass path filter", channelID: filtered.Id, status: http.StatusBadRequest},
 		{name: "missing pin rejects", channelID: 99999, status: http.StatusBadRequest},
 	} {
@@ -316,8 +316,8 @@ func TestSelectResponsesWSChannelHonorsPinsAndFilters(t *testing.T) {
 			}
 			require.Nil(t, apiErr)
 			require.NotNil(t, channel)
-			assert.Equal(t, enabled.Id, channel.Id)
-			assert.Equal(t, enabled.Id, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
+			assert.Equal(t, tc.channelID, channel.Id)
+			assert.Equal(t, tc.channelID, common.GetContextKeyInt(c, constant.ContextKeyChannelId))
 			assert.False(t, service.ShouldRetryRelayError(c, types.NewErrorWithStatusCode(errors.New("upstream failed"), types.ErrorCodeDoRequestFailed, 503), 2))
 		})
 	}
@@ -370,9 +370,9 @@ func TestSelectResponsesWSChannelAcceptsNativeResponsesChannelTypes(t *testing.T
 		{name: "sub2api", channelType: constant.ChannelTypeSub2API},
 		{name: "advanced custom native responses route", channelType: constant.ChannelTypeAdvancedCustom, advanced: nativeRoute},
 		{name: "advanced custom explicit none converter", channelType: constant.ChannelTypeAdvancedCustom, advanced: noneRoute},
-		{name: "advanced custom converter route", channelType: constant.ChannelTypeAdvancedCustom, advanced: convertedRoute, rejectedBy: appdto.FilterResponsesWebSocket},
+		{name: "advanced custom converter route", channelType: constant.ChannelTypeAdvancedCustom, advanced: convertedRoute, rejectedBy: appdto.FilterNativeResponses},
 		{name: "advanced custom without responses route", channelType: constant.ChannelTypeAdvancedCustom, advanced: chatRoute, rejectedBy: appdto.FilterRequestPath},
-		{name: "anthropic", channelType: constant.ChannelTypeAnthropic, rejectedBy: appdto.FilterResponsesWebSocket},
+		{name: "anthropic", channelType: constant.ChannelTypeAnthropic, rejectedBy: appdto.FilterNativeResponses},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			channel := &model.Channel{Name: tc.name, Key: "sk-test", Status: common.ChannelStatusEnabled, Type: tc.channelType}
@@ -542,7 +542,7 @@ func TestRestoreConnectionContextRejectsChangedAdvancedCustomRoute(t *testing.T)
 	assert.ErrorContains(t, apiErr, "upstream route changed")
 }
 
-func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
+func TestResponsesWSChannelRoutingPrefersNativeThenSSE(t *testing.T) {
 	require.NoError(t, i18n.Init())
 	database := setupRelayChannelDB(t)
 	require.NoError(t, database.AutoMigrate(&model.Ability{}))
@@ -587,8 +587,10 @@ func TestResponsesWSChannelRoutingRequiresExplicitOptIn(t *testing.T) {
 	require.NotNil(t, apiErr)
 	assert.Equal(t, http.StatusForbidden, apiErr.StatusCode)
 	channel, apiErr = selectResponsesWSChannel(c, "ws-model", params)
-	require.NotNil(t, apiErr)
-	assert.Nil(t, channel)
+	require.Nil(t, apiErr)
+	require.NotNil(t, channel)
+	assert.Equal(t, legacy.Id, channel.Id)
+	assert.False(t, channel.GetSetting().ResponsesWebSocketEnabled)
 }
 
 // Session affinity follows the HTTP distributor: a strict binding to an
@@ -868,6 +870,25 @@ func newTestWebSocketPair(t *testing.T) (*websocket.Conn, *websocket.Conn, func(
 		server.Close()
 	}
 	return target, serverConn, cleanup
+}
+
+func TestResponsesWSKeepAlivePingsBothPeers(t *testing.T) {
+	client, server, cleanupClient := newTestWebSocketPair(t)
+	defer cleanupClient()
+	target, upstream, cleanupTarget := newTestWebSocketPair(t)
+	defer cleanupTarget()
+	ctx, cancel := context.WithCancel(t.Context())
+	session := &responsesWSSession{ctx: ctx, cancel: cancel, client: server, target: target}
+	session.workers.Go(func() { session.keepAlive(20 * time.Millisecond) })
+	defer session.workers.Wait()
+	defer cancel()
+	for _, peer := range []*websocket.Conn{client, upstream} {
+		ping := errors.New("received ping")
+		peer.SetPingHandler(func(string) error { return ping })
+		require.NoError(t, peer.SetReadDeadline(time.Now().Add(2*time.Second)))
+		_, _, err := peer.ReadMessage()
+		require.ErrorIs(t, err, ping)
+	}
 }
 
 func TestResponsesWSMessageSizeLimit(t *testing.T) {
